@@ -241,6 +241,7 @@ for ($i = 0; $i -lt [Math]::Min($els.Count, 140); $i++) {{
     if (-not [double]::IsInfinity($r.X) -and -not [double]::IsNaN($r.X) -and $r.Width -gt 0 -and $r.Height -gt 0) {{
         $rawName = "$($el.Current.Name)".Trim()
         $autoId = "$($el.Current.AutomationId)".Trim()
+        $cls = "$($el.Current.ClassName)".Trim()
         $name = if ($rawName.Length -gt 0) {{ $rawName }} else {{ $autoId }}
         $role = "$($el.Current.ControlType.ProgrammaticName)".Replace("ControlType.", "")
         $acts = @()
@@ -255,6 +256,14 @@ for ($i = 0; $i -lt [Math]::Min($els.Count, 140); $i++) {{
             $ed = -not $vp.Current.IsReadOnly
             $val = "$($vp.Current.Value)"
         }} catch {{}}
+        if ($role -eq "Pane" -and $cls -match "(?i)\.EDIT\.|^Edit$|RichEdit") {{
+            $role = "Edit"
+            $ed = $true
+            if ($acts -notcontains "SetValue") {{ $acts += "WM_SETTEXT" }}
+        }} elseif ($role -eq "Pane" -and $cls -match "(?i)\.BUTTON\.|^Button$") {{
+            $role = "Button"
+            if ($acts -notcontains "Invoke") {{ $acts += "BM_CLICK" }}
+        }}
         if ($name.Length -gt 0 -or $ed -or $acts.Count -gt 0) {{
             $out += [PSCustomObject]@{{
                 role = $role
@@ -320,6 +329,13 @@ pub fn a11y_click(handle: &str, target_element: &str) -> Result<A11yActionResult
     let script = format!(
         r#"
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class RuneWinBtn {{
+    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+}}
+"@
 $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]::new([int64]"{hwnd}"))
 $els = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
 $q = '{wanted}'.Trim().ToLower()
@@ -368,6 +384,13 @@ try {{
     @{{ status = "confirmed"; action = "SelectionItemPattern.Select"; element = $elObj }} | ConvertTo-Json -Depth 5 -Compress
     exit 0
 }} catch {{}}
+$bh = [IntPtr]::new([int64]$found.Current.NativeWindowHandle)
+$cls = "$($found.Current.ClassName)"
+if ($bh -ne [IntPtr]::Zero -and $cls -match "(?i)\.BUTTON\.|^Button$") {{
+    [void][RuneWinBtn]::SendMessage($bh, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
+    @{{ status = "confirmed"; action = "Win32.BM_CLICK"; element = $elObj }} | ConvertTo-Json -Depth 5 -Compress
+    exit 0
+}}
 @{{ status = "fallback"; reason = "element does not expose Invoke/Toggle/Select UIA pattern"; element = $elObj }} | ConvertTo-Json -Depth 5 -Compress
 "#
     );
@@ -414,9 +437,12 @@ Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 public class RuneWinText {{
     [DllImport("user32.dll", CharSet=CharSet.Unicode)]
     public static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, string lParam);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
 }}
 "@
 $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]::new([int64]"{hwnd}"))
@@ -424,6 +450,7 @@ $els = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System
 $q = '{wanted}'.Trim().ToLower()
 $found = $null
 $vp = $null
+$firstEdit = $null
 for ($i = 0; $i -lt [Math]::Min($els.Count, 250); $i++) {{
     $el = $els.Item($i)
     $p = $null
@@ -431,16 +458,24 @@ for ($i = 0; $i -lt [Math]::Min($els.Count, 250); $i++) {{
     $n = "$($el.Current.Name)".Trim().ToLower()
     $aid = "$($el.Current.AutomationId)".Trim().ToLower()
     $role = "$($el.Current.ControlType.ProgrammaticName)".Replace("ControlType.", "").ToLower()
-    $isHit = ($q.Length -eq 0 -or $n -eq $q -or $aid -eq $q -or $n.Contains($q) -or $aid.Contains($q) -or $role.Contains($q))
+    $cls = "$($el.Current.ClassName)"
+    $isWin32Edit = ($role -eq "edit" -or $cls -match "(?i)\.EDIT\.|^Edit$|RichEdit")
+    if ($isWin32Edit -and $firstEdit -eq $null) {{ $firstEdit = $el }}
+    $isHit = ($q.Length -eq 0 -or $n -eq $q -or $aid -eq $q -or $n.Contains($q) -or $aid.Contains($q) -or ($isWin32Edit -and ($q -eq "edit" -or $q -eq "textbox" -or $q -eq "entry")))
     if ($isHit) {{
         if ($p -ne $null -and (-not $p.Current.IsReadOnly)) {{
             $found = $el
             $vp = $p
             if ($n -eq $q -or $aid -eq $q) {{ break }}
-        }} elseif ($role -eq "edit" -and $found -eq $null) {{
+        }} elseif ($isWin32Edit -and $found -eq $null) {{
             $found = $el
         }}
     }}
+}}
+if (-not $found -and $firstEdit -ne $null) {{
+    # WinForms TextBox without UIA bridge exposes only numeric HWND as AutomationId;
+    # if a single Win32 Edit control exists in the target window, select it.
+    $found = $firstEdit
 }}
 if (-not $found) {{
     @{{ status = "not_found" }} | ConvertTo-Json -Depth 5 -Compress
@@ -457,8 +492,10 @@ if ($vp -ne $null) {{
         exit 0
     }}
     [void][RuneWinText]::SendMessage($eh, 0x000C, [IntPtr]::Zero, '{escaped_text}')
-    $actionUsed = "WM_SETTEXT"
-    $rb = '{escaped_text}'
+    $sb = New-Object System.Text.StringBuilder 512
+    [void][RuneWinText]::GetWindowText($eh, $sb, 512)
+    $actionUsed = "Win32.WM_SETTEXT"
+    $rb = $sb.ToString()
 }}
 $r = $found.Current.BoundingRectangle
 $rx = if ([double]::IsInfinity($r.X) -or [double]::IsNaN($r.X)) {{ 0 }} else {{ [int]$r.X }}
