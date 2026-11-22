@@ -51,8 +51,21 @@ pub fn list_windows() -> Result<Vec<WindowInfo>> {
     let script = r#"
 Add-Type @"
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+public class RuneWinRow {
+    public string handle;
+    public string title;
+    public string app;
+    public uint pid;
+    public int x;
+    public int y;
+    public int width;
+    public int height;
+    public bool active;
+}
 public class RuneWin {
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
@@ -64,43 +77,43 @@ public class RuneWin {
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+    public static List<RuneWinRow> List() {
+        try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { try { SetProcessDPIAware(); } catch {} }
+        IntPtr fg = GetForegroundWindow();
+        var rows = new List<RuneWinRow>();
+        EnumWindows((h, lp) => {
+            if (!IsWindowVisible(h)) return true;
+            var sb = new StringBuilder(256);
+            GetWindowText(h, sb, 256);
+            string title = sb.ToString();
+            if (string.IsNullOrEmpty(title)) return true;
+            RECT r;
+            if (!GetWindowRect(h, out r)) return true;
+            int w = Math.Max(0, r.Right - r.Left);
+            int ht = Math.Max(0, r.Bottom - r.Top);
+            if (w <= 2 || ht <= 2) return true;
+            uint pid = 0;
+            GetWindowThreadProcessId(h, out pid);
+            string pname = "";
+            try { pname = Process.GetProcessById((int)pid).ProcessName; } catch {}
+            rows.Add(new RuneWinRow {
+                handle = h.ToInt64().ToString(),
+                title = title,
+                app = pname,
+                pid = pid,
+                x = r.Left,
+                y = r.Top,
+                width = w,
+                height = ht,
+                active = (h == fg)
+            });
+            return true;
+        }, IntPtr.Zero);
+        return rows;
+    }
 }
 "@
-try { [void][RuneWin]::SetProcessDpiAwarenessContext([IntPtr]::new(-4)) } catch { [void][RuneWin]::SetProcessDPIAware() }
-$fg = [RuneWin]::GetForegroundWindow()
-$list = @()
-[RuneWin]::EnumWindows({
-    param($h, $lp)
-    if ([RuneWin]::IsWindowVisible($h)) {
-        $sb = New-Object System.Text.StringBuilder 256
-        [void][RuneWin]::GetWindowText($h, $sb, 256)
-        $t = $sb.ToString()
-        if ($t.Length -gt 0) {
-            $r = New-Object RuneWin+RECT
-            [void][RuneWin]::GetWindowRect($h, [ref]$r)
-            $w = [Math]::Max(0, $r.Right - $r.Left)
-            $ht = [Math]::Max(0, $r.Bottom - $r.Top)
-            if ($w -gt 2 -and $ht -gt 2) {
-                [uint32]$pid = 0
-                [void][RuneWin]::GetWindowThreadProcessId($h, [ref]$pid)
-                $pname = (Get-Process -Id $pid -ErrorAction SilentlyContinue).ProcessName
-                $list += [PSCustomObject]@{
-                    handle = $h.ToInt64().ToString()
-                    title = $t
-                    app = "$pname"
-                    pid = [uint32]$pid
-                    x = $r.Left
-                    y = $r.Top
-                    width = $w
-                    height = $ht
-                    active = ($h -eq $fg)
-                }
-            }
-        }
-    }
-    return $true
-}, [IntPtr]::Zero) | Out-Null
-$list | ConvertTo-Json -Compress
+[RuneWin]::List() | ConvertTo-Json -Compress
 "#;
     let raw = run_cmd("powershell", &["-NoProfile", "-Command", script])?;
     let val: Value = serde_json::from_str(raw.trim()).unwrap_or_else(|_| serde_json::json!([]));

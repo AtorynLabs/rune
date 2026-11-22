@@ -434,8 +434,9 @@ pub fn launch_chrome(
             let _ = child.wait();
         });
 
-    // Wait up to 8 seconds for the CDP HTTP endpoint and a real page target.
-    let deadline = Instant::now() + Duration::from_secs(8);
+    // Wait up to 20 seconds for the CDP HTTP endpoint and a real page target
+    // (returns in <1s on warm systems; tolerates cold-start profile creation on slower VMs).
+    let deadline = Instant::now() + Duration::from_secs(20);
     let mut first_tab: Option<BrowserTab> = None;
     while Instant::now() < deadline {
         if let Ok(tabs) = list_tabs_on_port(port) {
@@ -459,7 +460,7 @@ pub fn launch_chrome(
             .join(" | ");
         let _ = std::fs::remove_dir_all(&data_dir);
         return Err(Error::tool(format!(
-            "launched `{bin}` (PID {pid}) but its CDP endpoint on 127.0.0.1:{port} did not become ready within 8s ({stderr_tail})"
+            "launched `{bin}` (PID {pid}) but its CDP endpoint on 127.0.0.1:{port} did not become ready within 20s ({stderr_tail})"
         )));
     }
     invalidate_window_cache();

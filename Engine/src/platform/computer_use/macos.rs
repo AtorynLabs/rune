@@ -349,16 +349,17 @@ pub fn inspect_tree(handle: Option<&str>) -> Result<Vec<UiElement>> {
         r#"
 const se = Application("System Events");
 const wanted = {target};
-const procs = se.applicationProcesses.whose({{ exists: true }})();
+const procs = se.applicationProcesses();
 let front = null;
 if (wanted) {{
+    const wl = wanted.toLowerCase();
     for (let i = 0; i < procs.length; i++) {{
         try {{
-            if (String(procs[i].name() || "") === wanted) {{ front = procs[i]; break; }}
+            if (String(procs[i].name() || "").toLowerCase() === wl) {{ front = procs[i]; break; }}
         }} catch (e) {{}}
     }}
 }}
-if (!front) front = se.processes.whose({{ frontmost: true }})[0];
+if (!front) front = se.applicationProcesses.whose({{ frontmost: true }})[0];
 const out = [];
 try {{
     const elems = front.entireContents();
@@ -414,14 +415,14 @@ pub fn a11y_click(handle: &str, target_element: &str) -> Result<A11yActionResult
 const se = Application("System Events");
 const appName = {app_lit};
 const wanted = {target_lit}.trim().toLowerCase();
-const procs = se.applicationProcesses.whose({{ exists: true }})();
+const procs = se.applicationProcesses();
 let proc = null;
 for (let i = 0; i < procs.length; i++) {{
     try {{
         if (String(procs[i].name() || "").toLowerCase() === appName.toLowerCase()) {{ proc = procs[i]; break; }}
     }} catch (e) {{}}
 }}
-if (!proc) proc = se.processes.whose({{ frontmost: true }})[0];
+if (!proc) proc = se.applicationProcesses.whose({{ frontmost: true }})[0];
 let found = null;
 try {{
     const elems = proc.entireContents();
@@ -501,14 +502,14 @@ const se = Application("System Events");
 const appName = {app_lit};
 const wanted = {target_lit}.trim().toLowerCase();
 const newText = {text_lit};
-const procs = se.applicationProcesses.whose({{ exists: true }})();
+const procs = se.applicationProcesses();
 let proc = null;
 for (let i = 0; i < procs.length; i++) {{
     try {{
         if (String(procs[i].name() || "").toLowerCase() === appName.toLowerCase()) {{ proc = procs[i]; break; }}
     }} catch (e) {{}}
 }}
-if (!proc) proc = se.processes.whose({{ frontmost: true }})[0];
+if (!proc) proc = se.applicationProcesses.whose({{ frontmost: true }})[0];
 let found = null;
 try {{
     const elems = proc.entireContents();
