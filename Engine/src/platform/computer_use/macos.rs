@@ -6,9 +6,11 @@
 use std::path::Path;
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
+use super::find_matching_window;
 use super::{
-    bezier_path, find_matching_window, png_dimensions, run_cmd, A11yActionResult,
-    CapabilitiesStatus, DisplayBackend, KeyChord, UiElement, WindowInfo, MOVE_SLEEP_MS, MOVE_STEPS,
+    bezier_path, png_dimensions, run_cmd, A11yActionResult, CapabilitiesStatus, DisplayBackend,
+    KeyChord, UiElement, WindowInfo, MOVE_SLEEP_MS, MOVE_STEPS,
 };
 use crate::error::{Error, Result};
 
