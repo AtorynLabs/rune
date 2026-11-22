@@ -291,15 +291,15 @@ $out | ConvertTo-Json -Depth 5 -Compress
             y: v["y"].as_i64().unwrap_or(0) as i32,
             width: v["width"].as_u64().unwrap_or(0) as u32,
             height: v["height"].as_u64().unwrap_or(0) as u32,
-            actions: v["actions"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default(),
+            actions: match &v["actions"] {
+                Value::Array(a) => a
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect(),
+                Value::String(s) if !s.is_empty() => vec![s.clone()],
+                _ => Vec::new(),
+            },
             editable: v["editable"].as_bool().unwrap_or(false),
             value: v["value"]
                 .as_str()
@@ -348,7 +348,6 @@ $elObj = @{{
     y = $ry
     width = $rw
     height = $rh
-    actions = @()
     editable = $false
 }}
 $p = $null
@@ -450,7 +449,6 @@ $elObj = @{{
     y = $ry
     width = $rw
     height = $rh
-    actions = @("ValuePattern.SetValue")
     editable = $true
     value = $rb
 }}
@@ -461,8 +459,9 @@ $elObj = @{{
     let val: Value = serde_json::from_str(raw.trim()).unwrap_or_default();
     match val["status"].as_str().unwrap_or("") {
         "confirmed" => {
-            let element: UiElement = serde_json::from_value(val["element"].clone())
+            let mut element: UiElement = serde_json::from_value(val["element"].clone())
                 .map_err(|e| Error::tool(format!("invalid UIA element payload: {e}")))?;
+            element.actions = vec!["ValuePattern.SetValue".into()];
             let verified = val["verified"].as_bool().unwrap_or(false);
             Ok(A11yActionResult::Confirmed {
                 element,
