@@ -246,15 +246,15 @@ for ($i = 0; $i -lt [Math]::Min($els.Count, 140); $i++) {{
         $acts = @()
         $ed = $false
         $val = $null
-        $p = $null
-        if ($el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$p)) {{ $acts += "Invoke" }}
-        if ($el.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$p)) {{ $acts += "Toggle" }}
-        if ($el.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$p)) {{ $acts += "Select" }}
-        if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$p)) {{
+        try {{ $null = $el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern); $acts += "Invoke" }} catch {{}}
+        try {{ $null = $el.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern); $acts += "Toggle" }} catch {{}}
+        try {{ $null = $el.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern); $acts += "Select" }} catch {{}}
+        try {{
+            $vp = $el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
             $acts += "SetValue"
-            $ed = -not $p.Current.IsReadOnly
-            $val = "$($p.Current.Value)"
-        }}
+            $ed = -not $vp.Current.IsReadOnly
+            $val = "$($vp.Current.Value)"
+        }} catch {{}}
         if ($name.Length -gt 0 -or $ed -or $acts.Count -gt 0) {{
             $out += [PSCustomObject]@{{
                 role = $role
@@ -350,22 +350,24 @@ $elObj = @{{
     height = $rh
     editable = $false
 }}
-$p = $null
-if ($found.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$p)) {{
-    $p.Invoke()
+try {{
+    $ip = $found.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+    $ip.Invoke()
     @{{ status = "confirmed"; action = "InvokePattern.Invoke"; element = $elObj }} | ConvertTo-Json -Depth 5 -Compress
     exit 0
-}}
-if ($found.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$p)) {{
-    $p.Toggle()
+}} catch {{}}
+try {{
+    $tp = $found.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+    $tp.Toggle()
     @{{ status = "confirmed"; action = "TogglePattern.Toggle"; element = $elObj }} | ConvertTo-Json -Depth 5 -Compress
     exit 0
-}}
-if ($found.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$p)) {{
-    $p.Select()
+}} catch {{}}
+try {{
+    $sp = $found.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+    $sp.Select()
     @{{ status = "confirmed"; action = "SelectionItemPattern.Select"; element = $elObj }} | ConvertTo-Json -Depth 5 -Compress
     exit 0
-}}
+}} catch {{}}
 @{{ status = "fallback"; reason = "element does not expose Invoke/Toggle/Select UIA pattern"; element = $elObj }} | ConvertTo-Json -Depth 5 -Compress
 "#
     );
@@ -417,16 +419,15 @@ $vp = $null
 for ($i = 0; $i -lt [Math]::Min($els.Count, 250); $i++) {{
     $el = $els.Item($i)
     $p = $null
-    if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$p)) {{
-        if (-not $p.Current.IsReadOnly) {{
-            $n = "$($el.Current.Name)".Trim().ToLower()
-            $aid = "$($el.Current.AutomationId)".Trim().ToLower()
-            $role = "$($el.Current.ControlType.ProgrammaticName)".Replace("ControlType.", "").ToLower()
-            if ($q.Length -eq 0 -or $n -eq $q -or $aid -eq $q -or $n.Contains($q) -or $aid.Contains($q) -or $role.Contains($q)) {{
-                $found = $el
-                $vp = $p
-                if ($n -eq $q -or $aid -eq $q) {{ break }}
-            }}
+    try {{ $p = $el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern) }} catch {{ continue }}
+    if ($p -ne $null -and (-not $p.Current.IsReadOnly)) {{
+        $n = "$($el.Current.Name)".Trim().ToLower()
+        $aid = "$($el.Current.AutomationId)".Trim().ToLower()
+        $role = "$($el.Current.ControlType.ProgrammaticName)".Replace("ControlType.", "").ToLower()
+        if ($q.Length -eq 0 -or $n -eq $q -or $aid -eq $q -or $n.Contains($q) -or $aid.Contains($q) -or $role.Contains($q)) {{
+            $found = $el
+            $vp = $p
+            if ($n -eq $q -or $aid -eq $q) {{ break }}
         }}
     }}
 }}
