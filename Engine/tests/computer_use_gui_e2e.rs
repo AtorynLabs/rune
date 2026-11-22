@@ -882,8 +882,9 @@ $form.Add_Shown({{
     assert!(ok_tree, "Windows UIA inspect_tree failed: {sum_tree}");
     let elems = tree_detail["elements"].as_array().unwrap();
     println!(
-        "Windows UIA inspect_tree returned {} element(s)",
-        elems.len()
+        "Windows UIA inspect_tree returned {} element(s): {:?}",
+        elems.len(),
+        elems
     );
     assert!(
         elems

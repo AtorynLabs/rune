@@ -431,8 +431,8 @@ for ($i = 0; $i -lt [Math]::Min($els.Count, 250); $i++) {{
     $n = "$($el.Current.Name)".Trim().ToLower()
     $aid = "$($el.Current.AutomationId)".Trim().ToLower()
     $role = "$($el.Current.ControlType.ProgrammaticName)".Replace("ControlType.", "").ToLower()
-    $matches = ($q.Length -eq 0 -or $n -eq $q -or $aid -eq $q -or $n.Contains($q) -or $aid.Contains($q) -or $role.Contains($q))
-    if ($matches) {{
+    $isHit = ($q.Length -eq 0 -or $n -eq $q -or $aid -eq $q -or $n.Contains($q) -or $aid.Contains($q) -or $role.Contains($q))
+    if ($isHit) {{
         if ($p -ne $null -and (-not $p.Current.IsReadOnly)) {{
             $found = $el
             $vp = $p
