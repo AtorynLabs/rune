@@ -22,7 +22,8 @@ use serde_json::{json, Value};
 
 use super::{
     command_with_desktop_env, downscale_png, find_matching_window, invalidate_window_cache,
-    list_windows, png_dimensions, Capture, LaunchReport, MAX_SCREENSHOT_EDGE,
+    list_windows, map_browser_point, png_dimensions, record_browser_capture_transform,
+    try_place_browser_in_empty_workspace, Capture, LaunchReport, MAX_SCREENSHOT_EDGE,
 };
 use crate::error::{Error, Result};
 
@@ -39,7 +40,7 @@ pub struct BrowserTab {
     pub id: String,
     pub title: String,
     pub url: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing)]
     pub ws_url: String,
 }
 
@@ -102,16 +103,20 @@ struct ActiveCdpState {
     port: Option<u16>,
     last_tab_id: Option<String>,
     pid: Option<u32>,
+    owned_port: Option<u16>,
+    owned_data_dir: Option<PathBuf>,
 }
 
 static ACTIVE_CDP: Mutex<ActiveCdpState> = Mutex::new(ActiveCdpState {
     port: None,
     last_tab_id: None,
     pid: None,
+    owned_port: None,
+    owned_data_dir: None,
 });
 
 pub fn active_cdp_port() -> Option<u16> {
-    let port = crate::panic::lock(&ACTIVE_CDP).port?;
+    let port = { crate::panic::lock(&ACTIVE_CDP).port? };
     if cdp_http_get(port, "/json/version").is_ok() {
         Some(port)
     } else {
@@ -130,6 +135,79 @@ pub fn set_active_cdp(port: u16, tab_id: Option<String>, pid: Option<u32>) {
     }
 }
 
+fn set_owned_cdp(port: u16, tab_id: Option<String>, pid: u32, data_dir: PathBuf) {
+    let mut guard = crate::panic::lock(&ACTIVE_CDP);
+    guard.port = Some(port);
+    guard.last_tab_id = tab_id;
+    guard.pid = Some(pid);
+    guard.owned_port = Some(port);
+    guard.owned_data_dir = Some(data_dir);
+}
+
+fn clear_active_tab(closed_id: &str) {
+    let mut guard = crate::panic::lock(&ACTIVE_CDP);
+    if guard.last_tab_id.as_deref() == Some(closed_id) {
+        guard.last_tab_id = None;
+    }
+}
+
+fn take_owned_cdp_for_port(port: u16) -> (Option<u32>, Option<PathBuf>) {
+    let mut guard = crate::panic::lock(&ACTIVE_CDP);
+    let pid = if guard.owned_port == Some(port) {
+        guard.pid.take()
+    } else {
+        None
+    };
+    let dir = if guard.owned_port == Some(port) {
+        guard.owned_port = None;
+        guard.owned_data_dir.take()
+    } else {
+        None
+    };
+    if guard.port == Some(port) {
+        guard.port = None;
+        guard.last_tab_id = None;
+    }
+    (pid, dir)
+}
+
+fn kill_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    unsafe {
+        let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        std::thread::sleep(Duration::from_millis(80));
+        let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn url_encode_query_value(raw: &str) -> String {
+    let clean: String = raw.chars().filter(|&c| c != '\r' && c != '\n').collect();
+    let mut out = String::with_capacity(clean.len() + 16);
+    for b in clean.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b':' | b'/' => {
+                out.push(*b as char);
+            }
+            _ => {
+                out.push_str(&format!("%{:02X}", b));
+            }
+        }
+    }
+    out
+}
+
 fn resolve_cdp_port(explicit: Option<u16>) -> Result<u16> {
     if let Some(p) = explicit {
         if cdp_http_get(p, "/json/version").is_ok() {
@@ -140,15 +218,10 @@ fn resolve_cdp_port(explicit: Option<u16>) -> Result<u16> {
             "no Chrome DevTools endpoint is listening on 127.0.0.1:{p}. Call `launch_chrome` first."
         )));
     }
-    if let Some(p) = crate::panic::lock(&ACTIVE_CDP).port {
+    let active = { crate::panic::lock(&ACTIVE_CDP).port };
+    if let Some(p) = active {
         if cdp_http_get(p, "/json/version").is_ok() {
             return Ok(p);
-        }
-    }
-    for candidate in [9222u16, 9223, 9224, 9229] {
-        if cdp_http_get(candidate, "/json/version").is_ok() {
-            set_active_cdp(candidate, None, None);
-            return Ok(candidate);
         }
     }
     Err(Error::NotFound(
@@ -295,13 +368,18 @@ pub fn list_chrome_profiles() -> Vec<ChromeProfile> {
 /// never exceeds Unix's 108-byte `sun_path` limit even when `TMPDIR` points to
 /// a deep session scratch folder.
 fn short_cdp_profile_dir(port: u16) -> PathBuf {
-    if !cfg!(target_os = "windows") {
-        let p = PathBuf::from(format!("/tmp/rune-cdp-{port}"));
-        let _ = std::fs::create_dir_all(&p);
-        return p;
-    }
-    let p = std::env::temp_dir().join(format!("rcdp-{port}"));
+    let pid = std::process::id();
+    let p = if !cfg!(target_os = "windows") {
+        PathBuf::from(format!("/tmp/rcdp-{pid}-{port}"))
+    } else {
+        std::env::temp_dir().join(format!("rcdp-{pid}-{port}"))
+    };
     let _ = std::fs::create_dir_all(&p);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700));
+    }
     p
 }
 
@@ -322,8 +400,9 @@ pub fn launch_chrome(
         )
     })?;
     let port = debug_port.unwrap_or_else(pick_free_port);
-    // If a CDP browser is already listening on `port`, reuse it and open/navigate tab.
-    if cdp_http_get(port, "/json/version").is_ok() {
+    // Only reuse an existing listener when the caller explicitly requested that
+    // `debug_port` (never hijack an unrelated user browser on a random/default port).
+    if debug_port.is_some() && cdp_http_get(port, "/json/version").is_ok() {
         let target_url = url
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -351,6 +430,7 @@ pub fn launch_chrome(
             window_title: win.as_ref().map(|w| w.title.clone()),
             cdp_port: Some(port),
             tab_id,
+            workspace: None,
         });
     }
 
@@ -405,11 +485,9 @@ pub fn launch_chrome(
         .unwrap_or("about:blank");
     args.push("about:blank".to_string());
 
-    let before_handles: Vec<String> = list_windows()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|w| w.handle)
-        .collect();
+    let before_handles: Option<Vec<String>> = list_windows()
+        .ok()
+        .map(|wins| wins.into_iter().map(|w| w.handle).collect());
 
     let err_log_path = data_dir.join("chrome-stderr.log");
     let stderr_cfg = std::fs::File::create(&err_log_path)
@@ -458,6 +536,7 @@ pub fn launch_chrome(
             .rev()
             .collect::<Vec<_>>()
             .join(" | ");
+        kill_pid(pid);
         let _ = std::fs::remove_dir_all(&data_dir);
         return Err(Error::tool(format!(
             "launched `{bin}` (PID {pid}) but its CDP endpoint on 127.0.0.1:{port} did not become ready within 20s ({stderr_tail})"
@@ -465,7 +544,7 @@ pub fn launch_chrome(
     }
     invalidate_window_cache();
     let tab_id = first_tab.as_ref().map(|t| t.id.clone());
-    set_active_cdp(port, tab_id.clone(), Some(pid));
+    set_owned_cdp(port, tab_id.clone(), pid, data_dir);
 
     // Perform deterministic CDP Page.navigate if an initial URL was given.
     if initial_url != "about:blank" {
@@ -474,26 +553,64 @@ pub fn launch_chrome(
         }
     }
 
+    // Poll briefly for the newly spawned browser window so we never match an
+    // existing user Chrome window or an unrelated concurrent window.
     let new_win = if !use_headless {
-        list_windows().ok().and_then(|wins| {
-            wins.iter()
-                .find(|w| w.pid == Some(pid) || !before_handles.contains(&w.handle))
-                .or_else(|| {
-                    wins.iter().find(|w| {
-                        let a = w.app.to_ascii_lowercase();
-                        a.contains("chrome") || a.contains("chromium") || a.contains("edge")
-                    })
-                })
-                .cloned()
-        })
+        let win_deadline = Instant::now() + Duration::from_millis(1800);
+        let mut matched = None;
+        while Instant::now() < win_deadline {
+            invalidate_window_cache();
+            if let Ok(wins) = list_windows() {
+                let is_browser = |w: &super::WindowInfo| {
+                    let a = w.app.to_ascii_lowercase();
+                    let t = w.title.to_ascii_lowercase();
+                    a.contains("chrome")
+                        || a.contains("chromium")
+                        || a.contains("edge")
+                        || a.contains("brave")
+                        || t.contains("chrome")
+                        || t.contains("chromium")
+                };
+                if let Some(w) = wins.iter().find(|w| w.pid == Some(pid)) {
+                    matched = Some(w.clone());
+                    break;
+                }
+                if let Some(ref prev) = before_handles {
+                    if let Some(w) = wins
+                        .iter()
+                        .find(|w| !prev.contains(&w.handle) && is_browser(w))
+                    {
+                        matched = Some(w.clone());
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        matched
+    } else {
+        None
+    };
+
+    // Silently place the visible Chrome window in an empty virtual desktop
+    // (without switching the user's current desktop) so tiling WMs like
+    // Polonium give it a full, unsplit canvas while the user works undisturbed.
+    let workspace = if !use_headless {
+        new_win
+            .as_ref()
+            .and_then(|w| try_place_browser_in_empty_workspace(&w.handle))
     } else {
         None
     };
 
     let mode_note = if use_headless {
-        "headless CDP mode"
+        "headless CDP mode".to_string()
+    } else if let Some(ref ws_name) = workspace {
+        format!(
+            "visible full window on {ws_name} + background CDP mode (0% cursor/focus interruption)"
+        )
     } else {
-        "visible window + background CDP mode (0% cursor/focus interruption)"
+        "visible window + background CDP mode (0% cursor/focus interruption)".to_string()
     };
     let mut message = format!("Launched Chrome (PID {pid}, CDP 127.0.0.1:{port}, {mode_note}).");
     if let Some(ref tid) = tab_id {
@@ -510,6 +627,7 @@ pub fn launch_chrome(
         window_title: new_win.as_ref().map(|w| w.title.clone()),
         cdp_port: Some(port),
         tab_id,
+        workspace,
     })
 }
 
@@ -585,7 +703,12 @@ fn resolve_tab(port: u16, tab_id: Option<&str>) -> Result<BrowserTab> {
     Ok(first)
 }
 
-fn wait_for_ready_state(port: u16, tab_id: &str, timeout: Duration) -> Result<(String, String)> {
+fn wait_for_ready_state(
+    port: u16,
+    tab_id: &str,
+    prev_marker: Option<&str>,
+    timeout: Duration,
+) -> Result<(String, String, bool)> {
     let tab = resolve_tab(port, Some(tab_id))?;
     let mut ws = WsClient::connect(&tab.ws_url)?;
     let deadline = Instant::now() + timeout;
@@ -593,7 +716,7 @@ fn wait_for_ready_state(port: u16, tab_id: &str, timeout: Duration) -> Result<(S
         let res = ws.call(
             "Runtime.evaluate",
             json!({
-                "expression": "({ready: document.readyState, url: String(location.href || ''), title: String(document.title || ''), hasBody: Boolean(document.body && document.body.children && document.body.children.length > 0)})",
+                "expression": "({ready: document.readyState, url: String(location.href || ''), title: String(document.title || ''), marker: String(window.__runeNavGen || ''), hasBody: Boolean(document.body && document.body.children && document.body.children.length > 0)})",
                 "returnByValue": true
             }),
         )?;
@@ -601,11 +724,22 @@ fn wait_for_ready_state(port: u16, tab_id: &str, timeout: Duration) -> Result<(S
         let ready = val["ready"].as_str().unwrap_or("");
         let url = val["url"].as_str().unwrap_or(&tab.url).to_string();
         let title = val["title"].as_str().unwrap_or(&tab.title).to_string();
+        let marker = val["marker"].as_str().unwrap_or("");
         let has_body = val["hasBody"].as_bool().unwrap_or(false);
-        if (url != "about:blank" && !url.is_empty() && ready == "complete" && has_body)
-            || Instant::now() >= deadline
+        let transitioned = match prev_marker {
+            Some(old) if !old.is_empty() => marker != old,
+            _ => true,
+        };
+        if transitioned
+            && url != "about:blank"
+            && !url.is_empty()
+            && ready == "complete"
+            && has_body
         {
-            return Ok((url, title));
+            return Ok((url, title, true));
+        }
+        if Instant::now() >= deadline {
+            return Ok((url, title, false));
         }
         std::thread::sleep(Duration::from_millis(60));
     }
@@ -627,21 +761,32 @@ pub fn browser_navigate(
     }
     let mut ws = WsClient::connect(&tab.ws_url)?;
     let _ = ws.call("Page.enable", json!({}));
-    match target.to_ascii_lowercase().as_str() {
+    let nav_marker = format!("gen_{}", crate::store::now_ms());
+    let _ = ws.call(
+        "Runtime.evaluate",
+        json!({
+            "expression": format!("window.__runeNavGen = {}; true", serde_json::to_string(&nav_marker).unwrap_or_else(|_| "\"\"".into())),
+            "returnByValue": true
+        }),
+    );
+    let action_name = match target.to_ascii_lowercase().as_str() {
         "back" => {
             let _ = ws.call(
                 "Runtime.evaluate",
                 json!({"expression": "history.back(); true", "returnByValue": true}),
             )?;
+            "back"
         }
         "forward" => {
             let _ = ws.call(
                 "Runtime.evaluate",
                 json!({"expression": "history.forward(); true", "returnByValue": true}),
             )?;
+            "forward"
         }
         "reload" => {
             let _ = ws.call("Page.reload", json!({}))?;
+            "reload"
         }
         _ => {
             let nav = ws.call("Page.navigate", json!({ "url": target }))?;
@@ -650,22 +795,34 @@ pub fn browser_navigate(
                     "CDP navigation to `{target}` failed: {err}"
                 )));
             }
+            "navigate"
         }
-    }
+    };
     drop(ws);
     std::thread::sleep(Duration::from_millis(80));
-    let (final_url, final_title) = wait_for_ready_state(port, &tab.id, Duration::from_secs(6))
-        .unwrap_or((target.into(), tab.title));
+    let expect_new_doc = matches!(action_name, "reload" | "back" | "forward")
+        || target.eq_ignore_ascii_case(&tab.url);
+    let (final_url, final_title, verified) = wait_for_ready_state(
+        port,
+        &tab.id,
+        if expect_new_doc {
+            Some(nav_marker.as_str())
+        } else {
+            None
+        },
+        Duration::from_secs(6),
+    )
+    .unwrap_or((tab.url.clone(), tab.title.clone(), false));
     Ok(BrowserActionReport {
         cdp_port: port,
         tab_id: tab.id.clone(),
-        action: "navigate".into(),
+        action: action_name.into(),
         url: final_url.clone(),
         title: final_title.clone(),
-        verified: true,
+        verified,
         delivery: "cdp_background".into(),
         summary: format!(
-            "Navigated tab `{}` to `{final_url}` (title: `{final_title}`).",
+            "Navigated ({action_name}) tab `{}` -> `{final_url}` (title: `{final_title}`, verified={verified}).",
             tab.id
         ),
         value: None,
@@ -681,6 +838,9 @@ pub fn browser_snapshot(cdp_port: Option<u16>, tab_id: Option<&str>) -> Result<B
     let mut ws = WsClient::connect(&tab.ws_url)?;
     let js = r#"
 (() => {
+    for (const stale of document.querySelectorAll('[data-rune-idx]')) {
+        stale.removeAttribute('data-rune-idx');
+    }
     const query = 'a, button, input, textarea, select, summary, [role="button"], [role="link"], [role="textbox"], [role="searchbox"], [role="checkbox"], [role="radio"], [role="combobox"], [role="tab"], [role="menuitem"], [role="switch"], [role="option"], [contenteditable="true"], [onclick]';
     const nodes = Array.from(document.querySelectorAll(query));
     const elements = [];
@@ -716,7 +876,7 @@ pub fn browser_snapshot(cdp_port: Option<u16>, tab_id: Option<&str>) -> Result<B
             ''
         ).replace(/\s+/g, ' ').trim().slice(0, 120);
         let selector = `[data-rune-idx="${idx}"]`;
-        if (el.id) {
+        if (el.id && document.querySelectorAll(`#${CSS.escape(el.id)}`).length === 1) {
             selector = `#${CSS.escape(el.id)}`;
         }
         const val = typeof el.value === 'string' ? el.value.slice(0, 120) : '';
@@ -769,11 +929,11 @@ pub fn browser_snapshot(cdp_port: Option<u16>, tab_id: Option<&str>) -> Result<B
         tab_id: tab.id,
         url: val["url"].as_str().unwrap_or(&tab.url).to_string(),
         title: val["title"].as_str().unwrap_or(&tab.title).to_string(),
-        viewport_width: val["vw"].as_u64().unwrap_or(1280) as u32,
-        viewport_height: val["vh"].as_u64().unwrap_or(800) as u32,
+        viewport_width: val["vw"].as_u64().unwrap_or(0) as u32,
+        viewport_height: val["vh"].as_u64().unwrap_or(0) as u32,
         scroll_x: val["sx"].as_i64().unwrap_or(0) as i32,
         scroll_y: val["sy"].as_i64().unwrap_or(0) as i32,
-        scroll_height: val["sh"].as_u64().unwrap_or(800) as u32,
+        scroll_height: val["sh"].as_u64().unwrap_or(0) as u32,
         elements,
         text_excerpt: val["text_excerpt"].as_str().unwrap_or("").to_string(),
         delivery: "cdp_background".into(),
@@ -802,6 +962,71 @@ fn target_js_expr(element_index: Option<usize>, selector: Option<&str>) -> Resul
     ))
 }
 
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}... ({} bytes total)", &s[..end], s.len())
+}
+
+fn check_js_exception(res: &Value) -> Result<()> {
+    if let Some(exc) = res.get("exceptionDetails") {
+        let msg = exc["exception"]["description"]
+            .as_str()
+            .or_else(|| exc["text"].as_str())
+            .unwrap_or("JavaScript exception");
+        return Err(Error::tool(format!(
+            "JavaScript evaluation threw an exception: {}",
+            truncate_utf8(msg, 400)
+        )));
+    }
+    Ok(())
+}
+
+fn resolve_element_center_in_tab(
+    ws: &mut WsClient,
+    element_index: Option<usize>,
+    selector: Option<&str>,
+) -> Result<(i32, i32, String, String)> {
+    let expr = target_js_expr(element_index, selector)?;
+    let js = format!(
+        r#"(() => {{
+            const el = {expr};
+            if (!el) return {{ ok: false, error: 'element not found in DOM' }};
+            el.scrollIntoView({{ block: 'center', inline: 'center' }});
+            const r = el.getBoundingClientRect();
+            return {{
+                ok: true,
+                x: Math.round(r.left + r.width / 2),
+                y: Math.round(r.top + r.height / 2),
+                tag: (el.tagName || '').toLowerCase(),
+                name: (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 80)
+            }};
+        }})()"#
+    );
+    let res = ws.call(
+        "Runtime.evaluate",
+        json!({ "expression": js, "returnByValue": true, "awaitPromise": true }),
+    )?;
+    check_js_exception(&res)?;
+    let v = &res["result"]["value"];
+    if !v["ok"].as_bool().unwrap_or(false) {
+        return Err(Error::NotFound(format!(
+            "browser element not found in DOM ({}). Run `browser_snapshot` first.",
+            v["error"].as_str().unwrap_or("no match")
+        )));
+    }
+    let cx = v["x"].as_i64().unwrap_or(0) as i32;
+    let cy = v["y"].as_i64().unwrap_or(0) as i32;
+    let tag = v["tag"].as_str().unwrap_or("element").to_string();
+    let name = v["name"].as_str().unwrap_or("").to_string();
+    Ok((cx, cy, tag, name))
+}
+
 /// Perform a DOM / input action inside a browser tab over CDP without moving
 /// the user's physical mouse or changing desktop window focus.
 #[allow(clippy::too_many_arguments)]
@@ -814,19 +1039,60 @@ pub fn browser_action(
     text: Option<&str>,
     key: Option<&str>,
     coords: Option<(i32, i32)>,
+    end_coords: Option<(i32, i32)>,
     scroll_delta: Option<i32>,
 ) -> Result<BrowserActionReport> {
-    let port = resolve_cdp_port(cdp_port)?;
     let kind = action.trim().to_ascii_lowercase();
+    if !matches!(
+        kind.as_str(),
+        "click"
+            | "double_click"
+            | "right_click"
+            | "move"
+            | "hover"
+            | "drag"
+            | "fill"
+            | "type"
+            | "press"
+            | "key_press"
+            | "select"
+            | "scroll"
+            | "eval"
+            | "new_tab"
+            | "close_tab"
+            | "activate_tab"
+            | "close_browser"
+    ) {
+        return Err(Error::invalid(format!(
+            "unknown `browser_action` kind `{kind}` (expected `click`, `double_click`, `right_click`, `move`, `drag`, `fill`, `type`, `press`, `select`, `scroll`, `eval`, `new_tab`, `close_tab`, `activate_tab`, or `close_browser`)"
+        )));
+    }
+
+    let port = resolve_cdp_port(cdp_port)?;
 
     match kind.as_str() {
+        "close_browser" => {
+            browser_close(Some(port))?;
+            return Ok(BrowserActionReport {
+                cdp_port: port,
+                tab_id: String::new(),
+                action: "close_browser".into(),
+                url: String::new(),
+                title: String::new(),
+                verified: true,
+                delivery: "cdp_background".into(),
+                summary: format!("Closed Chrome CDP session on 127.0.0.1:{port}."),
+                value: None,
+            });
+        }
         "new_tab" => {
             let target_url = text
                 .or(selector)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("about:blank");
-            let path = format!("/json/new?{target_url}");
+            let encoded = url_encode_query_value(target_url);
+            let path = format!("/json/new?{encoded}");
             let body =
                 cdp_http_request(port, "PUT", &path).or_else(|_| cdp_http_get(port, &path))?;
             let val: Value = serde_json::from_str(&body).unwrap_or_default();
@@ -849,15 +1115,23 @@ pub fn browser_action(
         "close_tab" => {
             let tab = resolve_tab(port, tab_id)?;
             let _ = cdp_http_get(port, &format!("/json/close/{}", tab.id))?;
+            clear_active_tab(&tab.id);
+            std::thread::sleep(Duration::from_millis(60));
+            let still_open = list_tabs_on_port(port)
+                .map(|tabs| tabs.iter().any(|t| t.id == tab.id))
+                .unwrap_or(false);
             return Ok(BrowserActionReport {
                 cdp_port: port,
                 tab_id: tab.id.clone(),
                 action: "close_tab".into(),
                 url: tab.url,
                 title: tab.title,
-                verified: true,
+                verified: !still_open,
                 delivery: "cdp_background".into(),
-                summary: format!("Closed browser tab `{}`.", tab.id),
+                summary: format!(
+                    "Closed browser tab `{}` (verified={}).",
+                    tab.id, !still_open
+                ),
                 value: None,
             });
         }
@@ -885,7 +1159,9 @@ pub fn browser_action(
 
     match kind.as_str() {
         "click" => {
-            if element_index.is_some() || selector.map(str::trim).filter(|s| !s.is_empty()).is_some() {
+            if element_index.is_some()
+                || selector.map(str::trim).filter(|s| !s.is_empty()).is_some()
+            {
                 let expr = target_js_expr(element_index, selector)?;
                 let js = format!(
                     r#"(() => {{
@@ -912,6 +1188,7 @@ pub fn browser_action(
                     "Runtime.evaluate",
                     json!({ "expression": js, "returnByValue": true, "awaitPromise": true }),
                 )?;
+                check_js_exception(&res)?;
                 let v = &res["result"]["value"];
                 if !v["ok"].as_bool().unwrap_or(false) {
                     return Err(Error::NotFound(format!(
@@ -935,23 +1212,23 @@ pub fn browser_action(
                     summary: format!("Clicked <{tag}> `{name}` in background via CDP."),
                     value: Some(v.clone()),
                 })
-            } else if let Some((x, y)) = coords {
-                for (ev_type, button, count) in [
-                    ("mouseMoved", "none", 0),
-                    ("mousePressed", "left", 1),
-                    ("mouseReleased", "left", 1),
-                ] {
-                    ws.call(
+            } else if let Some((px, py)) = coords {
+                let (x, y) = map_browser_point(Some(&tab.id), px, py);
+                let cmds = vec![
+                    (
                         "Input.dispatchMouseEvent",
-                        json!({
-                            "type": ev_type,
-                            "x": x,
-                            "y": y,
-                            "button": button,
-                            "clickCount": count
-                        }),
-                    )?;
-                }
+                        json!({ "type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0, "clickCount": 0 }),
+                    ),
+                    (
+                        "Input.dispatchMouseEvent",
+                        json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1 }),
+                    ),
+                    (
+                        "Input.dispatchMouseEvent",
+                        json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1 }),
+                    ),
+                ];
+                ws.call_batch(&cmds)?;
                 let (url, title) = current_url_title(&mut ws, &tab);
                 Ok(BrowserActionReport {
                     cdp_port: port,
@@ -961,8 +1238,8 @@ pub fn browser_action(
                     title,
                     verified: true,
                     delivery: "cdp_background".into(),
-                    summary: format!("Dispatched CDP background click at ({x}, {y})."),
-                    value: None,
+                    summary: format!("Clicked ({x}, {y}) in background via CDP."),
+                    value: Some(json!({ "x": x, "y": y })),
                 })
             } else {
                 Err(Error::invalid(
@@ -970,11 +1247,175 @@ pub fn browser_action(
                 ))
             }
         }
+        "double_click" | "right_click" => {
+            let (x, y, label) = if element_index.is_some()
+                || selector.map(str::trim).filter(|s| !s.is_empty()).is_some()
+            {
+                let (cx, cy, tag, name) =
+                    resolve_element_center_in_tab(&mut ws, element_index, selector)?;
+                (cx, cy, format!("<{tag}> `{name}` ({cx}, {cy})"))
+            } else if let Some((px, py)) = coords {
+                let (mx, my) = map_browser_point(Some(&tab.id), px, py);
+                (mx, my, format!("({mx}, {my})"))
+            } else {
+                return Err(Error::invalid(format!(
+                    "`browser_action` `{kind}` requires `element_index`, `selector`, or `x` and `y`"
+                )));
+            };
+            let cmds = if kind == "right_click" {
+                vec![
+                    (
+                        "Input.dispatchMouseEvent",
+                        json!({ "type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0, "clickCount": 0 }),
+                    ),
+                    (
+                        "Input.dispatchMouseEvent",
+                        json!({ "type": "mousePressed", "x": x, "y": y, "button": "right", "buttons": 2, "clickCount": 1 }),
+                    ),
+                    (
+                        "Input.dispatchMouseEvent",
+                        json!({ "type": "mouseReleased", "x": x, "y": y, "button": "right", "buttons": 0, "clickCount": 1 }),
+                    ),
+                ]
+            } else {
+                vec![
+                    (
+                        "Input.dispatchMouseEvent",
+                        json!({ "type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0, "clickCount": 0 }),
+                    ),
+                    (
+                        "Input.dispatchMouseEvent",
+                        json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1 }),
+                    ),
+                    (
+                        "Input.dispatchMouseEvent",
+                        json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1 }),
+                    ),
+                    (
+                        "Input.dispatchMouseEvent",
+                        json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 2 }),
+                    ),
+                    (
+                        "Input.dispatchMouseEvent",
+                        json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 2 }),
+                    ),
+                ]
+            };
+            ws.call_batch(&cmds)?;
+            let (url, title) = current_url_title(&mut ws, &tab);
+            Ok(BrowserActionReport {
+                cdp_port: port,
+                tab_id: tab.id,
+                action: kind.clone(),
+                url,
+                title,
+                verified: true,
+                delivery: "cdp_background".into(),
+                summary: format!("Performed {kind} at {label} via CDP background."),
+                value: Some(json!({ "x": x, "y": y })),
+            })
+        }
+        "move" | "hover" => {
+            let (x, y) = if element_index.is_some()
+                || selector.map(str::trim).filter(|s| !s.is_empty()).is_some()
+            {
+                let (cx, cy, _, _) =
+                    resolve_element_center_in_tab(&mut ws, element_index, selector)?;
+                (cx, cy)
+            } else if let Some((px, py)) = coords {
+                map_browser_point(Some(&tab.id), px, py)
+            } else {
+                return Err(Error::invalid(
+                    "`browser_action` `move` requires `x`/`y` coordinates or `element_index`/`selector`",
+                ));
+            };
+            ws.call(
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mouseMoved",
+                    "x": x,
+                    "y": y,
+                    "button": "none",
+                    "buttons": 0,
+                    "clickCount": 0
+                }),
+            )?;
+            let (url, title) = current_url_title(&mut ws, &tab);
+            Ok(BrowserActionReport {
+                cdp_port: port,
+                tab_id: tab.id,
+                action: "move".into(),
+                url,
+                title,
+                verified: true,
+                delivery: "cdp_background".into(),
+                summary: format!("Moved browser pointer to ({x}, {y}) via CDP background."),
+                value: Some(json!({ "x": x, "y": y })),
+            })
+        }
+        "drag" => {
+            let (sx, sy) = if let Some((px, py)) = coords {
+                map_browser_point(Some(&tab.id), px, py)
+            } else if element_index.is_some()
+                || selector.map(str::trim).filter(|s| !s.is_empty()).is_some()
+            {
+                let (cx, cy, _, _) =
+                    resolve_element_center_in_tab(&mut ws, element_index, selector)?;
+                (cx, cy)
+            } else {
+                return Err(Error::invalid(
+                    "`browser_action` `drag` requires start `x`/`y` (or `element_index`/`selector`) and `end_x`/`end_y`",
+                ));
+            };
+            let (raw_ex, raw_ey) = end_coords.ok_or_else(|| {
+                Error::invalid("`browser_action` `drag` requires `end_x` and `end_y`")
+            })?;
+            let (ex, ey) = map_browser_point(Some(&tab.id), raw_ex, raw_ey);
+            let dist = (((ex - sx) as f64).hypot((ey - sy) as f64)).round() as usize;
+            let steps = (dist / 40).clamp(4, 10);
+            let mut cmds: Vec<(&str, Value)> = Vec::with_capacity(steps + 3);
+            cmds.push((
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseMoved", "x": sx, "y": sy, "button": "none", "buttons": 0, "clickCount": 0 }),
+            ));
+            cmds.push((
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mousePressed", "x": sx, "y": sy, "button": "left", "buttons": 1, "clickCount": 1 }),
+            ));
+            for i in 1..=steps {
+                let t = i as f64 / steps as f64;
+                let ix = (sx as f64 + (ex - sx) as f64 * t).round() as i32;
+                let iy = (sy as f64 + (ey - sy) as f64 * t).round() as i32;
+                cmds.push((
+                    "Input.dispatchMouseEvent",
+                    json!({ "type": "mouseMoved", "x": ix, "y": iy, "button": "left", "buttons": 1, "clickCount": 0 }),
+                ));
+            }
+            cmds.push((
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseReleased", "x": ex, "y": ey, "button": "left", "buttons": 0, "clickCount": 1 }),
+            ));
+            ws.call_batch(&cmds)?;
+            let (url, title) = current_url_title(&mut ws, &tab);
+            Ok(BrowserActionReport {
+                cdp_port: port,
+                tab_id: tab.id,
+                action: "drag".into(),
+                url,
+                title,
+                verified: true,
+                delivery: "cdp_background".into(),
+                summary: format!("Dragged ({sx}, {sy}) -> ({ex}, {ey}) in background via CDP."),
+                value: Some(json!({ "x": sx, "y": sy, "end_x": ex, "end_y": ey })),
+            })
+        }
         "fill" | "type" => {
             let input_text = text.ok_or_else(|| {
                 Error::invalid(format!("`browser_action` `{kind}` requires `text`"))
             })?;
-            if element_index.is_some() || selector.map(str::trim).filter(|s| !s.is_empty()).is_some() {
+            if element_index.is_some()
+                || selector.map(str::trim).filter(|s| !s.is_empty()).is_some()
+            {
                 let expr = target_js_expr(element_index, selector)?;
                 let clear_first = kind == "fill";
                 let text_lit = serde_json::to_string(input_text).unwrap_or_else(|_| "\"\"".into());
@@ -1015,6 +1456,7 @@ pub fn browser_action(
                     "Runtime.evaluate",
                     json!({ "expression": js, "returnByValue": true, "awaitPromise": true }),
                 )?;
+                check_js_exception(&res)?;
                 let v = &res["result"]["value"];
                 if !v["ok"].as_bool().unwrap_or(false) {
                     return Err(Error::NotFound(format!(
@@ -1054,7 +1496,7 @@ pub fn browser_action(
                     action: kind,
                     url,
                     title,
-                    verified: true,
+                    verified: false,
                     delivery: "cdp_background".into(),
                     summary: format!(
                         "Inserted {} char(s) into focused element via CDP.",
@@ -1081,13 +1523,14 @@ pub fn browser_action(
                     el.value = opt.value;
                     el.dispatchEvent(new Event('input', {{ bubbles: true }}));
                     el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                    return {{ ok: true, selected_value: el.value, selected_text: (opt.text || '').trim() }};
+                    return {{ ok: true, selected_value: el.value, selected_text: (opt.text || '').trim(), matched: el.value === opt.value }};
                 }})()"#
             );
             let res = ws.call(
                 "Runtime.evaluate",
                 json!({ "expression": js, "returnByValue": true }),
             )?;
+            check_js_exception(&res)?;
             let v = &res["result"]["value"];
             if !v["ok"].as_bool().unwrap_or(false) {
                 return Err(Error::NotFound(format!(
@@ -1095,6 +1538,7 @@ pub fn browser_action(
                     v["error"].as_str().unwrap_or("not found")
                 )));
             }
+            let verified = v["matched"].as_bool().unwrap_or(false);
             let (url, title) = current_url_title(&mut ws, &tab);
             Ok(BrowserActionReport {
                 cdp_port: port,
@@ -1102,7 +1546,7 @@ pub fn browser_action(
                 action: "select".into(),
                 url,
                 title,
-                verified: true,
+                verified,
                 delivery: "cdp_background".into(),
                 summary: format!(
                     "Selected option `{}` (value `{}`).",
@@ -1134,15 +1578,49 @@ pub fn browser_action(
         }
         "scroll" => {
             let delta = scroll_delta.unwrap_or(3);
-            let pixels = delta * 120;
-            let res = ws.call(
-                "Runtime.evaluate",
-                json!({
-                    "expression": format!("window.scrollBy(0, {pixels}); ({{scrollY: Math.round(window.scrollY)}})"),
-                    "returnByValue": true
-                }),
-            )?;
-            let sy = res["result"]["value"]["scrollY"].as_i64().unwrap_or(0);
+            let pixels = delta.saturating_mul(120);
+            let wheel_pos = if let Some((px, py)) = coords {
+                Some(map_browser_point(Some(&tab.id), px, py))
+            } else if element_index.is_some()
+                || selector.map(str::trim).filter(|s| !s.is_empty()).is_some()
+            {
+                resolve_element_center_in_tab(&mut ws, element_index, selector)
+                    .ok()
+                    .map(|(cx, cy, _, _)| (cx, cy))
+            } else {
+                None
+            };
+            if let Some((wx, wy)) = wheel_pos {
+                ws.call(
+                    "Input.dispatchMouseEvent",
+                    json!({
+                        "type": "mouseWheel",
+                        "x": wx,
+                        "y": wy,
+                        "deltaX": 0,
+                        "deltaY": pixels
+                    }),
+                )?;
+            } else {
+                let _ = ws.call(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": format!("window.scrollBy(0, {pixels}); true"),
+                        "returnByValue": true
+                    }),
+                )?;
+            }
+            let sy = ws
+                .call(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": "Math.round(window.scrollY || 0)",
+                        "returnByValue": true
+                    }),
+                )
+                .ok()
+                .and_then(|r| r["result"]["value"].as_i64())
+                .unwrap_or(0);
             let (url, title) = current_url_title(&mut ws, &tab);
             Ok(BrowserActionReport {
                 cdp_port: port,
@@ -1168,13 +1646,9 @@ pub fn browser_action(
                     "awaitPromise": true
                 }),
             )?;
-            if let Some(exc) = res.get("exceptionDetails") {
-                return Err(Error::tool(format!(
-                    "JavaScript evaluation threw an exception: {}",
-                    exc["text"].as_str().unwrap_or("exception")
-                )));
-            }
+            check_js_exception(&res)?;
             let val = res["result"]["value"].clone();
+            let val_str = truncate_utf8(&val.to_string(), 16 * 1024);
             let (url, title) = current_url_title(&mut ws, &tab);
             Ok(BrowserActionReport {
                 cdp_port: port,
@@ -1184,13 +1658,11 @@ pub fn browser_action(
                 title,
                 verified: true,
                 delivery: "cdp_background".into(),
-                summary: format!("Evaluated JavaScript in tab: {val}"),
+                summary: format!("Evaluated JavaScript in tab: {val_str}"),
                 value: Some(val),
             })
         }
-        other => Err(Error::invalid(format!(
-            "unknown `browser_action` kind `{other}` (expected `click`, `fill`, `type`, `press`, `select`, `scroll`, `eval`, `new_tab`, `close_tab`, or `activate_tab`)"
-        ))),
+        _ => unreachable!(),
     }
 }
 
@@ -1207,6 +1679,22 @@ pub fn browser_screenshot(
         std::fs::create_dir_all(parent)?;
     }
     let mut ws = WsClient::connect(&tab.ws_url)?;
+    let (css_w, css_h) = ws
+        .call(
+            "Runtime.evaluate",
+            json!({
+                "expression": "({w: Math.round(window.innerWidth || 0), h: Math.round(window.innerHeight || 0)})",
+                "returnByValue": true
+            }),
+        )
+        .ok()
+        .and_then(|r| {
+            let v = &r["result"]["value"];
+            Some((v["w"].as_u64()? as u32, v["h"].as_u64()? as u32))
+        })
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .unwrap_or((0, 0));
+
     let res = ws.call(
         "Page.captureScreenshot",
         json!({
@@ -1225,15 +1713,18 @@ pub fn browser_screenshot(
         .ok_or_else(|| Error::tool("CDP screenshot saved but PNG header was unreadable"))?;
     let _ = downscale_png(out_path, MAX_SCREENSHOT_EDGE);
     let sent = png_dimensions(out_path).unwrap_or(orig);
-    let scale = if orig.0 == 0 {
+    let logical_w = if css_w > 0 { css_w } else { orig.0 };
+    let logical_h = if css_h > 0 { css_h } else { orig.1 };
+    record_browser_capture_transform(&tab.id, logical_w, logical_h, sent.0, sent.1);
+    let scale = if logical_w == 0 {
         1.0
     } else {
-        sent.0 as f64 / orig.0 as f64
+        sent.0 as f64 / logical_w as f64
     };
     Ok(Capture {
         path: out_path.to_path_buf(),
-        orig_width: orig.0,
-        orig_height: orig.1,
+        orig_width: logical_w,
+        orig_height: logical_h,
         width: sent.0,
         height: sent.1,
         scale: if scale > 0.0 { scale } else { 1.0 },
@@ -1248,8 +1739,8 @@ pub fn browser_screenshot(
     })
 }
 
-/// Gracefully close the CDP browser instance on `cdp_port` and remove its
-/// temporary user-data directory.
+/// Gracefully close the CDP browser instance on `cdp_port`, terminate its PID
+/// if still alive, and remove its Rune-owned temporary user-data directory.
 pub fn browser_close(cdp_port: Option<u16>) -> Result<()> {
     let port = resolve_cdp_port(cdp_port)?;
     if let Ok(tab) = resolve_tab(port, None) {
@@ -1265,9 +1756,14 @@ pub fn browser_close(cdp_port: Option<u16>) -> Result<()> {
             }
         }
     }
-    let dir = short_cdp_profile_dir(port);
-    std::thread::sleep(Duration::from_millis(120));
-    let _ = std::fs::remove_dir_all(dir);
+    let (owned_pid, owned_dir) = take_owned_cdp_for_port(port);
+    std::thread::sleep(Duration::from_millis(150));
+    if let Some(pid) = owned_pid {
+        kill_pid(pid);
+    }
+    if let Some(dir) = owned_dir {
+        let _ = std::fs::remove_dir_all(dir);
+    }
     Ok(())
 }
 
@@ -1320,20 +1816,33 @@ fn dispatch_cdp_key(ws: &mut WsClient, raw: &str) -> Result<()> {
         other if other.chars().count() == 1 => {
             let ch = other.chars().next().unwrap_or(' ');
             let upper = ch.to_ascii_uppercase();
-            let code = if ch.is_ascii_alphabetic() {
-                format!("Key{upper}")
+            let (code, vk) = if ch.is_ascii_alphabetic() {
+                (format!("Key{upper}"), upper as u32)
             } else if ch.is_ascii_digit() {
-                format!("Digit{ch}")
+                (format!("Digit{ch}"), ch as u32)
             } else {
-                String::new()
+                let mapped = match ch {
+                    '-' | '_' => ("Minus", 189),
+                    '=' | '+' => ("Equal", 187),
+                    '[' | '{' => ("BracketLeft", 219),
+                    ']' | '}' => ("BracketRight", 221),
+                    '\\' | '|' => ("Backslash", 220),
+                    ';' | ':' => ("Semicolon", 186),
+                    '\'' | '"' => ("Quote", 222),
+                    ',' | '<' => ("Comma", 188),
+                    '.' | '>' => ("Period", 190),
+                    '/' | '?' => ("Slash", 191),
+                    '`' | '~' => ("Backquote", 192),
+                    _ => ("", if ch.is_ascii() { ch as u32 } else { 0 }),
+                };
+                (mapped.0.to_string(), mapped.1)
             };
-            (other.to_string(), code, upper as u32, "")
+            (other.to_string(), code, vk, "")
         }
         other => (other.to_string(), other.to_string(), 0, ""),
     };
 
     if dom_key == "Enter" && modifiers == 0 {
-        // Also trigger form submit / active element click if focused inside an input.
         let _ = ws.call(
             "Input.dispatchKeyEvent",
             json!({
@@ -1341,9 +1850,7 @@ fn dispatch_cdp_key(ws: &mut WsClient, raw: &str) -> Result<()> {
                 "key": "Enter",
                 "code": "Enter",
                 "windowsVirtualKeyCode": 13,
-                "nativeVirtualKeyCode": 13,
-                "text": "\r",
-                "unmodifiedText": "\r"
+                "nativeVirtualKeyCode": 13
             }),
         )?;
         let _ = ws.call(
@@ -1418,14 +1925,11 @@ fn cdp_http_request(port: u16, method: &str, path: &str) -> Result<String> {
     let mut chunk = [0u8; 4096];
     let mut header_end: Option<usize> = None;
     let mut content_len: Option<usize> = None;
+    let mut chunked = false;
     loop {
         let n = match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => n,
-            Err(e) if header_end.is_some() && content_len.is_none() => {
-                let _ = e;
-                break;
-            }
             Err(e) => return Err(Error::tool(format!("CDP HTTP read failed: {e}"))),
         };
         raw.extend_from_slice(&chunk[..n]);
@@ -1438,6 +1942,10 @@ fn cdp_http_request(port: u16, method: &str, path: &str) -> Result<String> {
                     if let Some((k, v)) = line.split_once(':') {
                         if k.trim().eq_ignore_ascii_case("Content-Length") {
                             content_len = v.trim().parse::<usize>().ok();
+                        } else if k.trim().eq_ignore_ascii_case("Transfer-Encoding")
+                            && v.to_ascii_lowercase().contains("chunked")
+                        {
+                            chunked = true;
                         }
                     }
                 }
@@ -1460,7 +1968,40 @@ fn cdp_http_request(port: u16, method: &str, path: &str) -> Result<String> {
             "CDP HTTP `{path}` returned {status_line}"
         )));
     }
+    if chunked {
+        return Ok(decode_chunked_body(body));
+    }
     Ok(body.to_string())
+}
+
+fn decode_chunked_body(body: &str) -> String {
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    let mut out = Vec::with_capacity(bytes.len());
+    while i < bytes.len() {
+        let Some(rel) = bytes[i..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_str = std::str::from_utf8(&bytes[i..i + rel])
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let Ok(len) = usize::from_str_radix(size_str, 16) else {
+            break;
+        };
+        i += rel + 2;
+        if len == 0 || i + len > bytes.len() {
+            break;
+        }
+        out.extend_from_slice(&bytes[i..i + len]);
+        i += len;
+        if bytes.get(i..i + 2) == Some(b"\r\n") {
+            i += 2;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Pure-Rust RFC 3174 SHA-1 digest used exclusively for RFC 6455
@@ -1538,10 +2079,18 @@ pub(crate) fn websocket_accept_key(client_key_b64: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(digest)
 }
 
+const MAX_WS_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
 struct WsClient {
     stream: TcpStream,
     buf: Vec<u8>,
     next_id: u64,
+}
+
+impl Drop for WsClient {
+    fn drop(&mut self) {
+        let _ = self.send_frame(0x8, &[]);
+    }
 }
 
 impl WsClient {
@@ -1637,6 +2186,17 @@ impl WsClient {
             let text = self.recv_text_message()?;
             let val: Value = serde_json::from_str(&text)
                 .map_err(|e| Error::tool(format!("invalid CDP JSON frame: {e}")))?;
+            if val.get("method").and_then(Value::as_str) == Some("Page.javascriptDialogOpening") {
+                let dismiss_id = self.next_id;
+                self.next_id += 1;
+                let dismiss = json!({
+                    "id": dismiss_id,
+                    "method": "Page.handleJavaScriptDialog",
+                    "params": { "accept": false }
+                });
+                let _ = self.send_frame(0x1, dismiss.to_string().as_bytes());
+                continue;
+            }
             if val.get("id").and_then(Value::as_u64) == Some(id) {
                 if let Some(err) = val.get("error") {
                     let msg = err["message"].as_str().unwrap_or("CDP error");
@@ -1645,6 +2205,49 @@ impl WsClient {
                 return Ok(val["result"].clone());
             }
         }
+    }
+
+    fn call_batch(&mut self, commands: &[(&str, Value)]) -> Result<()> {
+        if commands.is_empty() {
+            return Ok(());
+        }
+        let mut pending = std::collections::BTreeSet::new();
+        for (method, params) in commands {
+            let id = self.next_id;
+            self.next_id += 1;
+            let msg = json!({
+                "id": id,
+                "method": method,
+                "params": params
+            });
+            self.send_frame(0x1, msg.to_string().as_bytes())?;
+            pending.insert(id);
+        }
+        while !pending.is_empty() {
+            let text = self.recv_text_message()?;
+            let val: Value = serde_json::from_str(&text)
+                .map_err(|e| Error::tool(format!("invalid CDP JSON frame: {e}")))?;
+            if val.get("method").and_then(Value::as_str) == Some("Page.javascriptDialogOpening") {
+                let dismiss_id = self.next_id;
+                self.next_id += 1;
+                let dismiss = json!({
+                    "id": dismiss_id,
+                    "method": "Page.handleJavaScriptDialog",
+                    "params": { "accept": false }
+                });
+                let _ = self.send_frame(0x1, dismiss.to_string().as_bytes());
+                continue;
+            }
+            if let Some(id) = val.get("id").and_then(Value::as_u64) {
+                if pending.remove(&id) {
+                    if let Some(err) = val.get("error") {
+                        let msg = err["message"].as_str().unwrap_or("CDP error");
+                        return Err(Error::tool(format!("CDP batch command error: {msg}")));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<()> {
@@ -1714,6 +2317,11 @@ impl WsClient {
                 self.buf[9],
             ]) as usize
         };
+        if payload_len > MAX_WS_FRAME_BYTES {
+            return Err(Error::tool(format!(
+                "CDP WebSocket frame exceeded maximum allowed size ({payload_len} bytes)"
+            )));
+        }
         let mask_offset = header_len;
         if masked {
             header_len += 4;
@@ -1789,5 +2397,27 @@ mod tests {
             sock.display()
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn url_encode_and_chunked_decoding_and_ws_url_redaction_work() {
+        let encoded = url_encode_query_value("https://example.com/a b#frag\r\nX-Evil: 1");
+        assert!(!encoded.contains('\r') && !encoded.contains('\n') && !encoded.contains(' '));
+        assert!(encoded.contains("%20") && encoded.contains("%23"));
+
+        let decoded = decode_chunked_body("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n");
+        assert_eq!(decoded, "hello world");
+
+        let tab = BrowserTab {
+            id: "T1".into(),
+            title: "Test".into(),
+            url: "https://example.com".into(),
+            ws_url: "ws://127.0.0.1:9222/devtools/page/T1".into(),
+        };
+        let serialized = serde_json::to_string(&tab).unwrap();
+        assert!(
+            !serialized.contains("ws://"),
+            "ws_url must not leak to serialized model payload: {serialized}"
+        );
     }
 }

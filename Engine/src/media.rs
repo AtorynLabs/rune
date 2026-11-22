@@ -115,16 +115,20 @@ pub fn evictions(
     let mut count = kept.len();
     let mut cu_shots = kept.iter().filter(|(_, _, _, is_cu)| *is_cu).count();
     let mut out = Vec::new();
-    // Keep up to 40 recent screenshots before rolling eviction so multi-step GUI
-    // turns preserve exact-prefix prompt caching instead of busting the cache
-    // every 3 captures.
-    const MAX_HISTORY_CU_SHOTS: usize = 40;
-    for &(i, j, size, is_cu) in &kept {
-        if is_cu && cu_shots > MAX_HISTORY_CU_SHOTS {
-            out.push((i, j));
-            bytes = bytes.saturating_sub(size);
-            count = count.saturating_sub(1);
-            cu_shots = cu_shots.saturating_sub(1);
+    // Batch hysteresis eviction for computer_use screenshots: stay under the
+    // 20-image API ceiling while preserving exact-prefix prompt caching across
+    // multi-step GUI loops (evict oldest in a batch from >18 down to 10 instead
+    // of busting the cache 1-by-1 on every step).
+    const CU_SHOT_HIGH_WATER: usize = 18;
+    const CU_SHOT_LOW_WATER: usize = 10;
+    if cu_shots > CU_SHOT_HIGH_WATER {
+        for &(i, j, size, is_cu) in &kept {
+            if is_cu && cu_shots > CU_SHOT_LOW_WATER {
+                out.push((i, j));
+                bytes = bytes.saturating_sub(size);
+                count = count.saturating_sub(1);
+                cu_shots = cu_shots.saturating_sub(1);
+            }
         }
     }
     for (i, j, size, _) in kept {
@@ -2167,5 +2171,39 @@ mod tests {
             }
             other => panic!("expected extracted document text, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn computer_use_screenshots_use_batch_hysteresis_eviction() {
+        use crate::provider::Message;
+        let make_cu_msg = |idx: usize| -> Message {
+            let mut m =
+                Message::tool_result(format!("call_{idx}"), "computer_use", format!("shot {idx}"));
+            m.media.push(Attachment {
+                name: format!("shot_{idx}.png"),
+                mime: "image/png".into(),
+                path: format!("/tmp/session/tools_result/computer_use/shot_{idx}.png"),
+                size: 10_000,
+                ..Default::default()
+            });
+            m
+        };
+        // 18 historical screenshots stay untouched (under 20-image API ceiling, 100% cache hit).
+        let mut msgs: Vec<Message> = (0..18).map(make_cu_msg).collect();
+        msgs.push(Message::user("next"));
+        let ev18 = evictions(&msgs, Some(18), 30 * 1024 * 1024, 200);
+        assert!(ev18.is_empty(), "18 cu shots must not evict: {ev18:?}");
+
+        // 19th historical screenshot triggers batch prune from 19 down to 10 (evicting 9 oldest).
+        let mut msgs19: Vec<Message> = (0..19).map(make_cu_msg).collect();
+        msgs19.push(Message::user("next"));
+        let ev19 = evictions(&msgs19, Some(19), 30 * 1024 * 1024, 200);
+        assert_eq!(
+            ev19.len(),
+            9,
+            "batch hysteresis must evict 9 oldest leaving 10"
+        );
+        assert_eq!(ev19.first(), Some(&(0, 0)));
+        assert_eq!(ev19.last(), Some(&(8, 0)));
     }
 }

@@ -118,7 +118,7 @@ impl Tool for ComputerUse {
     fn declaration(&self) -> ToolDecl {
         ToolDecl {
             name: self.name().into(),
-            description: "Automate desktop applications and browsers. Prefer `launch_chrome` + `browser_*` (CDP background mode, 0% cursor/focus interruption) for web tasks, `list_apps` before `launch_app` to see installed software, and `target_element` with `window_handle` for background accessibility actions before raw `x`/`y` coordinates.".into(),
+            description: "Automate browsers and desktop GUI apps. For web/canvas tasks, prefer `launch_chrome` + `browser_*` (CDP background, 0% cursor/focus interruption; supports `drag`, `move`, `double_click`, `right_click`, `click`, `fill`, `type`, `press`, `scroll`, `eval`). For native apps, check `list_apps` before `launch_app`, prefer `target_element` + `window_handle` (background accessibility) over raw `x`/`y`, and use `batch` with `capture_after: true` for multi-step sequences.".into(),
             parameters: flat_schema(
                 json!({
                     "operation": {
@@ -150,58 +150,58 @@ impl Tool for ComputerUse {
                             "browser_action",
                             "browser_screenshot"
                         ],
-                        "description": "Action to perform. Discovery: `status` reports display/input/CDP capabilities; `list_apps` lists installed GUI applications (filter with `app`); `list_windows` returns open windows and handles; `inspect_tree` lists accessibility elements in `window_handle`. Browser (background CDP, never steals cursor/focus): `list_chrome_profiles`, `launch_chrome`, `browser_tabs`, `browser_navigate`, `browser_snapshot`, `browser_action`, `browser_screenshot`. Desktop GUI: `launch_app` opens an app and returns its `window_handle`; `screenshot` captures a window or screen; `focus_window` raises a window; `click`/`double_click`/`right_click`/`middle_click`/`drag`/`move`/`scroll`/`type_text`/`key_press` drive GUI controls (using background accessibility first when `target_element` + `window_handle` are provided); `wait` pauses; `batch` runs multiple steps in one call."
+                        "description": "Discovery: `status`, `list_apps` (filter via `app`), `list_windows`, `inspect_tree`. Browser CDP (background): `list_chrome_profiles`, `launch_chrome`, `browser_tabs`, `browser_navigate`, `browser_snapshot`, `browser_action`, `browser_screenshot`. Desktop GUI: `launch_app`, `screenshot`, `focus_window`, `click`/`double_click`/`right_click`/`middle_click`/`drag`/`move`/`scroll`/`type_text`/`key_press`, `wait`, `batch`."
                     },
                     "window_handle": {
                         "type": "string",
-                        "description": "Target window handle (or title/app substring or `pid:<N>`) from `launch_app` or `list_windows`. Required for `target_element` and window-scoped captures/input."
+                        "description": "Window handle, title/app substring, or `pid:<N>` from `launch_app`/`list_windows`."
                     },
                     "target_element": {
                         "type": "string",
-                        "description": "Accessibility element name/label inside `window_handle` (from `inspect_tree`). Invoked in the background when the toolkit exposes an accessibility action, or resolved to its center coordinates."
+                        "description": "Accessibility element label inside `window_handle` (from `inspect_tree`)."
                     },
                     "x": {
                         "type": "integer",
-                        "description": "X coordinate in pixels (from the latest screenshot of `window_handle` or `browser_screenshot`) for pointer actions or `drag` start."
+                        "description": "Start/target X pixel from the latest screenshot (auto-mapped to OS/CSS coords)."
                     },
                     "y": {
                         "type": "integer",
-                        "description": "Y coordinate in pixels (from the latest screenshot of `window_handle` or `browser_screenshot`) for pointer actions or `drag` start."
+                        "description": "Start/target Y pixel from the latest screenshot (auto-mapped to OS/CSS coords)."
                     },
                     "end_x": {
                         "type": "integer",
-                        "description": "Ending X coordinate in pixels for `drag`."
+                        "description": "Drag end X pixel (desktop `drag` or `browser_action` `drag`)."
                     },
                     "end_y": {
                         "type": "integer",
-                        "description": "Ending Y coordinate in pixels for `drag`."
+                        "description": "Drag end Y pixel (desktop `drag` or `browser_action` `drag`)."
                     },
                     "scroll_delta": {
                         "type": "integer",
-                        "description": "Vertical scroll notches for `scroll` or `browser_action` `scroll` (positive scrolls down, negative scrolls up)."
+                        "description": "Vertical scroll notches (+ down, - up)."
                     },
                     "text": {
                         "type": "string",
-                        "description": "Text string for `type_text`, or input value / JS expression for `browser_action` (`fill`, `type`, `select`, `eval`)."
+                        "description": "Text for `type_text` or `browser_action` (`fill`/`type`/`select`/`eval`)."
                     },
                     "key": {
                         "type": "string",
-                        "description": "Key or chord for `key_press` or `browser_action` `press`: `Return`, `Escape`, `Tab`, `Up`, `ctrl+l`, `alt+F4`, `ctrl+shift+t`."
+                        "description": "Key or chord (`Return`, `Escape`, `Tab`, `Up`, `ctrl+l`, `alt+F4`)."
                     },
                     "wait_ms": {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 60000,
-                        "description": "Milliseconds to pause for `wait` (and for a `wait` step inside `batch`)."
+                        "description": "Pause duration in ms."
                     },
                     "capture_after": {
                         "type": "boolean",
-                        "description": "Set true to attach a screenshot of the target window (or CDP browser tab) after this action. Requires image modality."
+                        "description": "Attach a screenshot after the action (requires vision modality)."
                     },
                     "actions": {
                         "type": "array",
                         "maxItems": 40,
-                        "description": "Steps for `batch`, run in order and stopped at the first failure. Each entry is an object with `operation` plus that action's fields.",
+                        "description": "Ordered steps for `batch` (stops on first error).",
                         "items": {
                             "type": "object",
                             "additionalProperties": false,
@@ -226,66 +226,69 @@ impl Tool for ComputerUse {
                                         "browser_snapshot",
                                         "browser_action",
                                         "browser_screenshot"
-                                    ],
-                                    "description": "The step to run."
+                                    ]
                                 },
-                                "window_handle": {"type": "string", "description": "Window for this step; inherits the batch's `window_handle` when omitted."},
-                                "target_element": {"type": "string", "description": "Accessibility element to act on."},
-                                "x": {"type": "integer", "description": "X pixel coordinate."},
-                                "y": {"type": "integer", "description": "Y pixel coordinate."},
-                                "end_x": {"type": "integer", "description": "Drag ending X coordinate."},
-                                "end_y": {"type": "integer", "description": "Drag ending Y coordinate."},
-                                "scroll_delta": {"type": "integer", "description": "Scroll notches."},
-                                "text": {"type": "string", "description": "Text to type or fill."},
-                                "key": {"type": "string", "description": "Key or chord to press."},
-                                "wait_ms": {"type": "integer", "minimum": 0, "maximum": 60000, "description": "Milliseconds to pause for a `wait` step."},
-                                "url": {"type": "string", "description": "URL for `browser_navigate`."},
-                                "tab_id": {"type": "string", "description": "Browser tab ID for `browser_*` steps."},
-                                "browser_do": {"type": "string", "description": "Sub-action for `browser_action` (`click`, `fill`, `type`, `press`, `select`, `scroll`, `eval`)."},
-                                "element_index": {"type": "integer", "minimum": 1, "description": "1-based element index from `browser_snapshot`."},
-                                "selector": {"type": "string", "description": "CSS selector or visible label for `browser_action`."}
+                                "window_handle": {"type": "string"},
+                                "target_element": {"type": "string"},
+                                "x": {"type": "integer"},
+                                "y": {"type": "integer"},
+                                "end_x": {"type": "integer"},
+                                "end_y": {"type": "integer"},
+                                "scroll_delta": {"type": "integer"},
+                                "text": {"type": "string"},
+                                "key": {"type": "string"},
+                                "wait_ms": {"type": "integer", "minimum": 0, "maximum": 60000},
+                                "url": {"type": "string"},
+                                "tab_id": {"type": "string"},
+                                "browser_do": {"type": "string"},
+                                "element_index": {"type": "integer", "minimum": 1},
+                                "selector": {"type": "string"}
                             }
                         }
                     },
                     "app": {
                         "type": "string",
-                        "description": "Application executable or name for `launch_app` (e.g. `libreoffice --draw` or `kcalc`), or optional search filter for `list_apps`."
+                        "description": "App name/command for `launch_app`, or search filter for `list_apps`."
                     },
                     "args": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Optional extra CLI arguments passed to `launch_app`."
+                        "description": "Extra CLI arguments for `launch_app`."
                     },
                     "chrome_profile": {
                         "type": "string",
-                        "description": "Optional Chrome profile directory (`Default`, `Profile 1`), display name, or email from `list_chrome_profiles` for `launch_chrome`."
+                        "description": "Chrome profile dir/name/email for `launch_chrome`."
                     },
                     "guest": {
                         "type": "boolean",
-                        "description": "Set true with `launch_chrome` to open a Guest browser session."
+                        "description": "Open Guest mode in `launch_chrome`."
                     },
                     "headless": {
                         "type": "boolean",
-                        "description": "Optional: set true with `launch_chrome` only when headless off-screen browser execution is explicitly desired (default false so the browser window is visible to the user)."
+                        "description": "Run `launch_chrome` off-screen (default false so window is visible)."
                     },
                     "url": {
                         "type": "string",
-                        "description": "URL to open for `launch_chrome` or `browser_navigate` (also accepts `back`, `forward`, or `reload` in `browser_navigate`)."
+                        "description": "URL for `launch_chrome`/`browser_navigate` (or `back`/`forward`/`reload`)."
                     },
                     "debug_port": {
                         "type": "integer",
                         "minimum": 1024,
                         "maximum": 65535,
-                        "description": "Optional Chrome DevTools Protocol port (1024..65535). Chosen automatically on `launch_chrome` and remembered for `browser_*` calls when omitted."
+                        "description": "Optional CDP port (auto-chosen and remembered when omitted)."
                     },
                     "tab_id": {
                         "type": "string",
-                        "description": "Optional CDP tab ID (or title/URL substring) from `launch_chrome` or `browser_tabs`. Defaults to the active CDP tab."
+                        "description": "CDP tab ID or title/URL substring (defaults to active tab)."
                     },
                     "browser_do": {
                         "type": "string",
                         "enum": [
                             "click",
+                            "double_click",
+                            "right_click",
+                            "move",
+                            "drag",
                             "fill",
                             "type",
                             "press",
@@ -294,18 +297,19 @@ impl Tool for ComputerUse {
                             "eval",
                             "new_tab",
                             "close_tab",
-                            "activate_tab"
+                            "activate_tab",
+                            "close_browser"
                         ],
-                        "description": "Action for `browser_action`: `click` (by `element_index`, `selector`, or `x`/`y`), `fill` (replaces input value with `text`), `type` (appends `text`), `press` (sends `key`), `select` (chooses `<select>` option matching `text`), `scroll` (by `scroll_delta`), `eval` (runs JS in `text`), or `new_tab`/`close_tab`/`activate_tab`."
+                        "description": "CDP tab sub-action: pointer (`click`/`double_click`/`right_click`/`move`/`drag` via `element_index`/`selector`/`x`,`y`+`end_x`,`end_y`), input (`fill`/`type`/`press`/`select`/`scroll`), `eval` (JS in `text`), or tab/browser lifecycle."
                     },
                     "element_index": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "1-based interactive DOM element index returned by `browser_snapshot` for `browser_action`."
+                        "description": "1-based index from `browser_snapshot`."
                     },
                     "selector": {
                         "type": "string",
-                        "description": "CSS selector (e.g. `#search`, `input[name=q]`) or visible button/link text for `browser_action`."
+                        "description": "CSS selector or visible label for `browser_action`."
                     }
                 }),
                 &["operation"],
@@ -443,17 +447,43 @@ impl Tool for ComputerUse {
             "browser_screenshot" => "computer_use browser_screenshot".to_string(),
             "browser_action" => {
                 let sub = field_opt_str(args, "browser_do").unwrap_or("click");
-                let tgt = args
-                    .get("element_index")
-                    .and_then(Value::as_u64)
-                    .map(|i| format!("#{i}"))
-                    .or_else(|| {
-                        field_opt_str(args, "selector")
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(|s| format!("`{}`", preview_text(s, 32)))
-                    })
-                    .unwrap_or_default();
+                let tgt = if sub == "drag" {
+                    let from = coords_of(args)
+                        .map(|(x, y)| format!("{x},{y}"))
+                        .unwrap_or_else(|| "?".into());
+                    let to = match (
+                        args.get("end_x").and_then(Value::as_i64),
+                        args.get("end_y").and_then(Value::as_i64),
+                    ) {
+                        (Some(ex), Some(ey)) => format!("{ex},{ey}"),
+                        _ => "?".into(),
+                    };
+                    format!("{from} -> {to}")
+                } else if sub == "press" {
+                    field_opt_str(args, "key")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .unwrap_or_default()
+                } else if sub == "eval" {
+                    field_opt_str(args, "text")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!("`{}`", preview_text(s, 40)))
+                        .unwrap_or_default()
+                } else {
+                    args.get("element_index")
+                        .and_then(Value::as_u64)
+                        .map(|i| format!("#{i}"))
+                        .or_else(|| {
+                            field_opt_str(args, "selector")
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| format!("`{}`", preview_text(s, 32)))
+                        })
+                        .or_else(|| coords_of(args).map(|(x, y)| format!("{x},{y}")))
+                        .unwrap_or_default()
+                };
                 if tgt.is_empty() {
                     format!("computer_use browser_action {sub}")
                 } else {
@@ -1087,6 +1117,7 @@ impl ComputerUse {
                         "pid": report.pid,
                         "window_handle": report.window_handle,
                         "window_title": report.window_title,
+                        "workspace": report.workspace,
                         "delivery": "cdp_background",
                     })),
                 )
@@ -1140,6 +1171,13 @@ impl ComputerUse {
                 let text = field_opt_str(args, "text");
                 let key = field_opt_str(args, "key");
                 let coords = coords_of(args).map(|(x, y)| (x as i32, y as i32));
+                let end_coords = match (
+                    args.get("end_x").and_then(Value::as_i64),
+                    args.get("end_y").and_then(Value::as_i64),
+                ) {
+                    (Some(ex), Some(ey)) => Some((ex as i32, ey as i32)),
+                    _ => None,
+                };
                 let scroll_delta = args
                     .get("scroll_delta")
                     .and_then(Value::as_i64)
@@ -1153,6 +1191,7 @@ impl ComputerUse {
                     text,
                     key,
                     coords,
+                    end_coords,
                     scroll_delta,
                 )?;
                 let payload = serde_json::to_value(&report)?;
@@ -1303,6 +1342,26 @@ mod tests {
             "isolated_workspace",
         ] {
             assert!(!schema_str.contains(forbidden), "{forbidden}");
+        }
+        assert!(
+            schema_str.len() < 8500,
+            "computer_use schema must stay lean to minimize per-turn token tax (got {} bytes)",
+            schema_str.len()
+        );
+        for bdo in [
+            "drag",
+            "move",
+            "double_click",
+            "right_click",
+            "close_browser",
+        ] {
+            tool()
+                .validate(&json!({
+                    "action": "test browser op",
+                    "operation": "browser_action",
+                    "browser_do": bdo
+                }))
+                .unwrap_or_else(|e| panic!("browser_do `{bdo}` failed validation: {e}"));
         }
     }
 

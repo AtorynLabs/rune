@@ -40,6 +40,8 @@ pub struct LaunchReport {
     pub cdp_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
 }
 
 /// Split an application launch string such as `"libreoffice --draw"` into
@@ -90,8 +92,8 @@ fn clean_desktop_exec(raw_exec: &str) -> Option<(String, String)> {
     }
     let kept_args: Vec<String> = args
         .into_iter()
-        .filter(|a| {
-            !matches!(
+        .filter_map(|a| {
+            if matches!(
                 a.as_str(),
                 "%f" | "%F"
                     | "%u"
@@ -105,7 +107,20 @@ fn clean_desktop_exec(raw_exec: &str) -> Option<(String, String)> {
                     | "%N"
                     | "%v"
                     | "%m"
-            ) && !a.starts_with('%')
+            ) || (a.starts_with('%') && !a.starts_with("%%"))
+            {
+                return None;
+            }
+            // Drop options carrying embedded freedesktop placeholders like `--file=%f`.
+            if [
+                "%f", "%F", "%u", "%U", "%i", "%c", "%k", "%d", "%D", "%n", "%N", "%v", "%m",
+            ]
+            .iter()
+            .any(|code| a.contains(code))
+            {
+                return None;
+            }
+            Some(a.replace("%%", "%"))
         })
         .collect();
     let full = if kept_args.is_empty() {
@@ -442,48 +457,68 @@ fn spawn_detached_silent(program: &str, args: &[String]) -> std::io::Result<u32>
 }
 
 fn find_new_window(
-    before: &[WindowInfo],
-    pid: u32,
+    before: Option<&[WindowInfo]>,
+    pid: Option<u32>,
     prog_hint: &str,
     timeout: Duration,
 ) -> Option<WindowInfo> {
-    let before_handles: BTreeSet<&str> = before.iter().map(|w| w.handle.as_str()).collect();
+    let before_handles: Option<BTreeSet<&str>> =
+        before.map(|list| list.iter().map(|w| w.handle.as_str()).collect());
+    let valid_pid = pid.filter(|&p| p > 0);
     let hint_lower = Path::new(prog_hint)
         .file_stem()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_else(|| prog_hint.to_ascii_lowercase());
+    let matches_hint = |w: &WindowInfo| -> bool {
+        !hint_lower.is_empty()
+            && (w.app.to_ascii_lowercase().contains(&hint_lower)
+                || w.title.to_ascii_lowercase().contains(&hint_lower))
+    };
+    let is_new = |w: &WindowInfo| -> bool {
+        before_handles
+            .as_ref()
+            .is_some_and(|set| !set.contains(w.handle.as_str()))
+    };
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         invalidate_window_cache();
         if let Ok(current) = list_windows() {
             // 1. Exact PID match on a newly opened window
+            if let Some(p) = valid_pid {
+                if let Some(w) = current.iter().find(|w| w.pid == Some(p) && is_new(w)) {
+                    return Some(w.clone());
+                }
+            }
+            // 2. Newly appeared window matching the application hint
             if let Some(w) = current
                 .iter()
-                .find(|w| w.pid == Some(pid) && !before_handles.contains(w.handle.as_str()))
+                .find(|w| is_new(w) && matches_hint(w) && w.width > 20 && w.height > 20)
             {
                 return Some(w.clone());
             }
-            // 2. Any newly appeared window not present before spawn
-            if let Some(w) = current.iter().find(|w| {
-                !before_handles.contains(w.handle.as_str()) && w.width > 20 && w.height > 20
-            }) {
-                return Some(w.clone());
+            // 3. Exact PID match even if window listing before launch was unavailable
+            if let Some(p) = valid_pid {
+                if let Some(w) = current.iter().find(|w| w.pid == Some(p)) {
+                    return Some(w.clone());
+                }
             }
-            // 3. Exact PID match even if handle existed
-            if let Some(w) = current.iter().find(|w| w.pid == Some(pid)) {
-                return Some(w.clone());
+            // 4. Any newly appeared sizable window (only when pre-launch snapshot succeeded)
+            if before_handles.is_some() {
+                if let Some(w) = current
+                    .iter()
+                    .find(|w| is_new(w) && w.width > 20 && w.height > 20)
+                {
+                    return Some(w.clone());
+                }
             }
         }
         std::thread::sleep(Duration::from_millis(140));
     }
-    // 4. Fallback: match by program name if it is a single-instance app that reused an existing window
+    // 5. Fallback: match by program name if it is a single-instance app that reused an existing window
     invalidate_window_cache();
     if !hint_lower.is_empty() {
         if let Ok(current) = list_windows() {
-            if let Some(w) = current.iter().find(|w| {
-                w.app.to_ascii_lowercase().contains(&hint_lower)
-                    || w.title.to_ascii_lowercase().contains(&hint_lower)
-            }) {
+            if let Some(w) = current.iter().find(|w| matches_hint(w)) {
                 return Some(w.clone());
             }
         }
@@ -621,14 +656,18 @@ pub fn launch_app(app: &str, extra_args: &[String]) -> Result<LaunchReport> {
             return Err(app_not_found_error(trimmed));
         };
         if is_lnk {
-            let mut a = vec![
-                "/C".to_string(),
-                "start".to_string(),
-                String::new(),
-                target.clone(),
-            ];
-            a.extend(combined_extra.iter().cloned());
-            ("cmd".to_string(), a, target, false)
+            let ps_quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
+            let mut script = format!("Start-Process -FilePath {}", ps_quote(&target));
+            if !combined_extra.is_empty() {
+                let arg_list: Vec<String> = combined_extra.iter().map(|x| ps_quote(x)).collect();
+                script.push_str(&format!(" -ArgumentList @({})", arg_list.join(", ")));
+            }
+            (
+                "powershell".to_string(),
+                vec!["-NoProfile".to_string(), "-Command".to_string(), script],
+                target,
+                false,
+            )
         } else {
             (target.clone(), combined_extra.clone(), target, false)
         }
@@ -641,7 +680,7 @@ pub fn launch_app(app: &str, extra_args: &[String]) -> Result<LaunchReport> {
         return Err(app_not_found_error(trimmed));
     };
 
-    let before = list_windows().unwrap_or_default();
+    let before = list_windows().ok();
     let pid = if sync_launcher {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         super::run_cmd(&program, &refs)
@@ -656,8 +695,8 @@ pub fn launch_app(app: &str, extra_args: &[String]) -> Result<LaunchReport> {
     invalidate_window_cache();
 
     let win = find_new_window(
-        &before,
-        pid.unwrap_or(0),
+        before.as_deref(),
+        pid,
         &parsed_prog,
         Duration::from_millis(3500),
     );
@@ -684,6 +723,7 @@ pub fn launch_app(app: &str, extra_args: &[String]) -> Result<LaunchReport> {
         window_title: win.as_ref().map(|w| w.title.clone()),
         cdp_port: None,
         tab_id: None,
+        workspace: None,
     })
 }
 

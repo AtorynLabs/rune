@@ -140,23 +140,38 @@ public class RuneWin {
         .collect())
 }
 
+fn is_pure_hwnd(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        if !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            if let Ok(val) = i64::from_str_radix(hex, 16) {
+                return Some(val.to_string());
+            }
+        }
+        return None;
+    }
+    if let Ok(val) = trimmed.parse::<i64>() {
+        if val != 0 {
+            return Some(val.to_string());
+        }
+    }
+    None
+}
+
 fn resolve_hwnd_numeric(handle: Option<&str>) -> Option<String> {
     let h = handle.map(str::trim).filter(|s| !s.is_empty())?;
     if let Some(win) = find_matching_window(Some(h)) {
-        let digits: String = win
-            .handle
-            .chars()
-            .filter(|c| c.is_ascii_digit() || *c == '-')
-            .collect();
-        if !digits.is_empty() {
-            return Some(digits);
+        if let Some(num) = is_pure_hwnd(&win.handle) {
+            return Some(num);
         }
     }
-    let digits: String = h
-        .chars()
-        .filter(|c| c.is_ascii_digit() || *c == '-')
-        .collect();
-    (!digits.is_empty()).then_some(digits)
+    is_pure_hwnd(h)
 }
 
 pub fn focus_window(win: &WindowInfo) -> Result<()> {
@@ -581,7 +596,18 @@ if ("{hwnd}" -ne "") {{
     $pw = [RuneCap]::PrintWindow($h, $hdc, 2)
     if (-not $pw) {{ $pw = [RuneCap]::PrintWindow($h, $hdc, 0) }}
     $g.ReleaseHdc($hdc)
-    if ($pw) {{ $mode = "win32_print_window" }}
+    if ($pw) {{
+        $nonBlack = $false
+        $stepX = [Math]::Max(1, [int]($bmp.Width / 8))
+        $stepY = [Math]::Max(1, [int]($bmp.Height / 8))
+        for ($sy = $stepY; $sy -lt $bmp.Height -and -not $nonBlack; $sy += $stepY) {{
+            for ($sx = $stepX; $sx -lt $bmp.Width -and -not $nonBlack; $sx += $stepX) {{
+                $px = $bmp.GetPixel($sx, $sy)
+                if ($px.R -ne 0 -or $px.G -ne 0 -or $px.B -ne 0) {{ $nonBlack = $true }}
+            }}
+        }}
+        if ($nonBlack) {{ $mode = "win32_print_window" }}
+    }}
 }}
 if ($mode -ne "win32_print_window") {{
     $g.CopyFromScreen({x}, {y}, 0, 0, $bmp.Size)
@@ -710,7 +736,7 @@ pub fn pointer_drag(from: (i32, i32), to: (i32, i32), button: &str, humanize: bo
 }
 
 pub fn pointer_scroll(delta: i32) -> Result<()> {
-    let wheel_amount = -(delta) * 120;
+    let wheel_amount = delta.saturating_neg().saturating_mul(120);
     let wheel_amount = if wheel_amount == 0 {
         -120
     } else {

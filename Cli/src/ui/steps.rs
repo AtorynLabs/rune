@@ -881,15 +881,17 @@ fn computer_use_bullet(tool: &Tool, args: Option<&Value>) -> Bullet {
             Bullet::new("Key", str_of("key").unwrap_or_default()).with_note(note)
         }
         "launch_app" => {
-            let ws = detail
-                .and_then(|d| d.get("workspace"))
-                .and_then(Value::as_str);
+            let win = detail
+                .and_then(|d| d.get("window_title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let pid = detail
                 .and_then(|d| d.get("pid"))
                 .and_then(Value::as_u64)
                 .map(|p| format!("PID {p}"))
                 .unwrap_or_else(pid_note);
-            let note = match (ws, pid.is_empty()) {
+            let note = match (win, pid.is_empty()) {
                 (Some(w), false) => format!("{w} · {pid}"),
                 (Some(w), true) => w.to_string(),
                 (None, _) => pid,
@@ -918,21 +920,30 @@ fn computer_use_bullet(tool: &Tool, args: Option<&Value>) -> Bullet {
                 Some(u) => format!("{who} → {u}"),
                 None => who,
             };
-            let port = detail
+            let mut notes = Vec::new();
+            if let Some(p) = detail
                 .and_then(|d| d.get("debug_port"))
                 .and_then(Value::as_u64)
-                .map(|p| format!("CDP :{p}"));
+            {
+                notes.push(format!("CDP :{p}"));
+            }
+            if let Some(ws) = detail
+                .and_then(|d| d.get("workspace"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                notes.push(ws.to_string());
+            }
             let pid = detail
                 .and_then(|d| d.get("pid"))
                 .and_then(Value::as_u64)
                 .map(|p| format!("PID {p}"))
                 .unwrap_or_else(pid_note);
-            let note = match (port, pid.is_empty()) {
-                (Some(p), false) => format!("{p} · {pid}"),
-                (Some(p), true) => p,
-                (None, _) => pid,
-            };
-            Bullet::new("Browser", target).with_note(note)
+            if !pid.is_empty() {
+                notes.push(pid);
+            }
+            Bullet::new("Browser", target).with_note(notes.join(" · "))
         }
         "browser_tabs" => {
             let count = detail
@@ -966,13 +977,72 @@ fn computer_use_bullet(tool: &Tool, args: Option<&Value>) -> Bullet {
         }
         "browser_action" => {
             let sub = str_of("browser_do").unwrap_or_else(|| "click".into());
-            let target = args
-                .and_then(|a| a.get("element_index"))
-                .and_then(Value::as_u64)
-                .map(|i| format!("#{i}"))
-                .or_else(|| str_of("selector"))
-                .or_else(coords)
-                .unwrap_or_else(|| "page".into());
+            let flat_snippet = |s: &str, max: usize| -> String {
+                let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                if one.chars().count() <= max {
+                    one
+                } else {
+                    format!("{}…", one.chars().take(max).collect::<String>())
+                }
+            };
+            let target = match sub.as_str() {
+                "drag" => {
+                    let from = coords()
+                        .or_else(|| {
+                            args.and_then(|a| a.get("element_index"))
+                                .and_then(Value::as_u64)
+                                .map(|i| format!("#{i}"))
+                        })
+                        .or_else(|| str_of("selector"))
+                        .unwrap_or_else(|| "(?, ?)".into());
+                    let to = match (
+                        args.and_then(|a| a.get("end_x")).and_then(Value::as_i64),
+                        args.and_then(|a| a.get("end_y")).and_then(Value::as_i64),
+                    ) {
+                        (Some(ex), Some(ey)) => format!("({ex}, {ey})"),
+                        _ => "(?, ?)".into(),
+                    };
+                    format!("{from} → {to}")
+                }
+                "press" | "key_press" => str_of("key")
+                    .or_else(|| str_of("text"))
+                    .unwrap_or_else(|| "key".into()),
+                "scroll" => {
+                    let delta = args
+                        .and_then(|a| a.get("scroll_delta"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(3);
+                    if delta >= 0 {
+                        format!("down {delta}")
+                    } else {
+                        format!("up {}", -delta)
+                    }
+                }
+                "eval" => str_of("text")
+                    .or_else(|| str_of("selector"))
+                    .map(|s| flat_snippet(&s, 44))
+                    .unwrap_or_else(|| "script".into()),
+                "fill" | "type" => {
+                    let who = args
+                        .and_then(|a| a.get("element_index"))
+                        .and_then(Value::as_u64)
+                        .map(|i| format!("#{i}"))
+                        .or_else(|| str_of("selector"))
+                        .unwrap_or_else(|| "focused".into());
+                    match str_of("text") {
+                        Some(t) => format!("{who} \"{}\"", flat_snippet(&t, 28)),
+                        None => who,
+                    }
+                }
+                "close_browser" => "session".into(),
+                _ => args
+                    .and_then(|a| a.get("element_index"))
+                    .and_then(Value::as_u64)
+                    .map(|i| format!("#{i}"))
+                    .or_else(|| str_of("selector"))
+                    .or_else(coords)
+                    .unwrap_or_else(|| "page".into()),
+            };
             Bullet::new("CDP", format!("{sub} {target}")).with_note("background")
         }
         "browser_screenshot" => {
@@ -1524,5 +1594,48 @@ mod tests {
         assert_eq!(sb[0].verb, "Capture");
         assert_eq!(sb[0].target, "Chrome");
         assert!(sb[0].note.contains("1366×768"), "{}", sb[0].note);
+
+        let eval_t = tool(
+            "computer_use",
+            "Check canvas size",
+            json!({
+                "operation": "browser_action",
+                "browser_do": "eval",
+                "text": "main_canvas.width + 'x' + main_canvas.height"
+            }),
+        );
+        let eb = bullets(&eval_t);
+        assert_eq!(eb[0].verb, "CDP");
+        assert!(
+            eb[0].target.contains("main_canvas.width"),
+            "{}",
+            eb[0].target
+        );
+        assert!(!eb[0].target.contains("eval page"), "{}", eb[0].target);
+
+        let drag_t = tool(
+            "computer_use",
+            "Paint coral line",
+            json!({
+                "operation": "browser_action",
+                "browser_do": "drag",
+                "x": 50,
+                "y": 60,
+                "end_x": 300,
+                "end_y": 200
+            }),
+        );
+        let db = bullets(&drag_t);
+        assert_eq!(db[0].target, "drag (50, 60) → (300, 200)");
+
+        let mut ch = tool(
+            "computer_use",
+            "Launch Chrome",
+            json!({ "operation": "launch_chrome", "url": "https://jspaint.app" }),
+        );
+        ch.detail = Some(json!({ "debug_port": 37347, "workspace": "Desktop 3", "pid": 4242 }));
+        let cb = bullets(&ch);
+        assert!(cb[0].note.contains("Desktop 3"), "{}", cb[0].note);
+        assert!(cb[0].note.contains("CDP :37347"), "{}", cb[0].note);
     }
 }

@@ -5961,6 +5961,85 @@ fn draw_computer_use_preview(
         }
     }
 
+    if !open {
+        if let Some(detail) = tool.detail.as_ref() {
+            match op {
+                "browser_action" => {
+                    let act = detail
+                        .get("action")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let line = if act == "eval" {
+                        detail
+                            .get("value")
+                            .map(|v| format!("{MUTED}→{RESET} {TEXT}{}{RESET}", v))
+                            .or_else(|| {
+                                let trimmed = content.trim();
+                                (!trimmed.is_empty())
+                                    .then(|| format!("{MUTED}→{RESET} {TEXT}{trimmed}{RESET}"))
+                            })
+                    } else {
+                        detail
+                            .get("summary")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| format!("{MUTED}→{RESET} {TEXT}{s}{RESET}"))
+                    };
+                    if let Some(row) = line {
+                        let flat = row.replace(['\n', '\r'], " ");
+                        sink.content(spine, &ansi::truncate(&flat, room), "", Hit::Block(at));
+                        return;
+                    }
+                }
+                "launch_chrome" => {
+                    let mut parts = Vec::new();
+                    if let Some(ws) = detail
+                        .get("workspace")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        parts.push(format!("workspace {ws}"));
+                    }
+                    if let Some(tab) = detail
+                        .get("tab_id")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        let short = &tab[..tab.len().min(10)];
+                        parts.push(format!("tab {short}"));
+                    }
+                    if !parts.is_empty() {
+                        let row =
+                            format!("{MUTED}Ready{RESET}  {TEXT}{}{RESET}", parts.join(" · "));
+                        sink.content(spine, &ansi::truncate(&row, room), "", Hit::Block(at));
+                        return;
+                    }
+                }
+                "browser_navigate" => {
+                    let url = detail
+                        .get("url")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let verified = detail
+                        .get("verified")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(true);
+                    if !url.is_empty() {
+                        let tag = if verified {
+                            format!("{ADDED}✓{RESET}")
+                        } else {
+                            format!("{MUTED}…{RESET}")
+                        };
+                        let row = format!("{tag} {TEXT}{url}{RESET}");
+                        sink.content(spine, &ansi::truncate(&row, room), "", Hit::Block(at));
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     if open && !content.trim().is_empty() {
         draw_borderless_preview(content, true, spine, inner, sink, at);
     }
@@ -14611,6 +14690,36 @@ mod tests {
         assert!(rendered.contains("1358×760"), "{rendered}");
         assert!(!rendered.contains("\"backend\""), "{rendered}");
         assert!(!rendered.contains("Do "), "{rendered}");
+
+        // Collapsed browser_action eval shows both JS snippet in bullet and 1-line result value.
+        let mut eval_tool = super::super::blocks::Tool::new(
+            "c2".into(),
+            "computer_use".into(),
+            "Check canvas size".into(),
+        );
+        eval_tool.args = Some(serde_json::json!({
+            "operation": "browser_action",
+            "browser_do": "eval",
+            "text": "({w: main_canvas.width, h: main_canvas.height})"
+        }));
+        eval_tool.content = "Evaluated JavaScript in tab: {\"w\":683,\"h\":384}".into();
+        eval_tool.detail = Some(serde_json::json!({
+            "action": "eval",
+            "summary": "Evaluated JavaScript in tab: {\"w\":683,\"h\":384}",
+            "value": { "w": 683, "h": 384 }
+        }));
+        eval_tool.state = super::super::blocks::ToolState::Ok;
+        let mut sink2 = Sink::default();
+        draw_step(&test_app(), 0, &eval_tool, false, 100, &mut sink2);
+        let rendered2: String = sink2
+            .lines
+            .iter()
+            .map(|l| ansi::plain(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered2.contains("main_canvas.width"), "{rendered2}");
+        assert!(rendered2.contains("683"), "{rendered2}");
+        assert!(!rendered2.contains("eval page"), "{rendered2}");
     }
 
     #[test]

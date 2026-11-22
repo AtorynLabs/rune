@@ -180,6 +180,16 @@ impl CuHarness {
                 );
             }
         }
+        let op_label = args
+            .get("operation")
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+            .to_string();
+        let sub_label = args
+            .get("browser_do")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let cmd_id = self.next_cmd_id();
         self.engine.handle(Command::ToolInvoke {
             id: cmd_id,
@@ -218,7 +228,7 @@ impl CuHarness {
                 _ => {}
             }
         }
-        panic!("timed out waiting for computer_use ToolResult");
+        panic!("timed out waiting for computer_use ToolResult (op={op_label} sub={sub_label})");
     }
 }
 
@@ -250,7 +260,21 @@ fn start_local_web_server() -> u16 {
                 .next()
                 .and_then(|l| l.split_whitespace().nth(1))
                 .unwrap_or("/");
-            let body = if path.starts_with("/page2") {
+            let body = if path.starts_with("/canvas") {
+                r#"<!doctype html><html><head><title>Rune CDP Canvas</title></head>
+                <body style="margin:0;background:#fff">
+                <canvas id="art" width="500" height="360" style="display:block;border:1px solid #ccc"></canvas>
+                <script>
+                const c = document.getElementById('art');
+                const ctx = c.getContext('2d');
+                ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, c.width, c.height);
+                ctx.strokeStyle = '#ff0000'; ctx.lineWidth = 8; ctx.lineCap = 'round';
+                let drawing = false;
+                c.addEventListener('mousedown', e => { drawing = true; ctx.beginPath(); ctx.moveTo(e.offsetX, e.offsetY); });
+                c.addEventListener('mousemove', e => { if (!drawing) return; ctx.lineTo(e.offsetX, e.offsetY); ctx.stroke(); });
+                window.addEventListener('mouseup', () => { drawing = false; });
+                </script></body></html>"#
+            } else if path.starts_with("/page2") {
                 r#"<!doctype html><html><head><title>Rune CDP Page 2</title></head>
                 <body><h1 id="p2">Page Two Reached</h1>
                 <a id="backlink" href="/">Back Home</a></body></html>"#
@@ -461,6 +485,47 @@ fn e2e_option1_cross_platform_gui_and_browser_suite() {
                 .as_str()
                 .unwrap_or("")
                 .contains("Page Two Reached"));
+
+            // Real HTML5 canvas drawing via CDP background `drag` (zero eval draw cheat, 0% focus steal)
+            let canvas_url = format!("http://127.0.0.1:{web_port}/canvas");
+            let (ok_c, sum_c, cont_c, _) = h.invoke(json!({
+                "operation": "browser_navigate",
+                "url": canvas_url
+            }));
+            assert!(ok_c, "navigate /canvas failed: {sum_c} | {cont_c}");
+            let (ok_cs, _, _, _) = h.invoke(json!({ "operation": "browser_screenshot" }));
+            assert!(ok_cs, "canvas screenshot failed");
+            let (ok_drag, sum_drag, cont_drag, drag_det) = h.invoke(json!({
+                "operation": "browser_action",
+                "browser_do": "drag",
+                "x": 60,
+                "y": 60,
+                "end_x": 420,
+                "end_y": 280,
+                "capture_after": true
+            }));
+            assert!(ok_drag, "CDP canvas drag failed: {sum_drag} | {cont_drag}");
+            assert_eq!(drag_det["action"], json!("drag"));
+            assert_eq!(drag_det["delivery"], json!("cdp_background"));
+            let (ok_px, _, _, px_det) = h.invoke(json!({
+                "operation": "browser_action",
+                "browser_do": "eval",
+                "text": "(() => { const d = document.getElementById('art').getContext('2d').getImageData(0,0,500,360).data; let n = 0; for (let i=0;i<d.length;i+=4) if (d[i]>200 && d[i+1]<50 && d[i+2]<50) n++; return n; })()"
+            }));
+            assert!(ok_px, "canvas pixel readback failed");
+            let painted = px_det["value"].as_u64().unwrap_or(0);
+            println!("CDP background drag painted {painted} red canvas pixels");
+            assert!(
+                painted > 300,
+                "CDP drag must paint real red pixels onto HTML5 canvas (got {painted})"
+            );
+
+            // Navigate back to Page 2 and then Home
+            let (ok_b1, _, _, _) = h.invoke(json!({
+                "operation": "browser_navigate",
+                "url": "back"
+            }));
+            assert!(ok_b1);
 
             let (ok, _, _, back_rep) = h.invoke(json!({
                 "operation": "browser_navigate",

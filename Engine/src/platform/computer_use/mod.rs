@@ -195,8 +195,20 @@ pub fn bezier_path(from: (i32, i32), to: (i32, i32), steps: usize) -> Vec<(i32, 
     let dy = (to.1 - from.1) as f64;
     let dist = (dx * dx + dy * dy).sqrt();
     if dist < 2.0 {
-        return vec![from, to];
+        let mut pts = Vec::with_capacity(steps);
+        for i in 0..steps {
+            let t = i as f64 / (steps - 1) as f64;
+            let x = (from.0 as f64 + dx * t).round() as i32;
+            let y = (from.1 as f64 + dy * t).round() as i32;
+            pts.push((x, y));
+        }
+        if let Some(last) = pts.last_mut() {
+            *last = to;
+        }
+        return pts;
     }
+    let min_x = from.0.min(to.0).min(0);
+    let min_y = from.1.min(to.1).min(0);
     let nx = -dy / dist;
     let ny = dx / dist;
     let arc = (dist * 0.08).clamp(4.0, 28.0);
@@ -221,7 +233,10 @@ pub fn bezier_path(from: (i32, i32), to: (i32, i32), steps: usize) -> Vec<(i32, 
             + 3.0 * u * u * t * c1.1
             + 3.0 * u * t * t * c2.1
             + t * t * t * (to.1 as f64);
-        pts.push((x.round() as i32, y.round() as i32));
+        pts.push(((x.round() as i32).max(min_x), (y.round() as i32).max(min_y)));
+    }
+    if let Some(first) = pts.first_mut() {
+        *first = from;
     }
     if let Some(last) = pts.last_mut() {
         *last = to;
@@ -246,9 +261,8 @@ pub(crate) const HELPER_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const MOVE_STEPS: usize = 6;
 pub(crate) const MOVE_SLEEP_MS: u64 = 3;
 
-fn drain(handle: Option<std::thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {
-    handle
-        .map(|h| h.join().unwrap_or_default())
+fn drain_bounded(rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>) -> Vec<u8> {
+    rx.and_then(|r| r.recv_timeout(Duration::from_millis(500)).ok())
         .unwrap_or_default()
 }
 
@@ -257,19 +271,23 @@ pub(crate) fn run_child(
     program: &str,
     timeout: Duration,
 ) -> Result<std::process::Output> {
-    let out_reader = child.stdout.take().map(|mut pipe| {
+    let out_rx = child.stdout.take().map(|mut pipe| {
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = pipe.read_to_end(&mut buf);
-            buf
-        })
+            let _ = tx.send(buf);
+        });
+        rx
     });
-    let err_reader = child.stderr.take().map(|mut pipe| {
+    let err_rx = child.stderr.take().map(|mut pipe| {
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = pipe.read_to_end(&mut buf);
-            buf
-        })
+            let _ = tx.send(buf);
+        });
+        rx
     });
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -295,8 +313,8 @@ pub(crate) fn run_child(
     };
     Ok(std::process::Output {
         status,
-        stdout: drain(out_reader),
-        stderr: drain(err_reader),
+        stdout: drain_bounded(out_rx),
+        stderr: drain_bounded(err_rx),
     })
 }
 
@@ -367,55 +385,165 @@ pub(crate) fn run_cmd_with_stdin(program: &str, args: &[&str], stdin_data: &str)
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Metadata of the latest capture per window handle so image-space coordinates
-/// sent by vision models map cleanly back to display/screen coordinates even
-/// when multiple windows are captured during a session.
+/// Metadata of the latest capture per window handle (or CDP browser tab) so
+/// image-space coordinates sent by vision models map accurately back to
+/// logical OS/CSS coordinates even under HiDPI/Retina/fractional scaling.
 #[derive(Debug, Clone)]
 pub struct CaptureTransform {
     pub handle: Option<String>,
     pub origin_x: i32,
     pub origin_y: i32,
+    pub logical_width: u32,
+    pub logical_height: u32,
     pub scale: f64,
     pub sent_width: u32,
     pub sent_height: u32,
+    pub is_window_cropped: bool,
 }
 
 #[derive(Default)]
 struct CaptureRegistry {
     by_key: BTreeMap<String, CaptureTransform>,
     last_key: Option<String>,
+    browser_by_tab: BTreeMap<String, CaptureTransform>,
+    last_browser_tab: Option<String>,
 }
 
 static CAPTURES: Mutex<CaptureRegistry> = Mutex::new(CaptureRegistry {
     by_key: BTreeMap::new(),
     last_key: None,
+    browser_by_tab: BTreeMap::new(),
+    last_browser_tab: None,
 });
 
 const DESKTOP_KEY: &str = "__desktop__";
+const BROWSER_KEY: &str = "__browser__";
+
+fn is_uncropped_desktop_delivery(delivery: &str) -> bool {
+    matches!(
+        delivery,
+        "macos_screencapture_display"
+            | "x11_root"
+            | "kde_spectacle_fullscreen_uncropped"
+            | "portal_screenshot_uncropped"
+            | "win32_screen_copy_full"
+    )
+}
 
 pub(crate) fn record_capture_transform(cap: &Capture, win: Option<&WindowInfo>) {
-    let (origin_x, origin_y) = win.map_or((0, 0), |w| (w.x, w.y));
-    let key = cap
-        .window_handle
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DESKTOP_KEY)
-        .to_string();
+    let uncropped_fallback = is_uncropped_desktop_delivery(&cap.delivery);
+    let effective_win = if uncropped_fallback { None } else { win };
+    let (origin_x, origin_y) = effective_win.map_or((0, 0), |w| (w.x, w.y));
+    let (logical_width, logical_height) = match effective_win {
+        Some(w) if w.width > 0 && w.height > 0 => (w.width, w.height),
+        _ => (cap.orig_width.max(1), cap.orig_height.max(1)),
+    };
+    let key = if effective_win.is_some() {
+        cap.window_handle
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DESKTOP_KEY)
+            .to_string()
+    } else {
+        DESKTOP_KEY.to_string()
+    };
+    let eff_scale = if logical_width > 0 && cap.width > 0 {
+        cap.width as f64 / logical_width as f64
+    } else if cap.scale > 0.0 {
+        cap.scale
+    } else {
+        1.0
+    };
     let tf = CaptureTransform {
-        handle: cap.window_handle.clone(),
+        handle: effective_win.map(|w| w.handle.clone()),
         origin_x,
         origin_y,
-        scale: cap.scale,
-        sent_width: cap.width,
-        sent_height: cap.height,
+        logical_width,
+        logical_height,
+        scale: eff_scale,
+        sent_width: cap.width.max(1),
+        sent_height: cap.height.max(1),
+        is_window_cropped: effective_win.is_some(),
     };
     let mut guard = crate::panic::lock(&CAPTURES);
-    if let Some(w) = win {
+    if let Some(w) = effective_win {
         guard.by_key.insert(w.handle.clone(), tf.clone());
     }
     guard.by_key.insert(key.clone(), tf);
     guard.last_key = Some(key);
+}
+
+pub(crate) fn record_browser_capture_transform(
+    tab_id: &str,
+    css_width: u32,
+    css_height: u32,
+    sent_width: u32,
+    sent_height: u32,
+) {
+    let lw = css_width.max(1);
+    let lh = css_height.max(1);
+    let sw = sent_width.max(1);
+    let sh = sent_height.max(1);
+    let tf = CaptureTransform {
+        handle: Some(tab_id.to_string()),
+        origin_x: 0,
+        origin_y: 0,
+        logical_width: lw,
+        logical_height: lh,
+        scale: sw as f64 / lw as f64,
+        sent_width: sw,
+        sent_height: sh,
+        is_window_cropped: true,
+    };
+    let mut guard = crate::panic::lock(&CAPTURES);
+    guard.browser_by_tab.insert(tab_id.to_string(), tf.clone());
+    guard.browser_by_tab.insert(BROWSER_KEY.to_string(), tf);
+    guard.last_browser_tab = Some(tab_id.to_string());
+}
+
+fn project_with_transform(tf: &CaptureTransform, px: i32, py: i32) -> Option<(i32, i32)> {
+    if px < 0 || py < 0 {
+        return None;
+    }
+    if (px as u32) <= tf.sent_width && (py as u32) <= tf.sent_height {
+        let clamped_x = (px as u32).min(tf.sent_width.saturating_sub(1)) as f64;
+        let clamped_y = (py as u32).min(tf.sent_height.saturating_sub(1)) as f64;
+        let sx = (clamped_x * (tf.logical_width as f64) / (tf.sent_width.max(1) as f64)).round()
+            as i32
+            + tf.origin_x;
+        let sy = (clamped_y * (tf.logical_height as f64) / (tf.sent_height.max(1) as f64)).round()
+            as i32
+            + tf.origin_y;
+        return Some((sx, sy));
+    }
+    None
+}
+
+/// Map PNG image coordinates from `browser_screenshot` back into CSS viewport
+/// pixels for CDP `Input.dispatchMouseEvent`.
+pub fn map_browser_point(tab_id: Option<&str>, px: i32, py: i32) -> (i32, i32) {
+    if px < 0 || py < 0 {
+        return (px, py);
+    }
+    let guard = crate::panic::lock(&CAPTURES);
+    let tf = tab_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|id| guard.browser_by_tab.get(id))
+        .or_else(|| {
+            guard
+                .last_browser_tab
+                .as_deref()
+                .and_then(|id| guard.browser_by_tab.get(id))
+        })
+        .or_else(|| guard.browser_by_tab.get(BROWSER_KEY));
+    if let Some(tf) = tf {
+        if let Some(mapped) = project_with_transform(tf, px, py) {
+            return mapped;
+        }
+    }
+    (px, py)
 }
 
 /// Map image-space `(px, py)` into display/screen coordinates using the capture
@@ -441,23 +569,21 @@ pub fn map_image_point(handle: Option<&str>, px: i32, py: i32) -> (i32, i32) {
             .as_deref()
             .and_then(|k| guard.by_key.get(k))
             .or_else(|| guard.by_key.get(DESKTOP_KEY)),
-    };
+    }
+    .cloned();
+    drop(guard);
+
     let Some(tf) = tf else {
         // If a handle was passed whose window wasn't captured yet, offset by the
         // window's current top-left if coordinates fall inside the window size.
         if let Some(win) = find_matching_window(handle) {
-            if (px as u32) <= win.width && (py as u32) <= win.height && (win.x != 0 || win.y != 0) {
+            if (px as u32) < win.width && (py as u32) < win.height && (win.x != 0 || win.y != 0) {
                 return (px + win.x, py + win.y);
             }
         }
         return (px, py);
     };
-    if (px as u32) <= tf.sent_width && (py as u32) <= tf.sent_height {
-        let sx = ((px as f64) / tf.scale).round() as i32 + tf.origin_x;
-        let sy = ((py as f64) / tf.scale).round() as i32 + tf.origin_y;
-        return (sx, sy);
-    }
-    (px, py)
+    project_with_transform(&tf, px, py).unwrap_or((px, py))
 }
 
 pub(crate) fn available_windows_hint() -> String {
@@ -794,20 +920,45 @@ pub fn capture_window_png(handle: Option<&str>, out_path: &Path) -> Result<Captu
     Ok(cap)
 }
 
+/// Move a newly launched browser window into an empty virtual desktop without
+/// switching the user's active screen (best-effort on supported Linux WMs) so
+/// tiling WMs (e.g. Polonium) give the browser a full, unsplit canvas.
+pub(crate) fn try_place_browser_in_empty_workspace(window_handle: &str) -> Option<String> {
+    let backend = display_backend();
+    if cfg!(target_os = "linux") {
+        return linux::move_window_to_empty_desktop_silent(backend, window_handle);
+    }
+    let _ = (backend, window_handle);
+    None
+}
+
 /// Focus `window_handle` before raw foreground input when a handle is given and
 /// it is not already the active window.
 pub fn prepare_foreground_input(window_handle: Option<&str>) -> Result<bool> {
+    if cfg!(target_os = "linux") && linux::is_screen_locked() {
+        return Err(Error::Denied(
+            "desktop input refused because the screen is currently locked. Unlock the screen or use `browser_*` (CDP) for background web automation."
+                .into(),
+        ));
+    }
     if let Some(h) = window_handle.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(win) = find_matching_window(Some(h)) {
             if !win.active {
                 focus_window(&win.handle)?;
-                std::thread::sleep(Duration::from_millis(60));
+                let deadline = Instant::now() + Duration::from_millis(280);
+                while Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(40));
+                    invalidate_window_cache();
+                    if find_matching_window(Some(&win.handle)).is_some_and(|w| w.active) {
+                        break;
+                    }
+                }
                 return Ok(true);
             }
             return Ok(false);
         }
         focus_window(h)?;
-        std::thread::sleep(Duration::from_millis(60));
+        std::thread::sleep(Duration::from_millis(80));
         return Ok(true);
     }
     Ok(false)
@@ -1274,6 +1425,72 @@ mod tests {
     }
 
     #[test]
+    fn hidpi_and_uncropped_capture_transforms_map_accurately() {
+        // Retina 2x window (logical 800x600 at 100,50; raw PNG 1600x1200 downscaled to 1280x960)
+        let retina_win = WindowInfo {
+            handle: "mac-retina-1".into(),
+            title: "Retina".into(),
+            app: "Preview".into(),
+            pid: Some(77),
+            x: 100,
+            y: 50,
+            width: 800,
+            height: 600,
+            active: true,
+        };
+        let retina_cap = Capture {
+            path: PathBuf::from("/tmp/retina.png"),
+            orig_width: 1600,
+            orig_height: 1200,
+            width: 1280,
+            height: 960,
+            scale: 0.8,
+            window_title: Some("Retina".into()),
+            window_handle: Some("mac-retina-1".into()),
+            focus_changed: false,
+            delivery: "macos_screencapture_window".into(),
+        };
+        record_capture_transform(&retina_cap, Some(&retina_win));
+        // Center of 1280x960 image (640, 480) must land on logical center (100+400, 50+300) = (500, 350).
+        assert_eq!(map_image_point(Some("mac-retina-1"), 640, 480), (500, 350));
+
+        // Uncropped full-display fallback must NOT double-offset by win.x/win.y.
+        let uncropped_cap = Capture {
+            path: PathBuf::from("/tmp/full.png"),
+            orig_width: 1920,
+            orig_height: 1080,
+            width: 1280,
+            height: 720,
+            scale: 1280.0 / 1920.0,
+            window_title: Some("Retina".into()),
+            window_handle: Some("mac-retina-1".into()),
+            focus_changed: false,
+            delivery: "macos_screencapture_display".into(),
+        };
+        record_capture_transform(&uncropped_cap, Some(&retina_win));
+        assert_eq!(map_image_point(None, 640, 360), (960, 540));
+
+        // Browser CDP downscaled screenshot maps PNG coords back to CSS viewport pixels.
+        record_browser_capture_transform("tab-hidpi", 1920, 1080, 1280, 720);
+        assert_eq!(map_browser_point(Some("tab-hidpi"), 640, 360), (960, 540));
+    }
+
+    #[test]
+    fn bezier_path_respects_steps_and_never_warps_negative() {
+        let tiny = bezier_path((10, 10), (11, 10), 5);
+        assert_eq!(tiny.len(), 5);
+        assert_eq!(tiny.first(), Some(&(10, 10)));
+        assert_eq!(tiny.last(), Some(&(11, 10)));
+
+        let edge = bezier_path((0, 0), (120, 2), 12);
+        assert_eq!(edge.len(), 12);
+        assert!(
+            edge.iter().all(|&(x, y)| x >= 0 && y >= 0),
+            "points near origin must not warp negative: {edge:?}"
+        );
+    }
+
+    #[test]
     fn evdev_key_mapping_covers_ascii_and_chords() {
         assert_eq!(linux::char_to_evdev('a'), Some((30, false)));
         assert_eq!(linux::char_to_evdev('A'), Some((30, true)));
@@ -1368,6 +1585,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )?;
             assert!(
                 fill_rep.verified,
@@ -1386,6 +1604,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )?;
             assert!(sel_rep.verified);
 
@@ -1395,6 +1614,7 @@ mod tests {
                 tab_id.as_deref(),
                 "click",
                 Some(btn_idx),
+                None,
                 None,
                 None,
                 None,
@@ -1421,6 +1641,52 @@ mod tests {
             assert!(cap.width >= 400 && cap.height >= 300);
             assert_eq!(png_dimensions(&shot_path), Some((cap.width, cap.height)));
             let _ = std::fs::remove_file(&shot_path);
+
+            // 5. Real HTML5 canvas drawing via CDP background `drag` (no JS draw cheat)
+            let canvas_html = "data:text/html,<html><body style='margin:0'><canvas id='c' width='400' height='300' style='display:block;background:%23fff'></canvas><script>\
+const c=document.getElementById('c'),x=c.getContext('2d');let down=false;x.strokeStyle='%23ff0000';x.lineWidth=6;\
+c.addEventListener('mousedown',e=>{down=true;x.beginPath();x.moveTo(e.offsetX,e.offsetY);});\
+c.addEventListener('mousemove',e=>{if(!down)return;x.lineTo(e.offsetX,e.offsetY);x.stroke();});\
+window.addEventListener('mouseup',()=>{down=false;});\
+</script></body></html>";
+            let nav_c = browser_navigate(Some(port), tab_id.as_deref(), canvas_html)?;
+            assert!(nav_c.verified, "canvas page navigation must verify");
+            let c_shot =
+                std::env::temp_dir().join(format!("rune-cdp-canvas-{}.png", std::process::id()));
+            let _ = browser_screenshot(Some(port), tab_id.as_deref(), &c_shot)?;
+            let drag_rep = browser_action(
+                Some(port),
+                tab_id.as_deref(),
+                "drag",
+                None,
+                None,
+                None,
+                None,
+                Some((50, 50)),
+                Some((300, 200)),
+                None,
+            )?;
+            assert!(drag_rep.verified);
+            assert_eq!(drag_rep.action, "drag");
+            // Verify actual red pixels were painted by real pointer drag events
+            let px_rep = browser_action(
+                Some(port),
+                tab_id.as_deref(),
+                "eval",
+                None,
+                None,
+                Some("(() => { const d = document.getElementById('c').getContext('2d').getImageData(0,0,400,300).data; let r = 0; for (let i=0;i<d.length;i+=4) if (d[i]>200 && d[i+1]<50 && d[i+2]<50) r++; return r; })()"),
+                None,
+                None,
+                None,
+                None,
+            )?;
+            let red_pixels = px_rep.value.and_then(|v| v.as_u64()).unwrap_or(0);
+            assert!(
+                red_pixels > 200,
+                "CDP drag must paint real red stroke pixels on HTML5 canvas (got {red_pixels})"
+            );
+            let _ = std::fs::remove_file(&c_shot);
             Ok(())
         })();
 
@@ -1575,6 +1841,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .expect("fill");
             let click_res = browser_action(
@@ -1582,6 +1849,7 @@ mod tests {
                 rep.tab_id.as_deref(),
                 "click",
                 Some(btn_idx),
+                None,
                 None,
                 None,
                 None,
@@ -1596,6 +1864,10 @@ mod tests {
                 browser_screenshot(Some(port), rep.tab_id.as_deref(), &cdp_shot).expect("cdp shot");
             assert!(!cdp_cap.focus_changed);
             assert!(cdp_cap.width >= 400 && cdp_cap.height >= 300);
+            println!(
+                "visible Chrome CDP shot={}x{} workspace={:?}",
+                cdp_cap.width, cdp_cap.height, rep.workspace
+            );
             let _ = std::fs::remove_file(&cdp_shot);
             let _ = browser_close(Some(port));
         }

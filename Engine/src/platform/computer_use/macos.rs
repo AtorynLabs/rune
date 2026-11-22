@@ -182,8 +182,9 @@ mod ffi {
             height: 0.0,
         };
         let pos_val = ax_copy_attr(el, "AXPosition");
+        let mut pos_ok = false;
         if !pos_val.is_null() {
-            AXValueGetValue(
+            pos_ok = AXValueGetValue(
                 pos_val,
                 K_AX_VALUE_CGPOINT_TYPE,
                 (&mut pt as *mut CGPoint).cast::<c_void>(),
@@ -191,13 +192,17 @@ mod ffi {
             CFRelease(pos_val);
         }
         let sz_val = ax_copy_attr(el, "AXSize");
+        let mut sz_ok = false;
         if !sz_val.is_null() {
-            AXValueGetValue(
+            sz_ok = AXValueGetValue(
                 sz_val,
                 K_AX_VALUE_CGSIZE_TYPE,
                 (&mut sz as *mut CGSize).cast::<c_void>(),
             );
             CFRelease(sz_val);
+        }
+        if !pos_ok || !sz_ok {
+            return (0, 0, 0, 0);
         }
         (
             pt.x.round() as i32,
@@ -227,7 +232,12 @@ mod ffi {
     }
 
     pub unsafe fn cf_str(s: &str) -> *const c_void {
-        let cs = CString::new(s).unwrap_or_default();
+        let clean = if s.contains('\0') {
+            s.replace('\0', "")
+        } else {
+            s.to_string()
+        };
+        let cs = CString::new(clean).unwrap_or_default();
         CFStringCreateWithCString(std::ptr::null(), cs.as_ptr(), K_CF_STRING_ENCODING_UTF8)
     }
 
@@ -238,7 +248,7 @@ mod ffi {
         }
         let val = CFDictionaryGetValue(dict, k);
         CFRelease(k);
-        if val.is_null() {
+        if val.is_null() || CFGetTypeID(val) != CFStringGetTypeID() {
             return None;
         }
         let len = CFStringGetLength(val);
@@ -951,14 +961,38 @@ pub fn type_text(text: &str) -> Result<()> {
                 .into(),
         ));
     }
-    let escaped = macos_string(text);
-    run_cmd(
-        "osascript",
-        &[
-            "-e",
-            &format!("tell application \"System Events\" to keystroke \"{escaped}\""),
-        ],
-    )?;
+    let mut lines = Vec::new();
+    let mut buf = String::new();
+    let flush = |buf: &mut String, lines: &mut Vec<String>| {
+        if !buf.is_empty() {
+            let escaped = macos_string(buf);
+            lines.push(format!("keystroke \"{escaped}\""));
+            buf.clear();
+        }
+    };
+    for ch in text.chars() {
+        match ch {
+            '\n' => {
+                flush(&mut buf, &mut lines);
+                lines.push("key code 36".into());
+            }
+            '\r' => {}
+            '\t' => {
+                flush(&mut buf, &mut lines);
+                lines.push("key code 48".into());
+            }
+            _ => buf.push(ch),
+        }
+    }
+    flush(&mut buf, &mut lines);
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let script = format!(
+        "tell application \"System Events\"\n{}\nend tell",
+        lines.join("\n")
+    );
+    run_cmd("osascript", &["-e", &script])?;
     Ok(())
 }
 

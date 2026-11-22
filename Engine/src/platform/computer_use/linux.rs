@@ -144,24 +144,32 @@ pub fn desktop_env_vars() -> Vec<(String, String)> {
         }
     }
     out.push(("QT_LINUX_ACCESSIBILITY_ALWAYS_ON".into(), "1".into()));
-    out.push(("GTK_MODULES".into(), "gail:atk-bridge".into()));
+    if std::env::var("GTK_MODULES")
+        .map(|v| v.trim().is_empty())
+        .unwrap_or(true)
+    {
+        out.push(("GTK_MODULES".into(), "gail:atk-bridge".into()));
+    }
     out
 }
 
 pub fn is_screen_locked() -> bool {
-    if let Ok(out) = run_cmd(
-        "busctl",
-        &[
-            "--user",
-            "call",
+    for (svc, path, iface) in [
+        (
             "org.freedesktop.ScreenSaver",
             "/ScreenSaver",
             "org.freedesktop.ScreenSaver",
-            "GetActive",
-        ],
-    ) {
-        if out.trim() == "b true" {
-            return true;
+        ),
+        (
+            "org.gnome.ScreenSaver",
+            "/org/gnome/ScreenSaver",
+            "org.gnome.ScreenSaver",
+        ),
+    ] {
+        if let Ok(out) = run_cmd("busctl", &["--user", "call", svc, path, iface, "GetActive"]) {
+            if out.trim() == "b true" {
+                return true;
+            }
         }
     }
     false
@@ -479,6 +487,10 @@ fn list_windows_kde() -> Result<Vec<WindowInfo>> {
             return Ok(wins);
         }
     }
+    let active_id = run_cmd("kdotool", &["getactivewindow"])
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     let raw = run_cmd("kdotool", &["search", "--all", "."])?;
     let mut out = Vec::new();
     for handle in raw
@@ -520,7 +532,7 @@ fn list_windows_kde() -> Result<Vec<WindowInfo>> {
             y: val("Y="),
             width,
             height,
-            active: false,
+            active: !active_id.is_empty() && active_id == handle,
         });
     }
     Ok(out)
@@ -831,9 +843,219 @@ pub fn focus_window(backend: DisplayBackend, win: &WindowInfo) -> Result<()> {
     }
 }
 
+static KWIN_SCRIPT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static AI_DESKTOP_ID: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Silently move a window onto an empty virtual desktop (and maximize it there)
+/// WITHOUT switching the user's currently displayed virtual desktop.
+/// Reuses the same session desktop if still present so AI windows never scatter
+/// across multiple desktops.
+pub fn move_window_to_empty_desktop_silent(
+    backend: DisplayBackend,
+    handle: &str,
+) -> Option<String> {
+    let target = handle.trim();
+    if target.is_empty() {
+        return None;
+    }
+    match backend {
+        DisplayBackend::LinuxWaylandKde => move_window_to_empty_desktop_kde(target),
+        DisplayBackend::LinuxX11 => move_window_to_empty_desktop_x11(target),
+        _ => None,
+    }
+}
+
+fn move_window_to_empty_desktop_x11(handle: &str) -> Option<String> {
+    let desktops_raw = run_cmd("wmctrl", &["-d"]).ok()?;
+    let mut active_idx: Option<usize> = None;
+    let mut all_desktops: Vec<(usize, String)> = Vec::new();
+    for line in desktops_raw.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let Ok(idx) = parts[0].parse::<usize>() else {
+            continue;
+        };
+        let is_active = parts[1] == "*";
+        let name = parts
+            .last()
+            .copied()
+            .filter(|s| !s.is_empty() && *s != "N/A")
+            .map(String::from)
+            .unwrap_or_else(|| format!("Desktop {}", idx + 1));
+        if is_active {
+            active_idx = Some(idx);
+        }
+        all_desktops.push((idx, name));
+    }
+    if all_desktops.len() < 2 {
+        return None;
+    }
+    let occupied_raw = run_cmd("wmctrl", &["-l"]).unwrap_or_default();
+    let mut occupied = std::collections::BTreeSet::new();
+    for line in occupied_raw.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 2 {
+            if let Ok(d) = parts[1].parse::<i32>() {
+                if d >= 0 {
+                    occupied.insert(d as usize);
+                }
+            }
+        }
+    }
+    let chosen = all_desktops
+        .iter()
+        .find(|(idx, _)| Some(*idx) != active_idx && !occupied.contains(idx))?;
+    let idx_str = chosen.0.to_string();
+    run_cmd("wmctrl", &["-i", "-r", handle, "-t", &idx_str]).ok()?;
+    let _ = run_cmd(
+        "wmctrl",
+        &[
+            "-i",
+            "-r",
+            handle,
+            "-b",
+            "add,maximized_vert,maximized_horz",
+        ],
+    );
+    super::invalidate_window_cache();
+    Some(chosen.1.clone())
+}
+
+fn move_window_to_empty_desktop_kde(handle: &str) -> Option<String> {
+    let seq = KWIN_SCRIPT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let svc = format!("org.rune.KWinPlace_{}_{}", std::process::id(), seq);
+    let preferred_id = {
+        crate::panic::lock(&AI_DESKTOP_ID)
+            .clone()
+            .unwrap_or_default()
+    };
+    let target_lit = serde_json::to_string(handle).ok()?;
+    let pref_lit = serde_json::to_string(&preferred_id).ok()?;
+    let js = format!(
+        r#"
+var target = {target_lit};
+var prefId = {pref_lit};
+var wins = workspace.windowList();
+var desktops = workspace.desktops || [];
+var cur = workspace.currentDesktop;
+var targetWin = null;
+for (var i = 0; i < wins.length; i++) {{
+    if (String(wins[i].internalId) === target) {{
+        targetWin = wins[i];
+        break;
+    }}
+}}
+var out = {{ ok: false }};
+if (targetWin && desktops.length > 1) {{
+    var chosen = null;
+    if (prefId) {{
+        for (var d = 0; d < desktops.length; d++) {{
+            if (String(desktops[d].id) === prefId && desktops[d] !== cur) {{
+                chosen = desktops[d];
+                break;
+            }}
+        }}
+    }}
+    if (!chosen) {{
+        for (var d = 0; d < desktops.length; d++) {{
+            var desk = desktops[d];
+            if (desk === cur) continue;
+            var busy = false;
+            for (var i = 0; i < wins.length; i++) {{
+                var w = wins[i];
+                if (w === targetWin || w.desktopWindow || w.dock || w.onAllDesktops) continue;
+                var wds = w.desktops || [];
+                for (var j = 0; j < wds.length; j++) {{
+                    if (wds[j] === desk) {{ busy = true; break; }}
+                }}
+                if (busy) break;
+            }}
+            if (!busy) {{
+                chosen = desk;
+                break;
+            }}
+        }}
+    }}
+    if (chosen) {{
+        targetWin.desktops = [chosen];
+        if (typeof targetWin.setMaximize === "function") {{
+            targetWin.setMaximize(true, true);
+        }}
+        out = {{
+            ok: true,
+            id: String(chosen.id || ""),
+            name: String(chosen.name || ("Desktop " + (desktops.indexOf(chosen) + 1)))
+        }};
+    }}
+}}
+callDBus("{svc}", "/Receiver", "org.rune.KWinPlace", "Report", JSON.stringify(out));
+"#
+    );
+    let py = r#"
+import sys, os, tempfile
+import dbus, dbus.service, dbus.mainloop.glib
+from gi.repository import GLib
+
+js_code = sys.stdin.read()
+svc = sys.argv[1]
+dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+bus = dbus.SessionBus()
+result = []
+loop = GLib.MainLoop()
+
+class Receiver(dbus.service.Object):
+    @dbus.service.method("org.rune.KWinPlace", in_signature="s", out_signature="")
+    def Report(self, payload):
+        result.append(payload)
+        loop.quit()
+
+bus_name = dbus.service.BusName(svc, bus=bus)
+recv = Receiver(bus, "/Receiver")
+
+fd, path = tempfile.mkstemp(prefix="rune-place-", suffix=".js")
+os.write(fd, js_code.encode("utf-8"))
+os.close(fd)
+try:
+    kwin = bus.get_object("org.kde.KWin", "/Scripting")
+    scripting = dbus.Interface(kwin, "org.kde.kwin.Scripting")
+    plugin = "rune_place_" + str(os.getpid()) + "_" + svc.rsplit("_", 1)[-1]
+    sid = scripting.loadScript(path, plugin, signature="ss")
+    sobj = bus.get_object("org.kde.KWin", "/Scripting/Script" + str(sid))
+    dbus.Interface(sobj, "org.kde.kwin.Script").run()
+    GLib.timeout_add(1500, lambda: (loop.quit(), False)[1])
+    loop.run()
+    try:
+        scripting.unloadScript(plugin)
+    except Exception:
+        pass
+finally:
+    try:
+        os.unlink(path)
+    except Exception:
+        pass
+print(result[0] if result else "{}")
+"#;
+    let raw = run_cmd_with_stdin("python3", &["-c", py, &svc], &js).ok()?;
+    let val: Value = serde_json::from_str(raw.trim()).ok()?;
+    if val["ok"].as_bool().unwrap_or(false) {
+        if let Some(id) = val["id"].as_str().filter(|s| !s.is_empty()) {
+            *crate::panic::lock(&AI_DESKTOP_ID) = Some(id.to_string());
+        }
+        super::invalidate_window_cache();
+        return val["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+    }
+    None
+}
+
 fn focus_window_kde(handle: &str) -> Result<()> {
     let target = handle.trim();
-    let svc = format!("org.rune.KWinFocus_{}", std::process::id());
+    let seq = KWIN_SCRIPT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let svc = format!("org.rune.KWinFocus_{}_{}", std::process::id(), seq);
     let js = format!(
         r#"
 var target = {target_literal};
@@ -856,15 +1078,13 @@ callDBus("{svc}", "/Receiver", "org.rune.KWinFocus", "Report", done);
         target_literal = serde_json::to_string(target).unwrap_or_else(|_| "\"\"".into()),
         svc = svc
     );
-    let path = std::env::temp_dir().join(format!("rune-focus-{}.js", std::process::id()));
-    std::fs::write(&path, js.as_bytes())?;
-    let path_str = path.to_string_lossy().into_owned();
     let py = r#"
-import sys, os
+import sys, os, tempfile
 import dbus, dbus.service, dbus.mainloop.glib
 from gi.repository import GLib
 
-path, svc = sys.argv[1], sys.argv[2]
+js_code = sys.stdin.read()
+svc = sys.argv[1]
 dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
 bus = dbus.SessionBus()
 result = []
@@ -879,10 +1099,13 @@ class Receiver(dbus.service.Object):
 bus_name = dbus.service.BusName(svc, bus=bus)
 recv = Receiver(bus, "/Receiver")
 
+fd, path = tempfile.mkstemp(prefix="rune-focus-", suffix=".js")
+os.write(fd, js_code.encode("utf-8"))
+os.close(fd)
 try:
     kwin = bus.get_object("org.kde.KWin", "/Scripting")
     scripting = dbus.Interface(kwin, "org.kde.kwin.Scripting")
-    plugin = "rune_focus_" + str(os.getpid())
+    plugin = "rune_focus_" + str(os.getpid()) + "_" + svc.rsplit("_", 1)[-1]
     sid = scripting.loadScript(path, plugin, signature="ss")
     sobj = bus.get_object("org.kde.KWin", "/Scripting/Script" + str(sid))
     dbus.Interface(sobj, "org.kde.kwin.Script").run()
@@ -899,8 +1122,7 @@ finally:
         pass
 print(result[0] if result else "not found")
 "#;
-    let verdict = run_cmd("python3", &["-c", py, &path_str, &svc]);
-    let _ = std::fs::remove_file(&path);
+    let verdict = run_cmd_with_stdin("python3", &["-c", py, &svc], &js);
     match verdict?.trim() {
         "focused" | "raised only" => Ok(()),
         other if other.contains("not found") => Err(Error::NotFound(format!(
@@ -1137,17 +1359,23 @@ try:
     }
     if actions:
         act = node.get_action_iface()
-        chosen_idx, chosen_name = actions[0]
+        chosen = None
         for idx, an in actions:
-            if an.lower() in ("click", "press", "activate", "toggle", "jump"):
-                chosen_idx, chosen_name = idx, an
+            if an.lower() in ("click", "press", "activate", "toggle", "select", "jump", "open", "push", "check"):
+                chosen = (idx, an)
                 break
-        if chosen_name.lower() != "setfocus" or len(actions) == 1:
+        if chosen is None:
+            for idx, an in actions:
+                if an.lower() not in ("setfocus", "focus", "showmenu"):
+                    chosen = (idx, an)
+                    break
+        if chosen is not None:
+            chosen_idx, chosen_name = chosen
             ok = bool(Atspi.Action.do_action(act, chosen_idx))
             if ok:
                 print(json.dumps({"status": "confirmed", "action": chosen_name or "do_action", "element": el_info}))
                 sys.exit(0)
-    print(json.dumps({"status": "fallback", "reason": "element has no invokable AT-SPI action interface", "element": el_info}))
+    print(json.dumps({"status": "fallback", "reason": "element has no invokable click/press AT-SPI action", "element": el_info}))
 except Exception as e:
     print(json.dumps({"status": "error", "reason": str(e)}))
 "#;
@@ -1333,7 +1561,8 @@ def on_resp(code, results):
     res["results"] = dict(results)
     loop.quit()
 
-token = f"rune_shot_{os.getpid()}"
+import time as _time
+token = f"rune_shot_{os.getpid()}_{_time.time_ns() % 1000000000}"
 sender = bus.get_unique_name().lstrip(":").replace(".", "_")
 req_path = f"/org/freedesktop/portal/desktop/request/{sender}/{token}"
 bus.add_signal_receiver(on_resp, signal_name="Response", dbus_interface="org.freedesktop.portal.Request", path=req_path)
@@ -1399,19 +1628,35 @@ pub fn capture_png(
         }
         DisplayBackend::LinuxWaylandKde => {
             if let Some(w) = win {
+                let prev_active = if !w.active {
+                    list_windows(backend).ok().and_then(|wins| {
+                        wins.into_iter().find(|x| x.active && x.handle != w.handle)
+                    })
+                } else {
+                    None
+                };
                 let mut focused = false;
                 if !w.active {
                     let _ = focus_window(backend, w);
-                    std::thread::sleep(Duration::from_millis(80));
+                    std::thread::sleep(Duration::from_millis(120));
                     focused = true;
                 }
                 // `-S` (`--no-shadow`) excludes KWin's window drop shadow so image
                 // coordinates map 1:1 to `w.x, w.y, w.width, w.height`.
-                if run_cmd("spectacle", &["-a", "-b", "-n", "-S", "-o", out_str]).is_ok() {
+                let cap_ok = run_cmd("spectacle", &["-a", "-b", "-n", "-S", "-o", out_str]).is_ok();
+                if let Some(ref prev) = prev_active {
+                    let _ = focus_window(backend, prev);
+                    super::invalidate_window_cache();
+                }
+                if cap_ok {
                     if let Some(dims) =
                         png_dimensions(out_path).filter(|&(pw, ph)| pw > 0 && ph > 0)
                     {
-                        return Ok((dims, focused, "kde_spectacle_window"));
+                        return Ok((
+                            dims,
+                            focused && prev_active.is_none(),
+                            "kde_spectacle_window",
+                        ));
                     }
                 }
             }
@@ -1420,16 +1665,23 @@ pub fn capture_png(
                 if let Some(mut dims) =
                     png_dimensions(out_path).filter(|&(pw, ph)| pw > 0 && ph > 0)
                 {
+                    let mut cropped = false;
                     if let Some(w) = win {
                         if w.width > 0 && w.height > 0 {
                             if let Ok((cw, ch)) = crop_png_to_window(out_path, w) {
                                 if cw > 0 && ch > 0 {
                                     dims = (cw, ch);
+                                    cropped = true;
                                 }
                             }
                         }
                     }
-                    return Ok((dims, false, "kde_spectacle_fullscreen"));
+                    let delivery = if win.is_some() && !cropped {
+                        "kde_spectacle_fullscreen_uncropped"
+                    } else {
+                        "kde_spectacle_fullscreen"
+                    };
+                    return Ok((dims, false, delivery));
                 }
             }
             if is_screen_locked() {
@@ -1439,16 +1691,23 @@ pub fn capture_png(
                 ));
             }
             let mut dims = capture_portal_screenshot(out_path)?;
+            let mut cropped = false;
             if let Some(w) = win {
                 if w.width > 0 && w.height > 0 {
                     if let Ok((cw, ch)) = crop_png_to_window(out_path, w) {
                         if cw > 0 && ch > 0 {
                             dims = (cw, ch);
+                            cropped = true;
                         }
                     }
                 }
             }
-            Ok((dims, false, "xdg_portal_screenshot"))
+            let delivery = if win.is_some() && !cropped {
+                "portal_screenshot_uncropped"
+            } else {
+                "xdg_portal_screenshot"
+            };
+            Ok((dims, false, delivery))
         }
         _ => {
             if let Some(w) = win {
@@ -1485,14 +1744,19 @@ pub fn capture_png(
             }
             let mut dims = png_dimensions(out_path)
                 .ok_or_else(|| Error::tool("Wayland screenshot PNG dimensions unreadable"))?;
+            let mut cropped = false;
             if let Some(w) = win {
                 if w.width > 0 && w.height > 0 {
                     if let Ok((cw, ch)) = crop_png_to_window(out_path, w) {
                         if cw > 0 && ch > 0 {
                             dims = (cw, ch);
+                            cropped = true;
                         }
                     }
                 }
+            }
+            if win.is_some() && !cropped {
+                delivery = "portal_screenshot_uncropped";
             }
             Ok((dims, false, delivery))
         }
@@ -1548,7 +1812,7 @@ def portal_call(method, *args):
         sys.exit(1)
     return res.get("results", {})
 
-sess_tok = f"rune_sess_{os.getpid()}"
+sess_tok = f"rune_sess_{os.getpid()}_{time.time_ns() % 1000000000}"
 r1 = portal_call(rd.CreateSession, {"session_handle_token": sess_tok})
 sess_path = str(r1.get("session_handle", f"/org/freedesktop/portal/desktop/session/{sender}/{sess_tok}"))
 
@@ -1750,6 +2014,12 @@ finally:
     try:
         if "iface" in globals() and "cookie" in globals():
             iface.disconnect(cookie)
+    except Exception:
+        pass
+    try:
+        if "bus" in globals() and "sess_path" in globals():
+            sobj = bus.get_object("org.freedesktop.portal.Desktop", sess_path)
+            dbus.Interface(sobj, "org.freedesktop.portal.Session").Close()
     except Exception:
         pass
 "#;
@@ -1993,7 +2263,7 @@ pub fn pointer_scroll(backend: DisplayBackend, delta: i32) -> Result<()> {
         run_cmd("xdotool", &["click", "--repeat", &reps, btn])?;
         return Ok(());
     }
-    let dy = delta * 120;
+    let dy = delta.saturating_mul(120);
     let ops = vec![json!({"kind": "scroll", "dy": if dy == 0 { 120 } else { dy }})];
     if wayland_eis_exec(backend, &ops).is_ok() {
         return Ok(());
