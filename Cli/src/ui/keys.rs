@@ -30,7 +30,7 @@ use crate::driver::Driver;
 /// it, and the palette that opens on `/` searches it. A command that exists in
 /// only one of those is either unfindable or a lie, and the way to make that
 /// impossible is to have one list.
-pub const COMMANDS: [(&str, &str, &str); 26] = [
+pub const COMMANDS: [(&str, &str, &str); 29] = [
     (
         "skills",
         "[list|show|enable|disable|reload]",
@@ -67,6 +67,11 @@ pub const COMMANDS: [(&str, &str, &str); 26] = [
     ),
     ("theme", "[name]", "switch color theme: violet, cyan, amber"),
     ("panel", "", "toggle the session panel"),
+    (
+        "draft",
+        "",
+        "view full unsent draft, attachments, and synced drafts",
+    ),
     ("attach", "path", "add a file to the next message"),
     ("detach", "number|all", "remove an attachment explicitly"),
     ("verbose", "", "toggle every folded step and thought open"),
@@ -97,6 +102,11 @@ pub const COMMANDS: [(&str, &str, &str); 26] = [
         "inspect running and recent background shell processes in real time",
     ),
     (
+        "sub-agent",
+        "",
+        "inspect spawned sub-agents, checklists, token usage, and worker logs",
+    ),
+    (
         "context",
         "",
         "what the model holds besides the conversation: system prompt, tools, messages Rune wrote",
@@ -107,6 +117,11 @@ pub const COMMANDS: [(&str, &str, &str); 26] = [
         "put a file back the way it was before this session",
     ),
     ("redo", "", "put back what an undo of a file replaced"),
+    (
+        "rewind",
+        "",
+        "rewind conversation and file writes to an earlier user turn",
+    ),
     ("help", "", "every key and every command"),
     ("quit", "", "leave"),
 ];
@@ -2204,7 +2219,9 @@ impl App {
                 d.ask(|id| Command::SessionRename { id, session, title });
             }
             if picker.done {
-                self.pending_session_switch = picker.selected_id;
+                self.pending_session_switch = picker
+                    .selected_id
+                    .map(|id| (id, picker.selected_branch.take()));
                 self.session_picker = None;
                 self.resync = true;
             }
@@ -2227,30 +2244,39 @@ impl App {
         }
 
         // Global shortcuts are available from any screen, including modals and prompts.
-        match key {
-            Key::Ctrl('g') => {
+        let cfg = super::runtime_configuration().snapshot();
+        match super::shortcuts::resolve_global(&key, &cfg) {
+            Some("open_settings") => {
                 if self.panel == Panel::Settings {
                     settings::flush_deferred(self, d, true);
                 }
                 self.toggle(Panel::Settings);
                 return;
             }
-            Key::Ctrl('t') => {
+            Some("toggle_tasks") => {
                 self.toggle(Panel::Tasks);
                 return;
             }
-            Key::Ctrl('o') => {
+            Some("toggle_drafts") => {
+                self.toggle_drafts(d);
+                return;
+            }
+            Some("toggle_sidebar") => {
                 let next = !self.sidebar;
                 self.set_sidebar_optimistic(next);
                 settings::schedule_config(self, "ui.sidebar", serde_json::Value::Bool(next));
                 return;
             }
-            Key::Ctrl('l') => {
+            Some("redraw_screen") => {
                 self.resync = true;
                 return;
             }
-            Key::Ctrl('r') => {
+            Some("toggle_steps") => {
                 self.toggle_all_steps();
+                return;
+            }
+            Some("jump_latest") => {
+                self.jump_to_latest();
                 return;
             }
             _ => {}
@@ -2405,9 +2431,14 @@ impl App {
 
         match key {
             Key::Mouse(m) => self.on_mouse(m, d),
-            Key::Alt('t') => self.cycle_thinking(d),
+            k if super::shortcuts::resolve_global(&k, &cfg) == Some("cycle_thinking") => {
+                self.cycle_thinking(d)
+            }
             Key::Esc => {
-                if self.panel != Panel::None {
+                if self.panel == Panel::SubAgents && self.sub_agent_open.take().is_some() {
+                    self.panel_view.reset();
+                    self.transcript_dirty = true;
+                } else if self.panel != Panel::None {
                     self.show_panel(Panel::None);
                 } else {
                     self.clear_status();
@@ -2415,6 +2446,8 @@ impl App {
             }
             Key::PageUp => self.history_prev(),
             Key::PageDown => self.history_next(),
+            k if super::shortcuts::resolve_global(&k, &cfg) == Some("cycle_mode")
+                && self.panel != Panel::None => {}
             Key::Tab | Key::ShiftTab if self.panel != Panel::None => {}
             key => self.compose(key, d),
         }
@@ -2700,8 +2733,18 @@ impl App {
             super::draw::Hit::Settings(target) => settings::click(self, target, col, d),
             super::draw::Hit::Log(index) => panels::click_log(self, index),
             super::draw::Hit::Shell(index) => panels::click_shell(self, index, d),
+            super::draw::Hit::SubAgent(index) => panels::click_sub_agent(self, index),
+            super::draw::Hit::Rewind(index) => super::rewind::click(self, index, d),
             // A thought or tool step opens and closes where it was pressed.
             super::draw::Hit::Block(at) => self.open_block(at),
+            super::draw::Hit::SubAgentStep(at, worker) => {
+                if let Some(Block::Tool(tool)) = self.blocks.get_mut(at) {
+                    if !tool.open_items.remove(&worker) {
+                        tool.open_items.insert(worker);
+                    }
+                    self.transcript_dirty = true;
+                }
+            }
             super::draw::Hit::Answer(row) => {
                 if self.pending.is_some() {
                     if let Some(at) = self.permission.answer_at(row, col) {
@@ -3140,8 +3183,12 @@ impl App {
                     self.input_editor.observe(&self.input, self.cursor);
                 }
             }
-            Key::Tab => {
-                if self.searching() {
+            k if super::shortcuts::resolve_global(
+                &k,
+                &super::runtime_configuration().snapshot(),
+            ) == Some("cycle_mode") =>
+            {
+                if k == Key::Tab && self.searching() {
                     self.palette_picked = true;
                     if let Some((chosen, new_cursor)) = self.chosen_completion(false) {
                         if self.input == chosen {
@@ -3163,6 +3210,29 @@ impl App {
                     }
                 } else {
                     self.cycle_mode(d);
+                }
+            }
+            Key::Tab => {
+                if self.searching() {
+                    self.palette_picked = true;
+                    if let Some((chosen, new_cursor)) = self.chosen_completion(false) {
+                        if self.input == chosen {
+                            let count = self.current_palette_items().len();
+                            if count > 1 {
+                                self.palette_row = (self.palette_row + 1) % count;
+                                self.adjust_palette_scroll(count);
+                                if let Some((next, next_cursor)) = self.chosen_completion(false) {
+                                    self.input = next;
+                                    self.cursor = next_cursor;
+                                    self.input_editor.observe(&self.input, self.cursor);
+                                }
+                            }
+                        } else {
+                            self.input = chosen;
+                            self.cursor = new_cursor;
+                            self.input_editor.observe(&self.input, self.cursor);
+                        }
+                    }
                 }
             }
             Key::Enter => {
@@ -3851,8 +3921,6 @@ impl App {
                         settings::apply(self, "thinking", "true", d);
                         self.settings["settings"]["thinking"] = serde_json::json!(true);
                     } else {
-                        settings::apply(self, "thinking", "true", d);
-                        self.settings["settings"]["thinking"] = serde_json::json!(true);
                         let choices: Vec<String> = self.settings["knobs"]
                             .as_array()
                             .into_iter()
@@ -3863,26 +3931,24 @@ impl App {
                             .flatten()
                             .filter_map(|v| v.as_str().map(String::from))
                             .collect();
-                        let route_default = choices.iter().any(|v| v == super::ROUTE_DEFAULT);
-                        // The levels this model offers, as the engine lists them.
                         let levels = choices
                             .iter()
-                            .filter(|v| *v != "off" && *v != super::ROUTE_DEFAULT)
+                            .filter(|v| *v != "off")
                             .map(String::as_str)
                             .collect::<Vec<_>>()
                             .join("|");
-                        let required = self.settings["thinking_required"].as_bool() == Some(true);
-                        // The footer cuts a long note: what to type comes first.
-                        let note = if route_default && required {
-                            format!("Route default — /thinking {levels} · Alt+T cycles")
-                        } else if route_default {
-                            format!(
-                                "Route default — /thinking {levels} · /thinking off · Alt+T cycles"
-                            )
+                        if let Some(first) = (!self.thinking() || self.effort().is_none())
+                            .then(|| choices.iter().find(|v| *v != "off").cloned())
+                            .flatten()
+                        {
+                            settings::apply(self, "effort", &first, d);
                         } else {
-                            "Specify an effort level (e.g. /thinking low) or /thinking off; press Alt+T to cycle".to_string()
-                        };
-                        self.note(note);
+                            settings::apply(self, "thinking", "true", d);
+                            self.settings["settings"]["thinking"] = serde_json::json!(true);
+                        }
+                        self.note(format!(
+                            "Specify an effort level (e.g. /thinking {levels}) or /thinking off; press Alt+T to cycle"
+                        ));
                     }
                 }
                 _ => {
@@ -4051,15 +4117,35 @@ impl App {
                     self.cursor = self.input.len();
                     return;
                 };
-                if Some(target_session) == self.session {
+                if target_session <= 0 {
+                    self.note("Usage: /resume <positive session_id> [-branch <branch_id>]");
+                    return;
+                }
+                let branch = match rest.get(1..) {
+                    None | Some([]) => None,
+                    Some([flag, id])
+                        if matches!(*flag, "-branch" | "--branch") && !id.trim().is_empty() =>
+                    {
+                        Some((*id).trim().to_string())
+                    }
+                    _ => {
+                        self.note("Usage: /resume <session_id> [-branch <branch_id>]");
+                        return;
+                    }
+                };
+                let wanted_branch = branch.as_deref().unwrap_or("main");
+                if Some(target_session) == self.session && wanted_branch == self.active_branch {
                     self.note(format!("Already in session #{target_session}"));
                     return;
                 }
-                if target_session <= 0 || rest.len() != 1 {
-                    self.note("Usage: /resume <positive session_id>");
+                self.pending_session_switch = Some((target_session, branch));
+            }
+            "rewind" => {
+                if self.panel == Panel::Rewind {
+                    self.show_panel(Panel::None);
                     return;
                 }
-                self.pending_session_switch = Some(target_session);
+                super::rewind::open(self, d);
             }
             "logs" => {
                 use runeengine::proto::LogLevel;
@@ -4085,6 +4171,16 @@ impl App {
                     return;
                 }
                 self.open_shells(d);
+            }
+            "sub-agent" | "subagent" | "sub-agents" => {
+                if self.panel == Panel::SubAgents {
+                    self.show_panel(Panel::None);
+                    return;
+                }
+                self.open_sub_agents(d);
+            }
+            "draft" | "drafts" => {
+                self.toggle_drafts(d);
             }
             "context" => {
                 // Like /logs: the same command closes what it opened.
@@ -7688,18 +7784,18 @@ mod tests {
             "knobs": [
                 { "key": "thinking", "label": "Thinking", "kind": "bool" },
                 { "key": "effort", "label": "Effort", "kind": "choice", "choices":
-                    ["off", "default", "minimal", "low", "medium", "high", "xhigh", "max"] }
+                    ["off", "minimal", "low", "medium", "high", "xhigh", "max"] }
             ]
         }));
         app.slash("thinking on", &mut d);
         let status = app.status.clone().unwrap_or_default();
         assert!(
-            status.starts_with("Route default — /thinking minimal|low|medium|high|xhigh|max"),
+            status.contains("/thinking minimal|low|medium|high|xhigh|max"),
             "what to type comes first: {status}"
         );
         assert!(status.contains("/thinking off"), "{status}");
         assert!(app.thinking());
-        assert_eq!(app.effort(), None, "on with no level is the route default");
+        assert_eq!(app.effort(), Some("minimal"));
         d.engine.shutdown();
     }
 

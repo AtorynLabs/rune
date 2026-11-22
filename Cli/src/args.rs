@@ -46,6 +46,7 @@ pub enum Cmd {
     },
     Resume {
         session: i64,
+        branch: Option<String>,
     },
     Session(Session),
     /// What Rune keeps for each project, and pruning what belonged to a
@@ -306,9 +307,28 @@ pub fn parse(argv: &[String]) -> Result<Args, String> {
             let raw = need(
                 &words,
                 0,
-                "-resume <session_id> (or run `rune -session` to browse interactively)",
+                "-resume <session_id> [-branch <branch_id>] (or run `rune -session` to browse interactively)",
             )?;
-            Cmd::Resume { session: id(raw)? }
+            let mut branch = None;
+            let mut wi = 1;
+            while wi < words.len() {
+                if matches!(words[wi], "-branch" | "--branch") {
+                    let b = words
+                        .get(wi + 1)
+                        .ok_or_else(|| "-branch needs a branch ID".to_string())?;
+                    if b.trim().is_empty() {
+                        return Err("-branch needs a branch ID".into());
+                    }
+                    branch = Some(b.trim().to_string());
+                    wi += 2;
+                } else {
+                    return Err(format!("unexpected argument `{}` for -resume", words[wi]));
+                }
+            }
+            Cmd::Resume {
+                session: id(raw)?,
+                branch,
+            }
         }
         Some("session" | "sessions") => Cmd::Session(session(&words)?),
         Some("storage") => Cmd::Storage(storage(&words)?),
@@ -656,6 +676,21 @@ mod tests {
         assert!(err.contains("-resume <session_id>"));
 
         let ok = parse_of("-resume 67");
-        assert_eq!(ok.cmd, Cmd::Resume { session: 67 });
+        assert_eq!(
+            ok.cmd,
+            Cmd::Resume {
+                session: 67,
+                branch: None,
+            }
+        );
+
+        let with_branch = parse_of("-resume 67 -branch b1");
+        assert_eq!(
+            with_branch.cmd,
+            Cmd::Resume {
+                session: 67,
+                branch: Some("b1".into()),
+            }
+        );
     }
 }

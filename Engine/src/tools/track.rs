@@ -36,19 +36,19 @@ impl Tool for TrackTasks {
                     "action": action_field(),
                     "tasks": {
                         "type": "array",
-                        "description": "The whole plan in order, replacing the previous list. An empty list clears it.",
+                        "description": "Complete ordered task list replacing the prior plan (respecting the max task and character limits in <status>). Pass `[]` only to clear the plan.",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "text": {
                                     "type": "string",
                                     "minLength": 1,
-                                    "description": "One line saying what the step is."
+                                    "description": "Concise single-line description of what this step accomplishes (within the per-task character cap in <status>)."
                                 },
                                 "status": {
                                     "type": "string",
                                     "enum": ["todo", "doing", "done"],
-                                    "description": "Default todo."
+                                    "description": "Default todo. Reflects current step progress according to the tool workflow."
                                 }
                             },
                             "required": ["text"]

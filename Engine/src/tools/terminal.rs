@@ -140,11 +140,11 @@ impl Tool for TerminalUse {
                 json!({
                     "command": {
                         "type": "string",
-                        "description": "The shell script, preserving its original newlines and indentation. A leading ! here is plain shell syntax: the manual shell is started only by the person in Rune's composer, so ! does not request it."
+                        "description": "Complete shell script to execute in the shell named in <status>, preserving original newlines and indentation. Each invocation starts in the project directory (cd does not carry over). Do not pass `@memory/` aliases here (those work only in file tools). A leading ! here is plain shell syntax: the manual shell is started only by the person in Rune's composer, so ! does not request it."
                     },
                     "run_in_background": {
                         "type": "boolean",
-                        "description": "Default false: start in foreground. True: start in background and return its task id at once."
+                        "description": "Default false: start in foreground and wait up to the command timeout in <status> (auto-moving to background on timeout or detected input wait). True: start in background and return its task id at once."
                     }
                 }),
                 &["command"],

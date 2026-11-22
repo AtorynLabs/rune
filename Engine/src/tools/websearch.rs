@@ -76,12 +76,12 @@ impl Tool for WebSearch {
                     "query": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "What to search for. A URL here is searched, not fetched."
+                        "description": "Search keywords or question (non-empty). Even if you pass a URL string, it is sent to the search engine as a query—to read a specific URL's page contents directly, use `web_fetch`."
                     },
                     "count": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Maximum results. Default and ceiling: web_search results in <status>."
+                        "description": "Maximum number of search results to return. Defaults to and is capped by `web_search results` in <status>."
                     }
                 }),
                 &["query"],

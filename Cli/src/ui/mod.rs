@@ -48,11 +48,13 @@ pub mod picker;
 pub mod pulse;
 #[path = "Questions.rs"]
 mod questions;
+pub mod rewind;
 mod selection;
 #[cfg(test)]
 mod selection_tests;
 pub mod settings;
 mod sgr;
+pub mod shortcuts;
 pub mod steps;
 pub mod term;
 mod terminal_preview;
@@ -124,6 +126,12 @@ pub enum Panel {
     Context,
     /// Live and recent background shell processes (`/shells`).
     Shells,
+    /// Full unsent draft viewer and cross-process workspace drafts (`/draft`).
+    Drafts,
+    /// Rewind conversation & files to an earlier user turn (`/rewind`).
+    Rewind,
+    /// Active and recent delegated sub-agents (`/sub-agent`).
+    SubAgents,
 }
 
 /// How many lines of a session's log the panel holds — the newest ones.
@@ -177,6 +185,10 @@ pub enum Awaiting {
         file: String,
         side: undo::Side,
     },
+    RewindPreview,
+    Rewound {
+        turn: i64,
+    },
     NewSession,
     Compact,
     Sessions,
@@ -187,10 +199,17 @@ pub enum Awaiting {
     Context,
     /// Live background shell processes and their output tails (`/shells`).
     Shells,
+    /// Delegated sub-agents spawned in this session (`/sub-agent`).
+    SubAgents,
     /// The session's view, asked for after a reconnect.
     View,
     Preferences(settings::Request),
-    ModelConfig(String, String, Option<i64>),
+    ModelConfig {
+        provider: String,
+        model: String,
+        select_session: Option<i64>,
+        previous: Option<Box<runeengine::settings::providers::ModelInfo>>,
+    },
 }
 
 #[path = "McpInput.rs"]
@@ -520,8 +539,14 @@ pub struct App {
     pub shells_detail: Vec<Value>,
     /// Task ID whose live output box is expanded inside `/shells`.
     pub shell_open: Option<String>,
+    /// Live and recent sub-agents in this session (`/sub-agent`).
+    pub sub_agents: Vec<runeengine::proto::SubAgentSummary>,
+    /// Sub-agent ID currently opened in `/sub-agent` detail view.
+    pub sub_agent_open: Option<String>,
     /// Set by `tick()` or `Event::BackgroundTasks` while `/shells` is open.
     pub shells_refresh_due: bool,
+    /// Set by `tick()` while `/draft` is open to refresh cross-process drafts.
+    pub drafts_refresh_due: bool,
     /// A view of the session has been asked for and has not come: whatever the
     /// stream says until it does is inside it, so none of it is applied.
     pub awaiting_view: bool,
@@ -545,7 +570,11 @@ pub struct App {
     /// The line whose detail is open in the panel.
     pub log_open: Option<usize>,
     pub session_picker: Option<picker::SessionPicker>,
-    pub pending_session_switch: Option<i64>,
+    pub pending_session_switch: Option<(i64, Option<String>)>,
+    pub active_branch: String,
+    pub rewind_turns: Vec<rewind::TurnEntry>,
+    pub rewind_armed: Option<rewind::Arm>,
+    pub pending_rewind_reload: bool,
     /// Notifications shown when they were raised and not yet read by the
     /// model: the `turn_start` that hands each one over draws nothing new.
     pub notified: Vec<String>,
@@ -766,6 +795,7 @@ pub fn run(
     mut d: Driver,
     project: String,
     resume: Option<i64>,
+    branch: Option<String>,
     handed: Option<crate::handover::Window>,
     refused: Option<String>,
 ) -> Result<(), String> {
@@ -801,7 +831,7 @@ pub fn run(
                     d.attach_detached(id, &project)?;
                 }
             }
-            let (id, res) = match d.resume(id, Some(project.clone())) {
+            let (id, res) = match d.resume_branch(id, Some(project.clone()), branch.clone()) {
                 Ok(pair) => pair,
                 #[cfg(not(test))]
                 Err(e)
@@ -896,6 +926,9 @@ pub fn run(
     if let Some(res) = &resume_res {
         if let Some(v) = res.get("version").and_then(|v| v.as_str()) {
             app.host_version = v.to_string();
+        }
+        if let Some(b) = res.get("branch").and_then(|v| v.as_str()) {
+            app.active_branch = b.to_string();
         }
     }
     // Everything else the screen shows of the session — the state, the
@@ -1089,9 +1122,8 @@ pub fn run(
         {
             return Ok(());
         }
-        let switched = if let Some(target) = app.pending_session_switch.take() {
-            app.switch_session(target, &mut d);
-            if app.session == Some(target) && Some(target) != previous_session {
+        let switched = if let Some((target, branch)) = app.pending_session_switch.take() {
+            if app.switch_session_branch(target, branch, &mut d) {
                 for event in std::mem::take(&mut d.pending_events) {
                     app.on_event(event);
                 }
@@ -1107,6 +1139,15 @@ pub fn run(
         } else {
             false
         };
+        if std::mem::take(&mut app.pending_rewind_reload) {
+            if let Some(sid) = app.session {
+                app.awaiting_view = true;
+                app.request(&mut d, Awaiting::View, |id| Command::SessionView {
+                    id,
+                    session: sid,
+                });
+            }
+        }
         if app.session != previous_session && !switched {
             // `/new` changed this window's *session identity*, not merely its
             // content. Switch command routing and the event source together.
@@ -1158,6 +1199,22 @@ pub fn run(
         }
         if std::mem::take(&mut app.shells_refresh_due) && app.panel == Panel::Shells {
             app.refresh_shells(&mut d);
+        }
+        if std::mem::take(&mut app.drafts_refresh_due)
+            && app.panel == Panel::Drafts
+            && !app.project.is_empty()
+            && !app
+                .awaiting
+                .values()
+                .any(|pending| matches!(pending, Awaiting::DraftOpened))
+        {
+            let project = app.project.clone();
+            let token = app.composition.draft.as_ref().map(|dr| dr.token.clone());
+            app.request(&mut d, Awaiting::DraftOpened, |id| Command::DraftOpen {
+                id,
+                project,
+                token,
+            });
         }
         if terminal.is_some() && std::mem::take(&mut app.mouse_dirty) {
             term::set_mouse(app.mouse);
@@ -1535,6 +1592,7 @@ fn finish_reconnect(
             id,
             session,
             project: Some(app.project.clone()),
+            branch: (app.active_branch != "main").then(|| app.active_branch.clone()),
         },
     );
     // The window was away: what the stream said meanwhile it never heard. Its
@@ -1730,7 +1788,10 @@ impl App {
             running_shells: 0,
             shells_detail: Vec::new(),
             shell_open: None,
+            sub_agents: Vec::new(),
+            sub_agent_open: None,
             shells_refresh_due: false,
+            drafts_refresh_due: false,
             awaiting_view: false,
             shown_pending: std::collections::HashSet::new(),
             stored_turn: 0,
@@ -1739,6 +1800,10 @@ impl App {
             log_open: None,
             session_picker: None,
             pending_session_switch: None,
+            active_branch: "main".into(),
+            rewind_turns: Vec::new(),
+            rewind_armed: None,
+            pending_rewind_reload: false,
             undo_diff: None,
             undo_armed: None,
             undo_refused: None,
@@ -1905,16 +1970,27 @@ impl App {
         }
     }
 
+    #[cfg(test)]
     pub fn switch_session(&mut self, target_session: i64, d: &mut Driver) {
-        if Some(target_session) == self.session {
+        self.switch_session_branch(target_session, None, d);
+    }
+
+    pub fn switch_session_branch(
+        &mut self,
+        target_session: i64,
+        target_branch: Option<String>,
+        d: &mut Driver,
+    ) -> bool {
+        let wanted_branch = target_branch.as_deref().unwrap_or("main");
+        if Some(target_session) == self.session && wanted_branch == self.active_branch {
             self.note(format!("Already in session #{target_session}"));
-            return;
+            return false;
         }
         // This runs between event-loop bursts, not inside a keyboard handler.
         // Keep the old socket alive until target validation/replay succeeds.
         settings::flush_deferred(self, d, true);
         if !self.sync_composer(d, true) {
-            return;
+            return false;
         }
         let previous = d.client.take();
         #[cfg(not(test))]
@@ -1942,20 +2018,34 @@ impl App {
                     Err(e) => {
                         d.client = previous;
                         self.note(e);
-                        return;
+                        return false;
                     }
                 }
             }
         }
-        let (id, res) = match d.resume(target_session, Some(self.project.clone())) {
+        let (id, res) = match d.resume_branch(
+            target_session,
+            Some(self.project.clone()),
+            target_branch.clone(),
+        ) {
             Ok(pair) => pair,
             Err(e) => {
                 d.client = previous;
                 d.pending_events.clear();
                 self.note(e);
-                return;
+                return false;
             }
         };
+        let same_session = self.session == Some(target_session);
+        self.active_branch = res["branch"]
+            .as_str()
+            .unwrap_or_else(|| target_branch.as_deref().unwrap_or("main"))
+            .to_string();
+        if same_session {
+            // Clear session id momentarily so Awaiting::NewSession does not short-circuit
+            // with "Already in this session" when switching branches on the same session.
+            self.session = None;
+        }
         // Reuse the existing reset path, then restore the target's metadata.
         self.awaiting.insert(u64::MAX, Awaiting::NewSession);
         self.on_ack(u64::MAX, true, None, Some(res.clone()));
@@ -1984,8 +2074,16 @@ impl App {
         // Dropping the final old client triggers host-side cancellation; peers
         // keep ownership. No count-then-cancel race and no guessed fallback.
         drop(previous);
-        self.note(format!("Resumed session #{id}"));
+        if same_session {
+            self.note(format!(
+                "Switched session #{id} to branch {}",
+                self.active_branch
+            ));
+        } else {
+            self.note(format!("Resumed session #{id}"));
+        }
         self.resync = true;
+        true
     }
 
     /// What the session has cost, or nothing at all when no request of it
@@ -2159,8 +2257,7 @@ impl App {
             .unwrap_or(false)
     }
 
-    /// The effort choice the screen holds: `off`, a level, or — thinking on
-    /// with no level, on a route that applies its own — the route default. One
+    /// The effort choice the screen holds: `off` or a concrete level. One
     /// reading for the settings row, its arrows, Enter and Alt+T.
     pub fn effort_choice(&self, choices: &[String]) -> String {
         if !self.thinking() {
@@ -2168,9 +2265,6 @@ impl App {
         }
         if let Some(level) = self.effort() {
             return level.to_string();
-        }
-        if choices.iter().any(|c| c == ROUTE_DEFAULT) {
-            return ROUTE_DEFAULT.into();
         }
         choices
             .iter()
@@ -2438,6 +2532,8 @@ impl App {
             .count();
         self.shells_detail.clear();
         self.shell_open = None;
+        self.sub_agents = serde_json::from_value(view["sub_agents"].clone()).unwrap_or_default();
+        self.sub_agent_open = None;
 
         // The transcript is rebuilt: nothing from before is kept.
         self.blocks.clear();
@@ -2943,6 +3039,41 @@ impl App {
         });
     }
 
+    /// Toggle the live `/draft` inspector while keeping the bottom composer active.
+    pub fn toggle_drafts(&mut self, d: &mut Driver) {
+        if self.panel == Panel::Drafts {
+            self.show_panel(Panel::None);
+            return;
+        }
+        self.show_panel(Panel::Drafts);
+        self.panel_view.reset();
+        if !self.project.is_empty() {
+            let project = self.project.clone();
+            let token = self.composition.draft.as_ref().map(|dr| dr.token.clone());
+            self.request(d, Awaiting::DraftOpened, |id| Command::DraftOpen {
+                id,
+                project,
+                token,
+            });
+        }
+    }
+
+    /// Toggle or open the `/sub-agent` panel, fetching the latest worker list.
+    pub fn open_sub_agents(&mut self, d: &mut Driver) {
+        let Some(session) = self.session else {
+            self.note("An unsent draft has no sub-agents yet.");
+            return;
+        };
+        self.show_panel(Panel::SubAgents);
+        self.sub_agent_open = None;
+        self.panel_row = 0;
+        self.panel_view.reset();
+        self.request(d, Awaiting::SubAgents, |id| Command::SessionSubAgents {
+            id,
+            session,
+        });
+    }
+
     /// Open the log panel, reading the session's whole log from disk.
     pub fn open_logs(&mut self, d: &mut Driver, floor: runeengine::proto::LogLevel) {
         self.show_panel(Panel::Logs);
@@ -3251,6 +3382,18 @@ impl App {
                 self.shells_refresh_due = true;
             }
         }
+        if self.panel == Panel::SubAgents
+            && self
+                .sub_agents
+                .iter()
+                .any(|sa| matches!(sa.status.as_str(), "running" | "waiting_permission"))
+            && (before / 10 != self.frame / 10)
+        {
+            changed = true;
+        }
+        if self.panel == Panel::Drafts && self.frame.is_multiple_of(5) {
+            self.drafts_refresh_due = true;
+        }
         if self.panel == Panel::None
             && self
                 .transcript_cache
@@ -3268,6 +3411,7 @@ impl App {
         let now = Instant::now();
         changed |= self.preferences.expire_notice(now);
         changed |= undo::tick(self, now);
+        changed |= rewind::tick(self, now);
         for tool in self.blocks.iter_mut().filter_map(Block::tool_mut) {
             changed |= tool.advance_counters(now);
         }
@@ -3749,15 +3893,27 @@ impl App {
                 self.set_retry_status(None);
                 self.thinking_ended();
                 self.label = steps::label(&name).to_string();
+                let ready_to_show = |tool: &Tool| -> bool {
+                    if steps::is_terminal(tool) {
+                        !steps::commands(tool).is_empty()
+                    } else if matches!(
+                        tool.name.as_str(),
+                        "create_file" | "patch_file" | "inspect_file"
+                    ) {
+                        tool.progress.path.is_some()
+                            || tool.progress.added > 0
+                            || tool.progress.removed > 0
+                    } else {
+                        !tool.action.trim().is_empty() || !tool.raw.trim().is_empty()
+                    }
+                };
                 match self.tool_by_id(&id) {
                     Some(tool) => {
                         if shell.is_some() {
                             tool.shell = shell;
                         }
                         tool.absorb(&delta);
-                        // The first characters of a command are worth showing
-                        // at once; the model's sentence alone is not a call.
-                        if !steps::commands(tool).is_empty() {
+                        if ready_to_show(tool) {
                             tool.hidden = false;
                         }
                     }
@@ -3765,7 +3921,7 @@ impl App {
                         let mut tool = Tool::new(id, name, String::new());
                         tool.shell = shell;
                         tool.absorb(&delta);
-                        tool.hidden = steps::commands(&tool).is_empty();
+                        tool.hidden = !ready_to_show(&tool);
                         self.push_block(Block::of(tool));
                     }
                 }
@@ -4222,7 +4378,10 @@ impl App {
                 }
             }
             Event::Settings { settings, .. } => {
-                if self.preferences.pending.is_none() {
+                if self.preferences.pending.is_none()
+                    && !self.preferences.has_deferred_apply()
+                    && !self.preferences.has_in_flight_apply()
+                {
                     self.take_settings(settings);
                     settings::reapply_deferred(self);
                     self.transcript_dirty = true;
@@ -4246,6 +4405,30 @@ impl App {
                         self.shells_refresh_due = true;
                     }
                 }
+            }
+            Event::SubAgents { agents, .. } => {
+                if self.sub_agents != agents {
+                    self.sub_agents = agents;
+                    self.transcript_dirty = true;
+                }
+            }
+            Event::SessionRewound {
+                turn, branch_id, ..
+            } => {
+                self.busy = false;
+                self.rewind_armed = None;
+                self.rewind_turns.retain(|t| t.turn <= turn);
+                if self.panel == Panel::Rewind {
+                    self.show_panel(Panel::None);
+                }
+                self.scroll = 0;
+                self.scroll_anchor = None;
+                self.glide = None;
+                self.pending_rewind_reload = true;
+                self.note(format!(
+                    "Rewound to Turn {turn} (pre-rewind state saved in branch {branch_id})."
+                ));
+                self.transcript_dirty = true;
             }
         }
     }
@@ -4288,6 +4471,16 @@ impl App {
                     self.clear_status();
                 }
                 undo::refused(self, error.as_deref());
+            }
+            if let Awaiting::ModelConfig {
+                provider, previous, ..
+            } = &what
+            {
+                if let Some(prev) = previous {
+                    self.update_cached_model(provider, prev);
+                    self.sync_active_models();
+                }
+                self.pending_provider_refresh = true;
             }
             if let Awaiting::Prompt { text, media } = what {
                 // Refused (an attachment gone, the session closed): the message
@@ -4435,6 +4628,43 @@ impl App {
             Awaiting::Restored { file, side } => undo::restored(self, side, &file, &data),
             Awaiting::UndoFiles { side } => undo::listed(self, side, &data),
             Awaiting::UndoDiff { file, side } => undo::diffed(self, side, file, data),
+            Awaiting::RewindPreview => {
+                self.rewind_turns = data
+                    .get("turns")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                if let Some(b) = data.get("branch_id").and_then(|v| v.as_str()) {
+                    self.active_branch = b.to_string();
+                }
+                if !self.rewind_turns.is_empty() {
+                    self.panel_row = self.rewind_turns.len().saturating_sub(1);
+                    self.panel_view.reveal();
+                }
+                self.transcript_dirty = true;
+            }
+            Awaiting::Rewound { turn } => {
+                self.busy = false;
+                self.rewind_armed = None;
+                if let Some(fc) = data.get("file_changes").and_then(|v| v.as_array()) {
+                    self.file_changes = fc.clone();
+                }
+                if let Some(branch) = data.get("active_branch").and_then(|v| v.as_str()) {
+                    self.active_branch = branch.to_string();
+                }
+                self.rewind_turns.retain(|t| t.turn <= turn);
+                if self.panel == Panel::Rewind {
+                    self.show_panel(Panel::None);
+                }
+                self.scroll = 0;
+                self.scroll_anchor = None;
+                self.glide = None;
+                self.pending_rewind_reload = true;
+                let branch_id = data["branch_id"].as_str().unwrap_or("branch");
+                self.note(format!(
+                    "Rewound to Turn {turn} (previous state archived in branch {branch_id})."
+                ));
+                self.transcript_dirty = true;
+            }
             Awaiting::NewSession => {
                 if data["session"].is_i64() || data["draft"].is_object() {
                     let session = data["session"].as_i64();
@@ -4582,6 +4812,14 @@ impl App {
                 }
                 self.transcript_dirty = true;
             }
+            Awaiting::SubAgents => {
+                if self.panel != Panel::SubAgents {
+                    return;
+                }
+                self.sub_agents =
+                    serde_json::from_value(data["agents"].clone()).unwrap_or_default();
+                self.transcript_dirty = true;
+            }
             Awaiting::LinkOpened => self.note("The URL is handed to your system browser."),
             Awaiting::Compact => {
                 let status = data.get("status").and_then(|v| v.as_str()).unwrap_or("");
@@ -4599,7 +4837,12 @@ impl App {
                     _ => {}
                 }
             }
-            Awaiting::ModelConfig(provider, model, select_session) => {
+            Awaiting::ModelConfig {
+                provider,
+                model,
+                select_session,
+                ..
+            } => {
                 let configured_opt = data
                     .get("configured")
                     .and_then(|v| serde_json::from_value(v.clone()).ok());
@@ -4801,11 +5044,7 @@ pub use runeengine::settings::providers::ROUTE_DEFAULT;
 
 /// An effort choice as the settings screen words it.
 pub fn effort_label(choice: &str) -> &str {
-    if choice == ROUTE_DEFAULT {
-        "route default"
-    } else {
-        choice
-    }
+    choice
 }
 
 pub fn thinking_label(thinking: bool, effort: Option<&str>) -> Option<&str> {
@@ -5212,14 +5451,24 @@ mod animation_tests {
         let mut app = App::for_test();
         app.awaiting.insert(
             1,
-            Awaiting::ModelConfig("p".into(), "m".into(), app.session),
+            Awaiting::ModelConfig {
+                provider: "p".into(),
+                model: "m".into(),
+                select_session: app.session,
+                previous: None,
+            },
         );
         assert!(app.pending_model_selection.is_none());
         app.on_ack(1, false, Some("rejected".into()), None);
         assert!(app.pending_model_selection.is_none());
         app.awaiting.insert(
             2,
-            Awaiting::ModelConfig("p".into(), "m".into(), app.session),
+            Awaiting::ModelConfig {
+                provider: "p".into(),
+                model: "m".into(),
+                select_session: app.session,
+                previous: None,
+            },
         );
         app.on_ack(2,true,None,Some(serde_json::json!({"configured":{"id":"m","context":1000,"price":{"input":0,"cached":0,"output":0}}})));
         assert_eq!(

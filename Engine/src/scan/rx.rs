@@ -41,11 +41,12 @@ use crate::error::{Error, Result};
 /// pattern's own length.
 #[derive(Debug, Clone)]
 enum Node {
-    Char(char),
+    Char(char, bool),
     Any,
     Class {
         ranges: Vec<(char, char)>,
         negated: bool,
+        icase: bool,
     },
     Concat(Vec<Node>),
     Alt(Vec<Node>),
@@ -57,6 +58,9 @@ enum Node {
     },
     Start,
     End,
+    WordBoundary {
+        negated: bool,
+    },
 }
 
 /// One instruction of the compiled pattern.
@@ -66,14 +70,18 @@ enum Node {
 /// pattern backs up instead of calling itself.
 #[derive(Debug, Clone)]
 enum Inst {
-    Char(char),
+    Char(char, bool),
     Any,
     Class {
         ranges: Vec<(char, char)>,
         negated: bool,
+        icase: bool,
     },
     Start,
     End,
+    WordBoundary {
+        negated: bool,
+    },
     /// Try `first`; if that whole path fails, come back and try `second`.
     Split(usize, usize),
     Jmp(usize),
@@ -90,12 +98,40 @@ pub struct Regex {
 }
 
 impl Regex {
-    pub fn new(pattern: &str, icase: bool) -> Result<Regex> {
+    pub fn new(pattern: &str, mut icase: bool) -> Result<Regex> {
         if pattern.is_empty() {
             return Err(Error::invalid("empty pattern"));
         }
+        let mut chars: Vec<char> = pattern.chars().collect();
+        // Support leading inline flags like (?i), (?m), (?im), (?-i) used by models.
+        while chars.starts_with(&['(', '?']) {
+            if let Some(close) = chars.iter().position(|&c| c == ')') {
+                let flags: String = chars[2..close].iter().collect();
+                if !flags.is_empty()
+                    && flags
+                        .chars()
+                        .all(|c| matches!(c, 'i' | 'm' | 's' | 'u' | '-'))
+                {
+                    let mut neg = false;
+                    for c in flags.chars() {
+                        match c {
+                            '-' => neg = true,
+                            'i' => icase = !neg,
+                            'm' | 's' | 'u' => {}
+                            _ => {}
+                        }
+                    }
+                    chars.drain(..=close);
+                    continue;
+                }
+            }
+            break;
+        }
+        if chars.is_empty() {
+            return Err(Error::invalid("empty pattern"));
+        }
         let mut p = Parser {
-            chars: pattern.chars().collect(),
+            chars,
             pos: 0,
             icase,
         };
@@ -205,12 +241,14 @@ fn literals_of(node: &Node, icase: bool) -> Option<Vec<Vec<char>>> {
 
 fn literal_of(node: &Node, _icase: bool) -> Option<Vec<char>> {
     match node {
-        Node::Char(c) => Some(vec![*c]),
+        Node::Char(c, false) => Some(vec![*c]),
+        Node::Char(c, true) => Some(vec![c.to_lowercase().next().unwrap_or(*c)]),
         Node::Concat(parts) => {
             let mut out = Vec::with_capacity(parts.len());
             for p in parts {
                 match p {
-                    Node::Char(c) => out.push(*c),
+                    Node::Char(c, false) => out.push(*c),
+                    Node::Char(c, true) => out.push(c.to_lowercase().next().unwrap_or(*c)),
                     _ => return None,
                 }
             }
@@ -254,13 +292,20 @@ fn run(prog: &[Inst], text: &[char], start: usize, left: &mut u32) -> Result<Opt
             *left -= 1;
             match prog.get(pc) {
                 None => break,
-                Some(Inst::Char(c)) => {
-                    if at < text.len() && text[at] == *c {
-                        pc += 1;
-                        at += 1;
-                    } else {
-                        break;
+                Some(Inst::Char(c, ic)) => {
+                    if at < text.len() {
+                        let got = if *ic {
+                            text[at].to_lowercase().next().unwrap_or(text[at])
+                        } else {
+                            text[at]
+                        };
+                        if got == *c {
+                            pc += 1;
+                            at += 1;
+                            continue;
+                        }
                     }
+                    break;
                 }
                 Some(Inst::Any) => {
                     if at < text.len() && text[at] != '\n' {
@@ -270,11 +315,19 @@ fn run(prog: &[Inst], text: &[char], start: usize, left: &mut u32) -> Result<Opt
                         break;
                     }
                 }
-                Some(Inst::Class { ranges, negated }) => {
+                Some(Inst::Class {
+                    ranges,
+                    negated,
+                    icase: ic,
+                }) => {
                     if at >= text.len() {
                         break;
                     }
-                    let c = text[at];
+                    let c = if *ic {
+                        text[at].to_lowercase().next().unwrap_or(text[at])
+                    } else {
+                        text[at]
+                    };
                     let inside = ranges.iter().any(|(lo, hi)| c >= *lo && c <= *hi);
                     if inside != *negated {
                         pc += 1;
@@ -291,6 +344,23 @@ fn run(prog: &[Inst], text: &[char], start: usize, left: &mut u32) -> Result<Opt
                 }
                 Some(Inst::End) => {
                     if at != text.len() {
+                        break;
+                    }
+                    pc += 1;
+                }
+                Some(Inst::WordBoundary { negated }) => {
+                    let is_word = |idx: isize| -> bool {
+                        if idx < 0 || (idx as usize) >= text.len() {
+                            false
+                        } else {
+                            let ch = text[idx as usize];
+                            ch.is_ascii_alphanumeric() || ch == '_'
+                        }
+                    };
+                    let before = is_word(at as isize - 1);
+                    let after = is_word(at as isize);
+                    let boundary = before != after;
+                    if boundary == *negated {
                         break;
                     }
                     pc += 1;
@@ -333,14 +403,20 @@ fn start_of_deferred(stack: &[(usize, usize)]) -> usize {
 impl Node {
     fn compile(&self, out: &mut Vec<Inst>) {
         match self {
-            Node::Char(c) => out.push(Inst::Char(*c)),
+            Node::Char(c, ic) => out.push(Inst::Char(*c, *ic)),
             Node::Any => out.push(Inst::Any),
-            Node::Class { ranges, negated } => out.push(Inst::Class {
+            Node::Class {
+                ranges,
+                negated,
+                icase,
+            } => out.push(Inst::Class {
                 ranges: ranges.clone(),
                 negated: *negated,
+                icase: *icase,
             }),
             Node::Start => out.push(Inst::Start),
             Node::End => out.push(Inst::End),
+            Node::WordBoundary { negated } => out.push(Inst::WordBoundary { negated: *negated }),
             Node::Concat(parts) => {
                 for p in parts {
                     p.compile(out);
@@ -572,18 +648,56 @@ impl Parser {
             None => Err(Error::invalid("pattern ends early")),
             Some('(') => {
                 let open = self.pos;
-                // `(?:` is accepted and means the same thing as `(` here — we
-                // never capture.
+                let prev_icase = self.icase;
                 if self.peek() == Some('?') {
                     let save = self.pos;
                     self.bump();
-                    if self.peek() == Some(':') {
-                        self.bump();
-                    } else {
-                        self.pos = save;
+                    match self.peek() {
+                        Some(':') => {
+                            self.bump();
+                        }
+                        Some('=') | Some('!') | Some('<') => {
+                            return Err(Error::invalid(
+                                "lookaround assertions ((?=...), (?!...), (?<=...)) are not supported; match the surrounding text directly",
+                            ));
+                        }
+                        Some('i' | 'm' | 's' | 'u' | '-') => {
+                            let mut neg = false;
+                            let mut ok = false;
+                            while let Some(fc) = self.peek() {
+                                if fc == ':' {
+                                    self.bump();
+                                    ok = true;
+                                    break;
+                                }
+                                if fc == ')' {
+                                    self.bump();
+                                    return Ok(Node::Concat(Vec::new()));
+                                }
+                                if fc == '-' {
+                                    neg = true;
+                                    self.bump();
+                                } else if matches!(fc, 'i' | 'm' | 's' | 'u') {
+                                    if fc == 'i' {
+                                        self.icase = !neg;
+                                    }
+                                    self.bump();
+                                } else {
+                                    break;
+                                }
+                            }
+                            if !ok {
+                                self.pos = save;
+                                self.icase = prev_icase;
+                            }
+                        }
+                        _ => {
+                            self.pos = save;
+                        }
                     }
                 }
                 let inner = self.parse_alt()?;
+                self.icase = prev_icase;
                 if self.bump() != Some(')') {
                     return Err(Error::invalid(format!(
                         "`(` at character {open} is never closed"
@@ -603,9 +717,13 @@ impl Parser {
                 let c = self
                     .bump()
                     .ok_or_else(|| Error::invalid("pattern ends after `\\`"))?;
-                Ok(escape_node(c, self.icase))
+                Ok(match c {
+                    'b' => Node::WordBoundary { negated: false },
+                    'B' => Node::WordBoundary { negated: true },
+                    other => escape_node(other, self.icase),
+                })
             }
-            Some(c) => Ok(Node::Char(self.fold(c))),
+            Some(c) => Ok(Node::Char(self.fold(c), self.icase)),
         }
     }
 
@@ -638,11 +756,12 @@ impl Parser {
                     Node::Class {
                         ranges: mut r,
                         negated: false,
+                        ..
                     } => {
                         ranges.append(&mut r);
                         continue;
                     }
-                    Node::Char(ch) => ch,
+                    Node::Char(ch, _) => ch,
                     // `[\D]` and friends: fold the negated class in as its own
                     // complement is not expressible here, so treat conservatively
                     // as "any char" minus nothing.
@@ -690,7 +809,11 @@ impl Parser {
         if ranges.is_empty() {
             return Err(Error::invalid("empty character class"));
         }
-        Ok(Node::Class { ranges, negated })
+        Ok(Node::Class {
+            ranges,
+            negated,
+            icase: self.icase,
+        })
     }
 }
 
@@ -699,18 +822,22 @@ fn escape_node(c: char, icase: bool) -> Node {
         'd' => Node::Class {
             ranges: vec![('0', '9')],
             negated: false,
+            icase: false,
         },
         'D' => Node::Class {
             ranges: vec![('0', '9')],
             negated: true,
+            icase: false,
         },
         'w' => Node::Class {
             ranges: vec![('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')],
             negated: false,
+            icase: false,
         },
         'W' => Node::Class {
             ranges: vec![('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')],
             negated: true,
+            icase: false,
         },
         's' => Node::Class {
             ranges: vec![
@@ -721,6 +848,7 @@ fn escape_node(c: char, icase: bool) -> Node {
                 ('\x0b', '\x0c'),
             ],
             negated: false,
+            icase: false,
         },
         'S' => Node::Class {
             ranges: vec![
@@ -731,16 +859,20 @@ fn escape_node(c: char, icase: bool) -> Node {
                 ('\x0b', '\x0c'),
             ],
             negated: true,
+            icase: false,
         },
-        'n' => Node::Char('\n'),
-        't' => Node::Char('\t'),
-        'r' => Node::Char('\r'),
-        '0' => Node::Char('\0'),
-        other => Node::Char(if icase {
-            other.to_lowercase().next().unwrap_or(other)
-        } else {
-            other
-        }),
+        'n' => Node::Char('\n', false),
+        't' => Node::Char('\t', false),
+        'r' => Node::Char('\r', false),
+        '0' => Node::Char('\0', false),
+        other => Node::Char(
+            if icase {
+                other.to_lowercase().next().unwrap_or(other)
+            } else {
+                other
+            },
+            icase,
+        ),
     }
 }
 
@@ -870,5 +1002,16 @@ mod tests {
         let r = Regex::new("(a*)*b", false).unwrap();
         assert!(r.is_match("aab").unwrap());
         assert!(matches!(r.is_match("aac"), Ok(false) | Err(_)));
+    }
+
+    #[test]
+    fn word_boundaries_and_inline_icase_work() {
+        assert!(m(r"\bfoo\b", "let foo = 1;"));
+        assert!(!m(r"\bfoo\b", "let foobar = 1;"));
+        assert!(m(r"\Bfoo\B", "afoob"));
+        assert!(!m(r"\Bfoo\B", "foo"));
+        assert!(m(r"(?i)hello", "HeLLo world"));
+        assert!(m(r"(?i:hello) world", "HELLO world"));
+        assert!(Regex::new(r"foo(?=bar)", false).is_err());
     }
 }

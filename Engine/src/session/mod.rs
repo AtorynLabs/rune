@@ -31,6 +31,7 @@ pub mod prompt;
 pub(crate) mod sanitizer;
 pub mod spend;
 pub mod status;
+pub mod sub_agent;
 pub(crate) mod text_batches;
 pub mod title;
 pub mod turn;
@@ -267,6 +268,7 @@ pub struct SessionState {
     /// (`media::Fingerprints`).
     pub attachment_prints: crate::media::Fingerprints,
     pub background: Arc<background::BackgroundTaskManager>,
+    pub sub_agents: Arc<sub_agent::SubAgentManager>,
     /// The configuration generation this session's capabilities, providers
     /// and classifier tickets were last brought up to (`turn.rs`): another
     /// reader taking the change in first must not make the session skip it.
@@ -322,6 +324,7 @@ impl SessionState {
             )),
             inputs,
         };
+        let sub_agent_log_dir = n.results.parent().unwrap_or(&n.results).join("sub_agents");
         SessionState {
             registry: n.registry,
             capabilities: n.capabilities,
@@ -376,6 +379,7 @@ impl SessionState {
                 background.set_config(n.config.clone());
                 background
             },
+            sub_agents: sub_agent::SubAgentManager::new(n.id, sub_agent_log_dir),
             configuration_seen: std::sync::atomic::AtomicU64::new(n.config.generation()),
         }
     }
@@ -962,6 +966,7 @@ impl SessionState {
 impl Drop for SessionState {
     fn drop(&mut self) {
         self.background.stop_all();
+        self.sub_agents.stop_all();
         if let Some(confinement) = self.sandbox().confinement() {
             confinement.revoke_session_grants();
         }

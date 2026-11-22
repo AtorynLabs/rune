@@ -770,7 +770,17 @@ impl Engine {
                 let (drafts, list): (Vec<_>, Vec<_>) = list
                     .into_iter()
                     .partition(|row| !db.has_any_message(row.id));
-                Ok(Some(json!({ "sessions": list, "drafts": drafts })))
+                let sessions_json: Vec<Value> = list
+                    .into_iter()
+                    .map(|row| {
+                        let branches = db.list_branches(row.id).unwrap_or_default();
+                        let mut v = serde_json::to_value(&row).unwrap_or(Value::Null);
+                        v["branch_count"] = json!(branches.len().max(1));
+                        v["branches"] = serde_json::to_value(&branches).unwrap_or(Value::Null);
+                        v
+                    })
+                    .collect();
+                Ok(Some(json!({ "sessions": sessions_json, "drafts": drafts })))
             }
 
             Command::SessionCompact { session, .. } => {
@@ -827,12 +837,95 @@ impl Engine {
             Command::SessionResume {
                 session,
                 ref project,
+                ref branch,
                 ..
             } => {
                 let prices = panic::lock(&self.settings).prices();
-                let (usage, title, created_at, steps, turns, active_seconds, session_project) = {
+                let requested_branch = branch.clone();
+                let will_switch_branch = {
+                    let db = panic::lock(&self.rt.db);
+                    let prev = db
+                        .jsonl
+                        .read_meta(session)?
+                        .and_then(|m| m.active_branch)
+                        .unwrap_or_else(|| "main".into());
+                    if let Some(ref b) = requested_branch {
+                        prev != *b
+                    } else if project.is_some() {
+                        prev != "main"
+                    } else {
+                        false
+                    }
+                };
+                if will_switch_branch {
+                    if let Some(existing) = self.sessions.get(&session) {
+                        existing.state.sub_agents.stop_all();
+                        if existing.state.is_busy() {
+                            existing
+                                .state
+                                .cancel
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                            if let Some(handle) = self.running.remove(&session) {
+                                let _ = handle.join();
+                            }
+                        }
+                    }
+                    self.sessions.remove(&session);
+                    self.rt.events.reset_session(session);
+                }
+                let (
+                    usage,
+                    title,
+                    created_at,
+                    steps,
+                    turns,
+                    active_seconds,
+                    session_project,
+                    active_branch,
+                    switched_branch,
+                ) = {
                     let db = panic::lock(&self.rt.db);
                     let row = db.get_session(session)?;
+                    if let Some(expected) = project {
+                        let canon_expected =
+                            crate::platform::canonical(std::path::Path::new(expected))
+                                .map(|p| p.to_string_lossy().to_string())
+                                .unwrap_or_else(|_| expected.clone());
+                        let canon_session =
+                            crate::platform::canonical(std::path::Path::new(&row.project))
+                                .map(|p| p.to_string_lossy().to_string())
+                                .unwrap_or_else(|_| row.project.clone());
+                        if canon_expected != canon_session {
+                            return Err(Error::invalid(format!(
+                                "Cannot resume session #{session}: it belongs to project '{}', but current project is '{expected}'. A session can only be resumed within its own project workspace.",
+                                row.project
+                            )));
+                        }
+                    }
+                    let switched_branch = if let Some(ref b) = requested_branch {
+                        let prev = db
+                            .jsonl
+                            .read_meta(session)?
+                            .and_then(|m| m.active_branch)
+                            .unwrap_or_else(|| "main".into());
+                        db.activate_branch(session, Some(b.as_str()))?;
+                        prev != *b
+                    } else if project.is_some() {
+                        let prev = db
+                            .jsonl
+                            .read_meta(session)?
+                            .and_then(|m| m.active_branch)
+                            .unwrap_or_else(|| "main".into());
+                        db.activate_branch(session, None)?;
+                        prev != "main"
+                    } else {
+                        false
+                    };
+                    let meta_branch = db
+                        .jsonl
+                        .read_meta(session)?
+                        .and_then(|m| m.active_branch)
+                        .unwrap_or_else(|| "main".into());
                     let usage = db.session_usage(session, &prices).ok();
                     let toolcalls = db.count_toolcalls(session).unwrap_or(0);
                     let assistants = db.count_assistant_messages(session).unwrap_or(0);
@@ -845,22 +938,18 @@ impl Engine {
                         turns,
                         row.active_seconds,
                         row.project,
+                        meta_branch,
+                        switched_branch,
                     )
                 };
-
-                if let Some(expected) = project {
-                    let canon_expected = crate::platform::canonical(std::path::Path::new(expected))
-                        .map(|p| p.to_string_lossy().to_string())
-                        .unwrap_or_else(|_| expected.clone());
-                    let canon_session =
-                        crate::platform::canonical(std::path::Path::new(&session_project))
-                            .map(|p| p.to_string_lossy().to_string())
-                            .unwrap_or_else(|_| session_project.clone());
-                    if canon_expected != canon_session {
-                        return Err(Error::invalid(format!(
-                            "Cannot resume session #{session}: it belongs to project '{session_project}', but current project is '{expected}'. A session can only be resumed within its own project workspace."
-                        )));
-                    }
+                let _ = session_project;
+                if switched_branch
+                    && self
+                        .sessions
+                        .get(&session)
+                        .is_some_and(|s| !s.state.is_busy())
+                {
+                    self.sessions.remove(&session);
                 }
 
                 let s = self.resume(session)?;
@@ -878,6 +967,7 @@ impl Engine {
                     crate::settings::manage::describe(&self.settings, &s.state.settings(), true);
                 Ok(Some(json!({
                     "session": s.id(),
+                    "branch": active_branch,
                     "version": crate::VERSION,
                     "protocol": crate::proto::PROTOCOL,
                     "mode": s.state.mode().as_str(),
@@ -890,6 +980,69 @@ impl Engine {
                     "classifier_status": classifier_status,
                     "file_changes": file_changes,
                     "settings": settings,
+                })))
+            }
+
+            Command::SessionBranches { session, .. } => {
+                let db = panic::lock(&self.rt.db);
+                let branches = db.list_branches(session)?;
+                Ok(Some(json!({ "session": session, "branches": branches })))
+            }
+
+            Command::SessionRewindPreview { session, .. } => {
+                let db = panic::lock(&self.rt.db);
+                let preview = db.rewind_preview(session)?;
+                Ok(Some(serde_json::to_value(preview)?))
+            }
+
+            Command::SessionRewind { session, turn, .. } => {
+                let s = self.resume(session)?;
+                s.state.sub_agents.stop_all();
+                if s.state.is_busy() {
+                    s.state
+                        .cancel
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    if let Some(handle) = self.running.remove(&session) {
+                        let _ = handle.join();
+                    }
+                }
+                let _busy = s.state.begin_guarded().ok_or_else(|| {
+                    Error::invalid("Wait for the active turn to stop before rewinding")
+                })?;
+                let branch_id = {
+                    let db = panic::lock(&self.rt.db);
+                    db.create_safe_branch_and_rewind(session, turn)?
+                };
+                let active_branch = {
+                    let db = panic::lock(&self.rt.db);
+                    db.jsonl
+                        .read_meta(session)?
+                        .and_then(|m| m.active_branch)
+                        .unwrap_or_else(|| "main".into())
+                };
+                let restored_files = {
+                    let jail = s.state.jail();
+                    s.state
+                        .checkpoints
+                        .rewind_to_turn(session, turn, &jail, &s.state.memory)?
+                };
+                let file_changes = s.state.files.refresh(&self.rt, &s.state)?;
+                let _ = self.rt.events.send(Event::SessionRewound {
+                    session,
+                    turn,
+                    branch_id: branch_id.clone(),
+                });
+                let _ = self.rt.events.send(Event::Tasks {
+                    session,
+                    tasks: Vec::new(),
+                });
+                Ok(Some(json!({
+                    "session": session,
+                    "turn": turn,
+                    "branch_id": branch_id,
+                    "active_branch": active_branch,
+                    "restored_files": restored_files,
+                    "file_changes": file_changes,
                 })))
             }
 
@@ -952,6 +1105,12 @@ impl Engine {
                     "running": running,
                     "shells": shells,
                 })))
+            }
+
+            Command::SessionSubAgents { session, .. } => {
+                let s = self.resume(session)?;
+                let (active, agents) = s.state.sub_agents.snapshot();
+                Ok(Some(json!({ "active": active, "agents": agents })))
             }
 
             Command::SessionRename { session, title, .. } => {
@@ -1070,6 +1229,7 @@ impl Engine {
                     .ok_or_else(|| Error::invalid("cannot delete a session while it is running"))?;
                 s.state.files.stop();
                 s.state.background.stop_all();
+                s.state.sub_agents.stop_all();
                 let project = s.state.project.clone();
                 let removed = {
                     let db = panic::lock(&self.rt.db);
@@ -1307,17 +1467,27 @@ impl Engine {
                         if model.thinking_required {
                             updated.thinking = true;
                         }
-                        if let Some(ref def) = model.default_effort {
-                            updated.effort = Some(def.clone());
-                        } else if !model.efforts.is_empty() {
-                            if !updated
-                                .effort
-                                .as_ref()
-                                .is_some_and(|e| model.efforts.contains(e))
+                        let valid_efforts = model.effort_choices(api);
+                        if !updated.thinking {
+                            updated.effort = None;
+                        } else if updated.effort.as_ref().is_some_and(|e| {
+                            valid_efforts.iter().any(|v| v.eq_ignore_ascii_case(e))
+                        }) {
+                            // Keep the active session's current effort when still allowed.
+                        } else if let Some(ref def) = model.default_effort {
+                            if valid_efforts.is_empty()
+                                || valid_efforts.iter().any(|v| v.eq_ignore_ascii_case(def))
                             {
-                                updated.effort = model.starting_effort(api);
+                                updated.effort = Some(def.clone());
+                            } else {
+                                updated.effort = valid_efforts.first().cloned();
                             }
-                        } else if !updated.thinking {
+                        } else if !valid_efforts.is_empty() {
+                            updated.effort = model
+                                .starting_effort(api)
+                                .filter(|e| valid_efforts.iter().any(|v| v.eq_ignore_ascii_case(e)))
+                                .or_else(|| valid_efforts.first().cloned());
+                        } else {
                             updated.effort = None;
                         }
                         if let Some(mo) = model.max_output {
@@ -1482,6 +1652,43 @@ impl Engine {
                     canonical, value,
                 )?)
             };
+            if canonical == "sub_agent.models" {
+                let mut active_models = Vec::new();
+                for sess in self.sessions.values() {
+                    for m in sess.state.sub_agents.active_models() {
+                        if !active_models
+                            .iter()
+                            .any(|x: &String| x.eq_ignore_ascii_case(&m))
+                        {
+                            active_models.push(m);
+                        }
+                    }
+                }
+                if !active_models.is_empty() {
+                    let enabled_after: Vec<String> = parsed
+                        .as_ref()
+                        .and_then(Value::as_array)
+                        .map(|entries| {
+                            entries
+                                .iter()
+                                .filter(|e| e.get("enabled").and_then(Value::as_bool) == Some(true))
+                                .filter_map(|e| {
+                                    let p = e.get("provider").and_then(Value::as_str)?.trim();
+                                    let id = e.get("id").and_then(Value::as_str)?.trim();
+                                    (!p.is_empty() && !id.is_empty()).then(|| format!("{p}:{id}"))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for active in &active_models {
+                        if !enabled_after.iter().any(|m| m.eq_ignore_ascii_case(active)) {
+                            return Err(Error::invalid(format!(
+                                "Cannot disable or remove `{active}` while an active sub-agent is using it."
+                            )));
+                        }
+                    }
+                }
+            }
             crate::settings::configuration::Configuration::edit(
                 &home,
                 Some(canonical),
@@ -1854,7 +2061,13 @@ impl Engine {
             rt: self.rt.clone(),
             state: Arc::downgrade(&session.state),
         });
-        session.state.background.set_notifier(notifier);
+        session.state.background.set_notifier(
+            Arc::clone(&notifier) as Arc<dyn crate::session::background::SessionWakeNotifier>
+        );
+        session
+            .state
+            .sub_agents
+            .bind(self.rt.clone(), Arc::downgrade(&session.state), notifier);
         session
             .state
             .background
@@ -2111,6 +2324,21 @@ impl Engine {
         }
         if text.trim().is_empty() && attach.is_empty() {
             return Err(Error::invalid("prompt text is empty"));
+        }
+        if manual_shell && s.state.is_busy() {
+            let rt = self.rt.clone();
+            let state = Arc::clone(&s.state);
+            let cmd_text = text.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("manual-shell-{}", session))
+                .spawn(move || {
+                    let _ =
+                        crate::session::manual_shell::execute_concurrent(&rt, &state, &cmd_text);
+                });
+            let composer = panic::lock(&self.rt.db).jsonl.composer(session)?;
+            return Ok(Some(
+                json!({"composer": composer, "concurrent_manual_shell": true}),
+            ));
         }
         let media: Vec<crate::media::Attachment> = attach
             .iter()
@@ -2435,6 +2663,14 @@ impl Engine {
                 session: s.id(),
                 running,
                 tasks: bg_tasks,
+            });
+        }
+        let (sa_active, sa_agents) = s.state.sub_agents.snapshot();
+        if !sa_agents.is_empty() {
+            self.emit(Event::SubAgents {
+                session: s.id(),
+                active: sa_active,
+                agents: sa_agents,
             });
         }
     }

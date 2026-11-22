@@ -9,6 +9,7 @@ Global options. Appearance UI exposes theme and side panel; other options here a
 | `ui.sidebar` |true| Default side-panel visibility. |
 | `ui.scroll_lines` |2| Rows per wheel notch, 1–30. Ctrl/Alt can move three times as far where the terminal passes that combination through. |
 | `ui.scroll_smooth` |true| Prefer a glide when supported; some terminals use jumps. |
+| `shortcuts` | `{}` | Custom keyboard shortcut overrides (`[shortcuts]` in `rune.toml`); only non-default chords are written. |
 
 Change the exposed control or use `rune -config set <key> <value>`; reset with `rune -config reset <key>`. Explain shows the current value. Changes normally affect subsequent display use without restarting. Do not confuse terminal profile settings with Rune's.
 
@@ -41,3 +42,4 @@ These are factory values, not a claim about the current user's saved choices. In
 | `ui.sidebar` | `true` | true / false |
 | `ui.scroll_lines` | `2` | Whole number 1–30 |
 | `ui.scroll_smooth` | `true` | true / false |
+| `shortcuts` | `{}` | Table mapping shortcut IDs to key combinations (non-default overrides only) |

@@ -17,7 +17,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::providers::{Dialect, ModelInfo, ProviderConfig, Thinking};
+use super::providers::{normalize_thinking_format, Dialect, ModelInfo, ProviderConfig, Thinking};
 use crate::error::{Error, Result};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -334,22 +334,39 @@ impl ModelSettings {
         if !self.thinking {
             self.effort = None;
         } else {
-            // No level on a route that applies its own is "Route default".
-            let valid = self.effort.is_none() && model.route_default_level(provider.api_kind())
-                || self.effort.as_ref().is_some_and(|e| {
-                    (provider.api_kind() != "9router" || model.router_level_allowed(e))
-                        && (model.efforts.contains(e)
-                            || (model.efforts.is_empty() && !e.trim().is_empty() && e != "off")
+            let allowed_efforts = model.effort_choices(provider.api_kind());
+            let valid = self.effort.as_ref().is_some_and(|e| {
+                (model.has_custom_reasoning()
+                    && allowed_efforts.iter().any(|v| v.eq_ignore_ascii_case(e)))
+                    || ((provider.api_kind() != "9router" || model.router_level_allowed(e))
+                        && (allowed_efforts.iter().any(|v| v.eq_ignore_ascii_case(e))
                             || (e.parse::<u64>().ok().filter(|n| *n > 0).is_some()
                                 && (model.thinking_modes.iter().any(|m| m == "enabled")
+                                    || model.has_custom_reasoning()
                                     || model
                                         .metadata
                                         .pointer("/reasoning/supports_max_tokens")
                                         .and_then(serde_json::Value::as_bool)
-                                        == Some(true))))
-                });
+                                        == Some(true)))))
+            });
             if !valid {
-                self.effort = model.starting_effort(provider.api_kind());
+                // A model whose ladder nobody published keeps no invented
+                // level: "thinking on, no level" is the endpoint's own default,
+                // which is the honest request where Rune cannot know what the
+                // levels are called (owner, 2026-11-16).
+                self.effort = if model.offers_standard_efforts(provider.api_kind())
+                    && model.reasoning_options.is_none()
+                {
+                    model.starting_effort(provider.api_kind())
+                } else {
+                    model
+                        .starting_effort(provider.api_kind())
+                        .filter(|e| {
+                            allowed_efforts.is_empty()
+                                || allowed_efforts.iter().any(|v| v.eq_ignore_ascii_case(e))
+                        })
+                        .or_else(|| allowed_efforts.into_iter().next())
+                };
             }
         }
         for why in self.suppressed(provider) {
@@ -480,15 +497,7 @@ impl ModelSettings {
                         )));
                     }
                 }
-                if v.eq_ignore_ascii_case(super::providers::ROUTE_DEFAULT) {
-                    if !model.is_some_and(|m| m.route_default_level(api)) {
-                        return Err(Error::invalid(
-                            "this model has no route default; choose a level or off",
-                        ));
-                    }
-                    self.effort = None;
-                    self.thinking = true;
-                } else if v.is_empty() || v.eq_ignore_ascii_case("off") {
+                if v.is_empty() || v.eq_ignore_ascii_case("off") {
                     if let Some(m) = model {
                         if m.thinking_required
                             || m.reasoning_options
@@ -500,6 +509,25 @@ impl ModelSettings {
                     }
                     self.effort = None;
                     self.thinking = false;
+                } else if v.eq_ignore_ascii_case(super::providers::ROUTE_DEFAULT) {
+                    return Err(Error::invalid(
+                        "route default is retired; choose an effort level or off",
+                    ));
+                } else if v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("auto") {
+                    // The switch without a level: On asks the endpoint to
+                    // reason and lets it pick how hard, which is exactly what a
+                    // custom endpoint's own default means. Not an effort, so
+                    // nothing is stored as one.
+                    if let Some(m) = model {
+                        if m.reasoning_support() == Some(false) {
+                            return Err(Error::invalid(format!(
+                                "model `{}` does not support reasoning",
+                                m.id
+                            )));
+                        }
+                    }
+                    self.effort = None;
+                    self.thinking = true;
                 } else {
                     if let Some(m) = model {
                         if m.reasoning_support() == Some(false) {
@@ -510,6 +538,7 @@ impl ModelSettings {
                         }
                         let budget = v.parse::<u64>().ok().filter(|n| *n > 0).is_some_and(|_| {
                             m.thinking_modes.iter().any(|mode| mode == "enabled")
+                                || m.has_custom_reasoning()
                                 || m.metadata
                                     .pointer("/reasoning/supports_max_tokens")
                                     .and_then(serde_json::Value::as_bool)
@@ -517,16 +546,20 @@ impl ModelSettings {
                         });
                         let allowed = m.effort_choices(api);
                         if !budget && !allowed.iter().any(|e| e.eq_ignore_ascii_case(v)) {
-                            if m.efforts.is_empty() {
+                            if allowed.is_empty() && m.efforts.is_empty() {
                                 return Err(Error::invalid(format!(
-                                    "model `{}` does not support effort levels",
-                                    m.id
+                                    "model `{}` does not advertise effort levels; enable Custom Reasoning in Alt+C to configure custom options",
+                                    m.id,
                                 )));
                             } else {
-                                return Err(Error::invalid(format!(
-                                    "effort `{v}` is not supported by model `{}`; available: {}",
-                                    m.id,
+                                let avail = if !allowed.is_empty() {
+                                    allowed.join(", ")
+                                } else {
                                     m.efforts.join(", ")
+                                };
+                                return Err(Error::invalid(format!(
+                                    "effort `{v}` is not supported by model `{}`; available: {avail}",
+                                    m.id,
                                 )));
                             }
                         }
@@ -770,33 +803,26 @@ impl ModelSettings {
                 permanent: true,
             });
         } else {
-            let has_effort = match p.thinking {
-                Thinking::None | Thinking::Object => false,
-                Thinking::Effort => {
-                    if let Some(m) = m_opt {
-                        if m.reasoning_support() == Some(false) {
-                            false
-                        } else if !m.efforts.is_empty()
-                            || m.reasoning_options
-                                .as_ref()
-                                .is_some_and(|v| v.iter().any(|e| e != "off" && e != "on"))
-                            || m.thinking_modes.iter().any(|mode| mode == "enabled")
-                            || m.metadata
-                                .pointer("/reasoning/supports_max_tokens")
-                                .and_then(serde_json::Value::as_bool)
-                                == Some(true)
-                        {
-                            true
-                        } else {
-                            if m.known.iter().any(|k| k == "efforts") && m.efforts.is_empty() {
+            let has_effort = if m_opt.is_some_and(ModelInfo::has_custom_reasoning) {
+                m_opt.is_some_and(|m| !m.effort_choices(p.api_kind()).is_empty())
+            } else {
+                match p.thinking {
+                    Thinking::None | Thinking::Object => false,
+                    Thinking::Effort => {
+                        if let Some(m) = m_opt {
+                            if m.reasoning_support() == Some(false) {
                                 false
                             } else {
-                                m.thinking || m.reasoning_support().is_none()
+                                !m.effort_choices(p.api_kind()).is_empty()
+                                    || m.thinking_modes.iter().any(|mode| mode == "enabled")
+                                    || m.metadata
+                                        .pointer("/reasoning/supports_max_tokens")
+                                        .and_then(serde_json::Value::as_bool)
+                                        == Some(true)
                             }
+                        } else {
+                            true
                         }
-                    } else {
-                        // When m_opt is None (provider added before key / catalogue fetch), Effort provider supports effort!
-                        true
                     }
                 }
             };
@@ -881,47 +907,144 @@ impl ModelSettings {
             .and_then(ModelInfo::reasoning_support)
             .unwrap_or(p.thinking != Thinking::None);
         let required = m.is_some_and(|m| m.thinking_required);
-        if !model_thinks {
+        // A format the person named for this model (Alt+C › Thinking format)
+        // is the endpoint's own truth about where it reads reasoning, so it is
+        // honoured before any adapter's table — and before an adapter that has
+        // no reasoning switch at all: they are pointing Rune at software it has
+        // never seen, and this is the one field that makes it work (owner,
+        // 2026-11-16). `auto` and an absent format fall through to the adapter
+        // exactly as before.
+        let named = normalize_thinking_format(m.and_then(|m| m.thinking_format.as_deref()));
+        // An explicit "this model does not reason" is a fact and outranks
+        // everything, a named format included.
+        if m.is_some_and(|m| m.reasoning_support() == Some(false)) {
             return out;
         }
-        let enabled = self.thinking || required;
+        if !model_thinks && named.is_none() {
+            return out;
+        }
+        let has_custom = m.is_some_and(ModelInfo::has_custom_reasoning);
+        let enabled = self.thinking || (required && !has_custom);
         let effort = self
             .effort
             .as_deref()
-            .filter(|e| m.is_none_or(|m| m.efforts.is_empty() || m.efforts.iter().any(|v| v == *e)))
+            .filter(|e| {
+                has_custom
+                    || m.is_none_or(|m| m.efforts.is_empty() || m.efforts.iter().any(|v| v == *e))
+            })
             .or_else(|| {
                 m.and_then(|m| {
-                    m.default_effort
-                        .as_deref()
-                        .filter(|e| m.efforts.is_empty() || m.efforts.iter().any(|x| x == *e))
+                    m.default_effort.as_deref().filter(|e| {
+                        has_custom || m.efforts.is_empty() || m.efforts.iter().any(|x| x == *e)
+                    })
                 })
             })
             .or_else(|| {
-                m.filter(|m| !m.route_default_level(p.api_kind()))
+                m.filter(|m| !has_custom && !m.route_default_level(p.api_kind()))
                     .and_then(|m| m.efforts.first().map(|s| s.as_str()))
             });
+        // A format the person named for this model settles where the endpoint
+        // reads it, before any adapter's table.
+        if let Some(format) = named {
+            let turns_off = m.is_some_and(ModelInfo::turns_off);
+            match format {
+                // `reasoning_effort: "<level>"` — the OpenAI-shaped field most
+                // gateways read. Off is said as `none` only where the model is
+                // known to stop; elsewhere the switch is Off locally and the
+                // endpoint keeps its own default, which is the honest request.
+                "reasoning_effort" => {
+                    if enabled {
+                        if let Some(level) = effort {
+                            out.insert("reasoning_effort".into(), json!(level));
+                        }
+                    } else if turns_off {
+                        out.insert("reasoning_effort".into(), json!("none"));
+                    }
+                }
+                // `reasoning: {"enabled": ..., "effort": ...}` — OpenRouter's
+                // shape, which several gateways copy verbatim.
+                "reasoning_object" => {
+                    if enabled {
+                        let mut reasoning = json!({ "enabled": true });
+                        if let Some(level) = effort {
+                            reasoning["effort"] = json!(level);
+                        }
+                        out.insert("reasoning".into(), reasoning);
+                    } else if turns_off {
+                        out.insert("reasoning".into(), json!({ "enabled": false }));
+                    }
+                    // Elsewhere Off sends nothing: a model that must think
+                    // refuses a disabled object, and one that may is already
+                    // off by the person's own switch.
+                }
+                // `thinking: {"type": ...}` — MiMo's object, and the shape a
+                // Claude-compatible gateway exposes on an OpenAI wire.
+                "thinking_object" => {
+                    if enabled {
+                        out.insert("thinking".into(), json!({ "type": "enabled" }));
+                        if let Some(level) = effort {
+                            out.insert("reasoning_effort".into(), json!(level));
+                        }
+                    } else if turns_off {
+                        out.insert("thinking".into(), json!({ "type": "disabled" }));
+                    }
+                }
+                // `enable_thinking: true` — Alibaba, SiliconFlow, Novita, and
+                // the vLLM/sglang servers people run themselves.
+                "enable_thinking" => {
+                    if enabled {
+                        out.insert("enable_thinking".into(), json!(true));
+                        // A boolean field carries no level, but an endpoint may
+                        // read both; the level goes beside it rather than being
+                        // silently dropped.
+                        if let Some(level) = effort {
+                            out.insert("reasoning_effort".into(), json!(level));
+                        }
+                    } else if turns_off {
+                        out.insert("enable_thinking".into(), json!(false));
+                    }
+                }
+                _ => {}
+            }
+            return out;
+        }
         if matches!(p.api_kind(), "alibaba" | "siliconflow" | "novita") {
-            // Thinking is one switch, `enable_thinking`, at the top level of
-            // the JSON (Model Studio deep-thinking guide, SiliconFlow and
-            // Novita chat completion references, read 2026-10-22); none of
-            // them takes a level. Off only where the model is known to stop,
-            // as on `Effort` (owner, 2026-10-22).
             if enabled {
                 out.insert("enable_thinking".into(), json!(true));
+                if has_custom {
+                    if let Some(level) = effort {
+                        out.insert("reasoning_effort".into(), json!(level));
+                    }
+                }
             } else if m.is_some_and(ModelInfo::turns_off) {
                 out.insert("enable_thinking".into(), json!(false));
             }
             return out;
         }
         if p.api_kind() == "google" {
-            // Wire encoding only; accepted levels come from model metadata.
-            // Official OpenAI compatibility docs, checked 2026-10-03: omitting
-            // effort uses vendor default; "none" disables optional thinking.
-            if !enabled && !required {
+            // Official OpenAI compatibility docs: omitting effort uses vendor
+            // default; "none" disables optional thinking; numeric budget maps
+            // to thinking_budget, level word maps to thinking_level.
+            if !enabled && (!required || has_custom) {
                 out.insert("reasoning_effort".into(), json!("none"));
             } else if enabled {
                 if let Some(level) = effort {
-                    out.insert("extra_body".into(), json!({"google": {"thinking_config": {"thinking_level": level.to_ascii_uppercase(), "include_thoughts": true}}}));
+                    if let Ok(budget) = level.parse::<u64>() {
+                        out.insert(
+                            "extra_body".into(),
+                            json!({"google": {"thinking_config": {"thinking_budget": budget, "include_thoughts": true}}}),
+                        );
+                    } else {
+                        out.insert(
+                            "extra_body".into(),
+                            json!({"google": {"thinking_config": {"thinking_level": level.to_ascii_uppercase(), "include_thoughts": true}}}),
+                        );
+                    }
+                } else {
+                    out.insert(
+                        "extra_body".into(),
+                        json!({"google": {"thinking_config": {"include_thoughts": true}}}),
+                    );
                 }
             }
             return out;
@@ -955,6 +1078,17 @@ impl ModelSettings {
             return out;
         }
         if p.thinking == Thinking::None {
+            if has_custom {
+                if enabled {
+                    if let Some(level) = effort {
+                        out.insert("reasoning_effort".into(), json!(level));
+                    } else {
+                        out.insert("reasoning".into(), json!({"enabled": true}));
+                    }
+                } else if m.is_some_and(ModelInfo::turns_off) {
+                    out.insert("reasoning_effort".into(), json!("none"));
+                }
+            }
             return out;
         }
         if p.thinking == Thinking::Effort
@@ -1616,8 +1750,9 @@ mod tests {
         assert!(settings.body(&router).get("reasoning_effort").is_none());
         settings.normalize_for_model(&router);
         assert_eq!(
-            settings.effort, None,
-            "an unavailable retained level returns to route default"
+            settings.effort.as_deref(),
+            Some("high"),
+            "an unavailable retained level settles to the first valid concrete level"
         );
         assert_eq!(
             router.models[0].default_effort.as_deref(),
@@ -1718,13 +1853,13 @@ mod tests {
         let err = ModelSettings::default()
             .set("effort", "default", Some(&plain), "openrouter")
             .unwrap_err();
-        assert!(err.to_string().contains("no route default"), "{err}");
+        assert!(err.to_string().contains("retired"), "{err}");
     }
 
-    /// Owner, 2026-10-15: every 9router model starts Off, with no chosen level
-    /// beside a name that may carry one — and is turned on in Settings ›
-    /// Models › Alt+C › Reasoning or in the session; on with no level asks for
-    /// none ("Route default"), on every model the router serves.
+    /// Owner, 2026-10-15 + 2026-11-15: every 9router model starts Off (which
+    /// omits `reasoning_effort` so the provider/route uses its own default),
+    /// and once turned on chooses a concrete effort level without a separate
+    /// "Route default" option.
     #[test]
     fn every_9router_model_starts_off_and_on_asks_for_no_level_until_one_is_chosen() {
         let router = router_with(vec![
@@ -1740,7 +1875,7 @@ mod tests {
             );
         }
 
-        // A new session starts Off and sends no reasoning_effort (route default).
+        // A new session starts Off and sends no reasoning_effort (provider default).
         let mut s = ModelSettings::for_provider(&router);
         assert_eq!(s.model, "ag/gemini-3.8-flash-high");
         assert!(!s.thinking);
@@ -1754,17 +1889,21 @@ mod tests {
         ] {
             let info = router.model(id);
             s.model = id.into();
-            // Off omits reasoning_effort so the route default holds.
+            // Off omits reasoning_effort so the provider/route default holds.
             s.set("thinking", "false", info, "9router").unwrap();
             assert!(!s.body(&router).contains_key("reasoning_effort"), "{id}");
-            // On with no level: nothing sent, the route decides.
+            // Turning thinking on without an effort settles to the first concrete level.
             s.set("thinking", "true", info, "9router").unwrap();
             s.normalize_for_model(&router);
-            assert_eq!(s.effort, None, "{id}");
-            assert!(!s.body(&router).contains_key("reasoning_effort"), "{id}");
-            s.set("effort", ROUTE_DEFAULT, info, "9router").unwrap();
-            assert!(s.thinking);
-            assert!(!s.body(&router).contains_key("reasoning_effort"), "{id}");
+            assert_eq!(
+                s.effort,
+                info.and_then(|m| m.effort_choices("9router").into_iter().next()),
+                "{id}"
+            );
+            assert!(
+                s.set("effort", ROUTE_DEFAULT, info, "9router").is_err(),
+                "{id}"
+            );
             // Every level the router reads is sent as chosen.
             for level in info.unwrap().router_levels() {
                 s.set("effort", &level, info, "9router").unwrap();

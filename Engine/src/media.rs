@@ -102,19 +102,41 @@ pub fn evictions(
         return Vec::new();
     };
     let budget = total_budget.saturating_sub(messages[current].media.iter().map(|a| a.size).sum());
-    let kept: Vec<(usize, usize, u64)> = history_media(messages, current)
-        .map(|(i, j)| (i, j, messages[i].media[j].size))
+    let kept: Vec<(usize, usize, u64, bool)> = history_media(messages, current)
+        .map(|(i, j)| {
+            let a = &messages[i].media[j];
+            let is_cu_shot = a.name.starts_with("shot_")
+                && a.mime == "image/png"
+                && (a.path.contains("/computer_use/") || a.path.contains("\\computer_use\\"));
+            (i, j, a.size, is_cu_shot)
+        })
         .collect();
-    let mut bytes: u64 = kept.iter().map(|(_, _, size)| size).sum();
+    let mut bytes: u64 = kept.iter().map(|(_, _, size, _)| size).sum();
     let mut count = kept.len();
+    let mut cu_shots = kept.iter().filter(|(_, _, _, is_cu)| *is_cu).count();
     let mut out = Vec::new();
-    for (i, j, size) in kept {
+    // Keep up to 40 recent screenshots before rolling eviction so multi-step GUI
+    // turns preserve exact-prefix prompt caching instead of busting the cache
+    // every 3 captures.
+    const MAX_HISTORY_CU_SHOTS: usize = 40;
+    for &(i, j, size, is_cu) in &kept {
+        if is_cu && cu_shots > MAX_HISTORY_CU_SHOTS {
+            out.push((i, j));
+            bytes = bytes.saturating_sub(size);
+            count = count.saturating_sub(1);
+            cu_shots = cu_shots.saturating_sub(1);
+        }
+    }
+    for (i, j, size, _) in kept {
         if bytes <= budget && count <= max_history_files {
             break;
         }
+        if out.contains(&(i, j)) {
+            continue;
+        }
         out.push((i, j));
-        bytes -= size;
-        count -= 1;
+        bytes = bytes.saturating_sub(size);
+        count = count.saturating_sub(1);
     }
     out
 }
@@ -445,7 +467,7 @@ impl Attachment {
                 human(max_payload_bytes)
             ));
         }
-        if self.is_text() {
+        if self.is_text() || is_extractable_document(&self.mime) {
             return None;
         }
         let Some(modality) = modality_of(&self.mime) else {
@@ -453,14 +475,6 @@ impl Attachment {
         };
         if dialect == Dialect::Anthropic && matches!(modality, "audio" | "video") {
             return Some(format!("this endpoint has no {modality} input"));
-        }
-        if dialect == Dialect::OpenAi
-            && modality == "file"
-            && !model.is_some_and(|m| m.accepts("file"))
-        {
-            return Some(
-                "this OpenAI-compatible endpoint does not support inline PDF file blocks".into(),
-            );
         }
         if dialect == Dialect::Anthropic
             && modality == "image"
@@ -959,10 +973,40 @@ pub fn parts_for_message(
             continue;
         }
 
-        // 3. Binary files (Images, Audio, Video, PDF, or non-inlinable formats):
+        // 3. Office OpenXML / ODF / EPUB documents: extract bounded UTF-8 text
+        // so `.docx`/`.xlsx`/`.pptx`/`.odt`/`.ods`/`.odp`/`.epub` work across
+        // every provider rather than falling into `binary_not_injected`.
+        if is_extractable_document(&file.mime) {
+            let max_text_file_chars = file.text_chars.unwrap_or(provider.text_chars);
+            match file
+                .read_verified(total_budget)
+                .ok()
+                .and_then(|bytes| extract_office_text(&bytes, &file.mime))
+            {
+                Some(extracted) if !extracted.trim().is_empty() => {
+                    let char_count = extracted.chars().count();
+                    if char_count > max_text_file_chars {
+                        let total_lines = extracted.lines().count();
+                        out.push(Inlined::Text(format!(
+                            "\n<file_attachment path=\"{path}\" size=\"{size_str}\" status=\"too_long\" char_limit=\"{max_text_file_chars}\">\nExtracted document text exceeds the {} character limit; its {total_lines} lines were not auto-loaded.\n</file_attachment>\n",
+                            human_num(max_text_file_chars)
+                        )));
+                    } else {
+                        let safe_content = crate::frame::neutralize(&extracted);
+                        out.push(Inlined::Text(format!(
+                            "\n<file_attachment path=\"{path}\" size=\"{size_str}\">\n{safe_content}\n</file_attachment>\n"
+                        )));
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        // 4. Binary files (Images, Audio, Video, PDF, or non-inlinable formats):
         let modality = modality_of(&file.mime);
         let Some(modality) = modality else {
-            // Non-inlinable binary format (e.g. .xlsx, .xls, .docx, .zip, .tar, .exe, .bin)
+            // Non-inlinable binary format (e.g. .zip, .tar, .exe, .bin)
             out.push(Inlined::Text(format!(
                 "\n<file_attachment path=\"{path}\" size=\"{size_str}\" status=\"binary_not_injected\">\nThis binary file format is not natively injected.\n</file_attachment>\n"
             )));
@@ -970,11 +1014,8 @@ pub fn parts_for_message(
         };
 
         // Check dialect & model support for modality:
-        let dialect_unsupported = (dialect == Dialect::Anthropic
-            && matches!(modality, "audio" | "video"))
-            || (dialect == Dialect::OpenAi
-                && modality == "file"
-                && !model.is_some_and(|m| m.accepts("file")));
+        let dialect_unsupported =
+            dialect == Dialect::Anthropic && matches!(modality, "audio" | "video");
         let image_format_unsupported = modality == "image"
             && dialect == Dialect::Anthropic
             && !matches!(
@@ -987,14 +1028,12 @@ pub fn parts_for_message(
         };
 
         if dialect_unsupported || image_format_unsupported || model_unsupported {
-            let note = if dialect == Dialect::OpenAi && modality == "file" {
-                "This OpenAI-compatible endpoint does not support inline PDF file blocks."
-            } else if dialect_unsupported {
-                "The active endpoint does not support this media type."
+            let note = if dialect_unsupported {
+                "Anthropic Messages API does not accept audio or video inputs."
             } else if image_format_unsupported {
                 "Anthropic only accepts PNG, JPEG, GIF, or WebP images."
             } else {
-                "The active model cannot read this file type."
+                "The active model cannot read this file type (enable it in Settings -> Models -> Alt+C -> Modalities if supported)."
             };
             out.push(Inlined::Text(format!(
                 "\n<file_attachment path=\"{path}\" size=\"{size_str}\" status=\"unsupported_by_model\" note=\"{note}\" />\n"
@@ -1040,6 +1079,150 @@ pub fn parts_for_message(
     out
 }
 
+/// Whether this MIME type is a ZIP-based office or ebook document whose text
+/// can be extracted cleanly for any model.
+pub fn is_extractable_document(mime: &str) -> bool {
+    matches!(
+        mime,
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            | "application/vnd.oasis.opendocument.text"
+            | "application/vnd.oasis.opendocument.spreadsheet"
+            | "application/vnd.oasis.opendocument.presentation"
+            | "application/epub+zip"
+    )
+}
+
+/// Extract readable plain text from Office OpenXML (`.docx`, `.xlsx`, `.pptx`),
+/// OpenDocument (`.odt`, `.ods`, `.odp`), or `.epub` archives with strict
+/// decompression bounds (safe against zip bombs).
+pub fn extract_office_text(bytes: &[u8], mime: &str) -> Option<String> {
+    use std::io::{Cursor, Read};
+    const MAX_UNCOMPRESSED: u64 = 4 * 1024 * 1024;
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
+    let mut targets: Vec<String> = Vec::new();
+    for i in 0..archive.len() {
+        let name = archive.by_index(i).ok()?.name().to_string();
+        let keep = match mime {
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => {
+                name == "word/document.xml"
+                    || (name.starts_with("word/header") && name.ends_with(".xml"))
+                    || (name.starts_with("word/footer") && name.ends_with(".xml"))
+            }
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => {
+                name == "xl/sharedStrings.xml"
+                    || (name.starts_with("xl/worksheets/sheet") && name.ends_with(".xml"))
+            }
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation" => {
+                name.starts_with("ppt/slides/slide") && name.ends_with(".xml")
+            }
+            "application/vnd.oasis.opendocument.text"
+            | "application/vnd.oasis.opendocument.spreadsheet"
+            | "application/vnd.oasis.opendocument.presentation" => name == "content.xml",
+            "application/epub+zip" => {
+                name.ends_with(".xhtml") || name.ends_with(".html") || name.ends_with(".htm")
+            }
+            _ => false,
+        };
+        if keep {
+            targets.push(name);
+        }
+    }
+    targets.sort();
+    let mut total_read = 0u64;
+    let mut out = String::new();
+    for name in targets {
+        let Ok(entry) = archive.by_name(&name) else {
+            continue;
+        };
+        let remaining = MAX_UNCOMPRESSED.saturating_sub(total_read);
+        if remaining == 0 {
+            break;
+        }
+        let mut raw = String::new();
+        if entry.take(remaining).read_to_string(&mut raw).is_err() {
+            continue;
+        }
+        total_read = total_read.saturating_add(raw.len() as u64);
+        let stripped = strip_xml_tags(&raw);
+        if !stripped.trim().is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(stripped.trim());
+        }
+    }
+    (!out.trim().is_empty()).then_some(out)
+}
+
+fn strip_xml_tags(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len() / 2);
+    let mut in_tag = false;
+    let mut tag_buf = String::new();
+    let mut chars = xml.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_tag {
+            if ch == '>' {
+                in_tag = false;
+                let t = tag_buf.trim().to_ascii_lowercase();
+                if t.starts_with("/w:p")
+                    || t.starts_with("/a:p")
+                    || t.starts_with("/text:p")
+                    || t.starts_with("/row")
+                    || t.starts_with("/tr")
+                    || t.starts_with("/p")
+                    || t.starts_with("/div")
+                    || t.starts_with("/li")
+                    || t.starts_with("/h1")
+                    || t.starts_with("/h2")
+                    || t.starts_with("/h3")
+                    || t.starts_with("w:br")
+                    || t.starts_with("br")
+                {
+                    if !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                } else if t.starts_with("/w:tc")
+                    || t.starts_with("/c")
+                    || t.starts_with("/td")
+                    || t.starts_with("/th")
+                    || t.starts_with("w:tab")
+                {
+                    out.push('\t');
+                }
+                tag_buf.clear();
+            } else if tag_buf.len() < 32 {
+                tag_buf.push(ch);
+            }
+        } else if ch == '<' {
+            in_tag = true;
+            tag_buf.clear();
+        } else if ch == '&' {
+            let mut ent = String::new();
+            while let Some(&next) = chars.peek() {
+                chars.next();
+                if next == ';' || ent.len() >= 10 {
+                    break;
+                }
+                ent.push(next);
+            }
+            match ent.as_str() {
+                "amp" => out.push('&'),
+                "lt" => out.push('<'),
+                "gt" => out.push('>'),
+                "quot" => out.push('"'),
+                "apos" | "#39" => out.push('\''),
+                "nbsp" => out.push(' '),
+                _ => {}
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// What kind of thing this MIME type is, in the vocabulary every endpoint shares.
 pub fn modality_of(mime: &str) -> Option<&'static str> {
     if mime.starts_with("image/") {
@@ -1076,6 +1259,15 @@ pub fn decide(
             }) {
                 Ok(text) => Inlined::Text(format!("--- {} ---\n{text}", a.name)),
                 Err(_) => Inlined::Notice(a.notice("it is not valid UTF-8 after all")),
+            },
+            Err(why) => Inlined::Notice(format!("[{why}]")),
+        };
+    }
+    if is_extractable_document(&a.mime) {
+        return match a.read_verified(max_inline_bytes) {
+            Ok(bytes) => match extract_office_text(&bytes, &a.mime) {
+                Some(text) => Inlined::Text(format!("--- {} ---\n{text}", a.name)),
+                None => Inlined::Notice(a.notice("could not extract readable text from document")),
             },
             Err(why) => Inlined::Notice(format!("[{why}]")),
         };
@@ -1932,6 +2124,48 @@ mod tests {
                 );
             }
             other => panic!("Expected Inlined::Text for second image, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn docx_document_is_extracted_to_inline_text_for_any_model() {
+        use std::io::Write;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("word/document.xml", opts).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0"?><w:document><w:body><w:p><w:r><w:t>Hello &amp; welcome</w:t></w:r></w:p><w:p><w:r><w:t>Second line</w:t></w:r></w:p></w:body></w:document>"#,
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        let path = write("report.docx", &buf.into_inner());
+        let att = Attachment::at(&path).unwrap();
+        assert_eq!(
+            att.mime,
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+        let text_only = model(&["text"]);
+        let empty = std::collections::HashSet::new();
+        let parts = parts_for_message(
+            &[att],
+            "summarize",
+            Some(&text_only),
+            Dialect::OpenAi,
+            &MediaLimits::default(),
+            true,
+            0,
+            &empty,
+        );
+        match &parts[0] {
+            Inlined::Text(xml) => {
+                assert!(xml.contains("Hello & welcome"), "{xml}");
+                assert!(xml.contains("Second line"), "{xml}");
+                assert!(!xml.contains("binary_not_injected"), "{xml}");
+            }
+            other => panic!("expected extracted document text, got {other:?}"),
         }
     }
 }

@@ -508,6 +508,8 @@ fn product_help_covers_every_global_key_default_kind_knob_and_tool() {
             Generation => "Generation".into(),
             ToolNames => "ToolNames".into(),
             Capabilities => "Capabilities".into(),
+            Shortcuts => "Shortcuts".into(),
+            SubAgentModels => "SubAgentModels".into(),
             Connection => "Connection".into(),
         };
         assert_eq!(row["kind"], kind, "kind {}", field.key);

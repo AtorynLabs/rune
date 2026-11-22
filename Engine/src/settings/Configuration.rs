@@ -18,6 +18,10 @@ pub enum Kind {
     Generation,
     ToolNames,
     Capabilities,
+    /// Custom keyboard shortcut overrides (`[shortcuts]`), storing only non-default chords.
+    Shortcuts,
+    /// Configured sub-agent model pool (`[{ provider, id, enabled }]`).
+    SubAgentModels,
     /// A service connection's name (`[services]`), or null for the default.
     Connection,
 }
@@ -30,6 +34,7 @@ pub struct Field {
 use Kind::*;
 pub const FIELDS: &[Field] = &[
 Field {key:"capabilities",default:"{}",kind:Capabilities,help:"Scoped skills, product workflows, MCP definitions and catalogue byte budgets. Managed by rune -skills and rune -mcp."},
+Field {key:"shortcuts",default:"{}",kind:Shortcuts,help:"Custom keyboard shortcut overrides (non-default chords only). Configure in Settings > Appearance or edit [shortcuts] in rune.toml if an OS shortcut conflicts."},
 Field { key:"skills.max_catalog_size", default:"\"8KiB\"", kind:Size, help:"UTF-8 byte limit for skill-summary catalogue text when capabilities.catalog_bytes is not explicitly set. Not model tokens; full guides remain discoverable." },
 Field{key:"network.max_stream_size",default:"\"16MiB\"",kind:Size,help:"Maximum accumulated wire bytes in one model response."},
 Field { key:"sanitizer.enabled", default:"true", kind:Bool, help:"Extract original user instructions before eligible classifier review by default. Set false to opt out; never runs for human-authorized, excluded, or inactive classifier actions." },
@@ -74,6 +79,8 @@ Field { key:"read_mcp_resource.max_output_chars", default:"50000", kind:Count(10
 Field { key:"process_control.max_output_chars", default:"30000", kind:Count(100,10000000), help:"Maximum characters of a background task's output carried in its notification." },
 Field { key:"process_control.truncate_head_bytes", default:"1536", kind:Count(100,1000000), help:"Beginning payload bytes preserved when truncated." },
 Field { key:"process_control.truncate_tail_bytes", default:"1536", kind:Count(100,1000000), help:"Ending payload bytes preserved when truncated." },
+Field { key:"computer_use.enabled", default:"true", kind:Bool, help:"Enable desktop GUI and browser automation (`computer_use`) for the main agent. Enabled by default; requires image modality enabled in Alt+C." },
+Field { key:"computer_use.humanize_cursor", default:"true", kind:Bool, help:"Move the desktop pointer along a smooth curved trajectory instead of teleporting instantaneously." },
 Field { key:"tools.max_actions_per_response", default:"20", kind:Count(1,100), help:"Maximum tool calls allowed per response." },
 Field { key:"scan.max_entries", default:"200000", kind:Count(1,10000000), help:"Most files one find_files or search_text call goes through, however many of them match; past it the search stops there. A limit on work, apart from the result limits (matches)." },
 Field { key:"scan.max_depth", default:"32", kind:Count(1,256), help:"Deepest folder level find_files and search_text descend into; folders below it are not searched." },
@@ -96,6 +103,8 @@ Field { key:"compact.keep_recent_turns", default:"5", kind:Count(1,100), help:"T
 Field { key:"compact.fallback_context_tokens", default:"200000", kind:Count(1000,10000000), help:"Reported input-token threshold for automatic compaction when the model publishes no context window. Unknown usage is never inferred from text or media bytes." },
 Field { key:"compact.message_chars", default:"32000", kind:Count(100,1000000), help:"Unicode characters retained per old assistant/tool-result body. Original user instructions are processed whole, in batches when needed; attachments are separate." },
 Field { key:"compact.tool_chars", default:"2000", kind:Count(100,1000000), help:"Unicode characters retained per historical tool call arguments, never one limit shared by an entire call array. Identity and target metadata stay visible." },
+Field { key:"sub_agent.models", default:"[]", kind:SubAgentModels, help:"Model pool available to sub-agents ([{provider, id, enabled}]). Models added in Settings start disabled until explicitly enabled." },
+Field { key:"sub_agent.max_concurrent", default:"10", kind:Count(1,64), help:"Maximum active sub-agents allowed simultaneously in one session." },
 Field { key:"title.model", default:"null", kind:Model, help:"Omit to inherit the active request provider/model." },
 Field { key:"title.thinking", default:"null", kind:Text, help:"Reasoning configuration for session titling: auto, off, on, or specific effort level (minimal..max)." },
 Field { key:"title.max_output_tokens", default:"256", kind:Count(8,10000000), help:"Output tokens for a session title; a model that must reason gets auxiliary.mandatory_reasoning_output_tokens on top." },
@@ -525,6 +534,17 @@ impl Configuration {
                 .map_err(|_| Error::invalid("Invalid TOML capability value"))?;
             return Ok(value["value"].clone());
         }
+        if key.starts_with("shortcuts.") {
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed == "null" || trimmed == "default" {
+                return Ok(Value::Null);
+            }
+            let s = trimmed.trim_matches('"');
+            if s.len() > 64 || s.chars().any(char::is_control) {
+                return Err(Error::invalid("Invalid shortcut chord"));
+            }
+            return Ok(Value::String(s.to_string()));
+        }
         if let Some(knob) = key.strip_prefix("generation.") {
             let value: Value = toml_edit::de::from_str(&format!("value = {text}"))
                 .map_err(|_| Error::invalid("Invalid generation setting syntax or format"))?;
@@ -656,6 +676,22 @@ impl Configuration {
                     return Err(Error::invalid(format!(
                         "Model must be in '{{provider}}:{{modelID}}' or '{{provider}}/{{modelID}}' format (got '{trimmed}')"
                     )));
+                }
+            }
+            SubAgentModels => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() || trimmed == "null" || trimmed == "[]" {
+                    Value::Array(Vec::new())
+                } else if let Ok(json_val) = serde_json::from_str::<Value>(trimmed) {
+                    json_val
+                } else {
+                    let document: Value = toml_edit::de::from_str(&format!("value = {trimmed}"))
+                        .map_err(|_| {
+                            Error::invalid(
+                                "sub_agent.models must be an array of { provider, id, enabled } entries",
+                            )
+                        })?;
+                    document["value"].clone()
                 }
             }
             _ => {
@@ -871,6 +907,7 @@ impl Configuration {
             if key != "providers"
                 && key != super::services::SECTION
                 && !key.starts_with("capabilities.")
+                && !key.starts_with("shortcuts.")
                 && !key
                     .strip_prefix("generation.")
                     .is_some_and(|k| super::KNOBS.iter().any(|knob| knob.key == k))
@@ -1140,7 +1177,7 @@ fn document_value(
         item = &mut item[part];
     }
     let last = parts[parts.len() - 1];
-    if replacement.is_null() {
+    if replacement.is_null() || (key == "sub_agent.models" && replacement == json!([])) {
         if let Some(table) = item.as_table_like_mut() {
             table.remove(last);
         }
@@ -1342,6 +1379,7 @@ fn layout_keeping(document: &mut toml_edit::DocumentMut, keep: Option<&str>) -> 
         "version",
         "classifier",
         "compact",
+        "sub_agent",
         "title",
         "tools",
         "terminal",
@@ -1349,6 +1387,7 @@ fn layout_keeping(document: &mut toml_edit::DocumentMut, keep: Option<&str>) -> 
         "find_files",
         "search_text",
         "process_control",
+        "computer_use",
         "web_search",
         "web_fetch",
         "discover_capabilities",
@@ -1361,6 +1400,7 @@ fn layout_keeping(document: &mut toml_edit::DocumentMut, keep: Option<&str>) -> 
         "memory",
         "retry",
         "ui",
+        "shortcuts",
         "providers",
         "services",
     ];
@@ -1380,24 +1420,45 @@ fn layout_keeping(document: &mut toml_edit::DocumentMut, keep: Option<&str>) -> 
 }
 
 /// A section whose last key went (a choice reset to its default) leaves no
-/// empty `[header]` behind — unless the person wrote a comment above it, which
-/// is theirs and stays, header and all.
+/// empty `[header]` behind — unless the person wrote a comment of their own
+/// above it, which is theirs and stays, header and all. Rune's own `# ── ...`
+/// section banners (and an optional one-line template description right under
+/// them) are treated as part of the generated section, not user notes.
 fn drop_empty_tables(document: &mut toml_edit::DocumentMut) {
-    fn commented(item: &toml_edit::Item) -> bool {
-        item.as_table().is_some_and(|table| {
-            table
-                .decor()
-                .prefix()
-                .and_then(|prefix| prefix.as_str())
-                .is_some_and(|text| text.contains('#'))
-        })
+    fn has_user_comment(item: &toml_edit::Item) -> bool {
+        let Some(prefix) = item
+            .as_table()
+            .and_then(|table| table.decor().prefix())
+            .and_then(|prefix| prefix.as_str())
+        else {
+            return false;
+        };
+        let comment_lines: Vec<&str> = prefix
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with('#'))
+            .collect();
+        if comment_lines.is_empty() {
+            return false;
+        }
+        // Rune's generated section banners start with `# ── ` (sometimes with
+        // one descriptive subtitle line right below). If all lines belong to
+        // that banner, the section has no custom user comment.
+        if comment_lines
+            .first()
+            .is_some_and(|l| l.starts_with("# ── "))
+            && comment_lines.len() <= 2
+        {
+            return false;
+        }
+        true
     }
     fn prune(table: &mut dyn toml_edit::TableLike) {
         let keys: Vec<String> = table.iter().map(|(k, _)| k.to_string()).collect();
         for key in keys {
             let empty = match table.get_mut(&key) {
                 Some(item) => {
-                    let keep = commented(item);
+                    let keep = has_user_comment(item);
                     match item.as_table_like_mut() {
                         Some(inner) => {
                             prune(inner);
@@ -1614,6 +1675,16 @@ fn check_field(field: &Field, value: &Value) -> Result<()> {
             serde_json::from_value::<crate::capabilities::config::Settings>(value.clone())
                 .is_ok_and(|settings| settings.check().is_ok())
         }
+        Shortcuts => value.as_object().is_some_and(|map| {
+            map.iter().all(|(k, v)| {
+                !k.trim().is_empty()
+                    && k.len() <= 64
+                    && !k.chars().any(char::is_control)
+                    && v.as_str().is_some_and(|s| {
+                        !s.trim().is_empty() && s.len() <= 64 && !s.chars().any(char::is_control)
+                    })
+            })
+        }),
         // Exact names only: the list is matched exactly when it is applied
         // (`classifier::excluded`), so a synonym or a former name accepted here
         // would be a setting that silently does nothing.
@@ -1657,6 +1728,30 @@ fn check_field(field: &Field, value: &Value) -> Result<()> {
                 units(s, field.kind).is_ok()
             }
         }),
+        SubAgentModels => value.as_array().is_some_and(|arr| {
+            let mut seen = std::collections::HashSet::new();
+            arr.iter().all(|item| {
+                let Some(obj) = item.as_object() else {
+                    return false;
+                };
+                let p = obj.get("provider").and_then(Value::as_str);
+                let id = obj.get("id").and_then(Value::as_str);
+                let en = obj.get("enabled").and_then(Value::as_bool);
+                match (p, id, en) {
+                    (Some(p), Some(id), Some(_))
+                        if !p.trim().is_empty()
+                            && !id.trim().is_empty()
+                            && p.len() <= 128
+                            && id.len() <= 256
+                            && !p.chars().any(char::is_control)
+                            && !id.chars().any(char::is_control) =>
+                    {
+                        seen.insert((p.to_string(), id.to_string()))
+                    }
+                    _ => false,
+                }
+            })
+        }),
         Model => value.as_object().is_some_and(|m| {
             m.len() == 2
                 && ["provider", "id"].iter().all(|k| {
@@ -1680,6 +1775,8 @@ fn check_field(field: &Field, value: &Value) -> Result<()> {
             ToolNames => "be an array of unique registered tool names".into(),
             Text => "be nonempty text without control characters".into(),
             Capabilities => "be a valid capabilities object".into(),
+            Shortcuts => "be a table mapping shortcut IDs to key combinations".into(),
+            SubAgentModels => "be an array of { provider, id, enabled } entries".into(),
             Connection => {
                 "name a connection or connection:route (a readable route without control characters), or be null"
                     .into()
@@ -2578,6 +2675,33 @@ mod tests {
         )
         .unwrap();
         assert!(Configuration::load(&home).is_err());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn sub_agent_models_accepts_json_payload_and_roundtrips_cleanly() {
+        let json_payload =
+            r#"[{"provider":"9router","id":"ag/claude-opus-4-6-thinking","enabled":false}]"#;
+        let parsed = Configuration::parse_value("sub_agent.models", json_payload).unwrap();
+        assert_eq!(
+            parsed,
+            json!([{"provider":"9router","id":"ag/claude-opus-4-6-thinking","enabled":false}])
+        );
+
+        let home = std::env::temp_dir().join(format!("rune-cfg-sa-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        Configuration::edit(&home, Some("sub_agent.models"), Some(parsed), false, None).unwrap();
+        let reloaded = Configuration::load(&home).unwrap();
+        assert_eq!(
+            reloaded.get("sub_agent.models"),
+            &json!([{"provider":"9router","id":"ag/claude-opus-4-6-thinking","enabled":false}])
+        );
+        // Resetting back to empty array removes empty [sub_agent] table cleanly.
+        let empty = Configuration::parse_value("sub_agent.models", "[]").unwrap();
+        let toml_out =
+            Configuration::edit(&home, Some("sub_agent.models"), Some(empty), false, None).unwrap();
+        assert!(!toml_out.contains("[sub_agent]"), "{toml_out}");
         let _ = std::fs::remove_dir_all(&home);
     }
 }

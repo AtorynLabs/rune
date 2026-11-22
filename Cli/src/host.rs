@@ -68,6 +68,7 @@ pub fn run(
             id: 0,
             session,
             project: None,
+            branch: None,
         });
     }
     match first.and_then(|session| driver.engine.sandbox_of(session).ok()) {
@@ -253,6 +254,7 @@ pub fn detached(
         id: 0,
         session,
         project: Some(project),
+        branch: None,
     })?;
     driver
         .engine
@@ -266,6 +268,7 @@ pub fn detached(
                 id: token,
                 session: id,
                 project: None,
+                branch: None,
             });
             // A child session handed over mid-composition has a journal to
             // reconcile, exactly like the main one.

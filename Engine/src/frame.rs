@@ -40,6 +40,8 @@ pub const TAGS: &[&str] = &[
     "code_modification_rules",
     "command_and_background_mode",
     "verification_and_blockers",
+    "delegation",
+    "desktop_automation",
     "dispatch_and_parallelism",
     "workspace_paths_and_search",
     "skills_workflow",

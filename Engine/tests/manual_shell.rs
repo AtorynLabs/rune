@@ -647,23 +647,31 @@ fn a_manual_submission_waits_behind_an_active_turn_and_preserves_later_prompt_or
         attach: Vec::new(),
     });
     entered.recv_timeout(Duration::from_secs(30)).unwrap();
-    let marker = h.project.join("queued.txt");
+    let marker = h.project.join("concurrent.txt");
     h.engine.handle(Command::ShellSubmit {
         id: 502,
         session: h.session,
-        text: format!("! echo queued > '{}'", marker.display()),
+        text: format!("! echo concurrent > '{}'", marker.display()),
         submission: "fixture-manual-token-502".into(),
     });
+    // Manual `!` must run immediately while the AI turn is still held/streaming.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !marker.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap().trim(),
+        "concurrent",
+        "manual shell `!` must execute immediately while AI is working/streaming"
+    );
     h.engine.handle(Command::Prompt {
         id: 503,
         session: h.session,
         text: "after-manual".into(),
         attach: Vec::new(),
     });
-    assert!(!marker.exists());
     release.send(()).unwrap();
     let events = until_done(&mut h);
-    assert_eq!(std::fs::read_to_string(marker).unwrap().trim(), "queued");
     let words = events
         .iter()
         .filter_map(|event| {
@@ -674,7 +682,7 @@ fn a_manual_submission_waits_behind_an_active_turn_and_preserves_later_prompt_or
             }
         })
         .collect::<Vec<_>>();
-    assert_eq!(words, ["answer-0", "answer-1", "answer-2"]);
+    assert_eq!(words, ["answer-0", "answer-1"]);
     let tool = events
         .iter()
         .position(|event| matches!(event, Event::ToolCall { .. }))

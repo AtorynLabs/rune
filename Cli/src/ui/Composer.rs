@@ -104,10 +104,12 @@ impl App {
             .awaiting
             .values()
             .any(|pending| matches!(pending, Awaiting::Preferences(_)))
+            && !self.preferences.has_deferred_apply()
         {
             self.settings["settings"] =
                 serde_json::to_value(&composer.settings).unwrap_or_default();
         }
+        super::settings::reapply_deferred(self);
         if !self
             .awaiting
             .values()
@@ -149,6 +151,42 @@ impl App {
             .any(|pending| matches!(pending, Awaiting::Prompt { .. }))
         {
             return !flush;
+        }
+        // Fast path: when nothing in the composer diverged from authoritative
+        // and no timer/flight is active, avoid cloning/serializing settings JSON.
+        if !flush
+            && self.composition.submits.is_empty()
+            && self.composition.flight.is_none()
+            && self.composition.dirty_since.is_none()
+            && self.input == self.composition.authoritative.text
+            && self.attached.len() == self.composition.authoritative.attachments.len()
+            && self
+                .attached
+                .iter()
+                .zip(self.composition.authoritative.attachments.iter())
+                .all(|(a, b)| &a.path == b)
+            && self.mode == self.composition.authoritative.mode
+            && !self.composition.authoritative.preference_changed
+        {
+            if let Some(draft) = self.composition.draft.as_ref() {
+                if self.input.is_empty()
+                    && self.attached.is_empty()
+                    && self
+                        .composition
+                        .last_poll
+                        .is_none_or(|last| last.elapsed() >= Duration::from_millis(1000))
+                {
+                    self.composition.last_poll = Some(Instant::now());
+                    let project = self.project.clone();
+                    let token = Some(draft.token.clone());
+                    self.request(d, Awaiting::DraftOpened, |id| Command::DraftOpen {
+                        id,
+                        project,
+                        token,
+                    });
+                }
+            }
+            return true;
         }
         let mut visible = self.composer_snapshot();
         // A message still waiting to be submitted is what the host must hold

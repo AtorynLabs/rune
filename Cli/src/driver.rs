@@ -557,10 +557,20 @@ impl Driver {
         session: i64,
         project: Option<String>,
     ) -> Result<(i64, Value), String> {
+        self.resume_branch(session, project, None)
+    }
+
+    pub fn resume_branch(
+        &mut self,
+        session: i64,
+        project: Option<String>,
+        branch: Option<String>,
+    ) -> Result<(i64, Value), String> {
         let out = self.call(|id| Command::SessionResume {
             id,
             session,
             project,
+            branch,
         })?;
         let id = session_id(&out)?;
         Ok((id, out))

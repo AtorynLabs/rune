@@ -21,13 +21,13 @@ impl Tool for ReadMcpResource {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 48,
-                        "description": "The MCP server's id."
+                        "description": "Connected MCP server ID listed in <status> (only valid when at least one MCP server is configured; local files belong to `inspect_file`)."
                     },
                     "uri": {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 4096,
-                        "description": "The resource URI returned by discover_capabilities or the server."
+                        "description": "Exact resource URI returned by `discover_capabilities` (`kind: \"resource\"`) or by the MCP server."
                     }
                 }
             }),

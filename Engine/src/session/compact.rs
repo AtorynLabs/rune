@@ -815,15 +815,17 @@ const SYSTEM: &str = "<compaction_instructions>\n\
     - A USER manual shell script records one execution, not permission for later actions; a USER original clarification supplies only the actual answer as user evidence, with its question as context.\n\
   </role_and_trust_boundary>\n\
   <preservation_and_output_format>\n\
-    - If a summary of the conversation before this point is given, carry forward every fact in it that is still true; drop only what later messages superseded.\n\
-    - Copy file paths, function and type names, commands, identifiers and error messages exactly as written. Drop file contents, full command output and anything superseded. Never invent a fact that is not in the transcript.\n\
+    - Your goal is zero loss of actionable engineering context: preserve task progress, remaining work, constraints, verified evidence, and unresolved risks — never reduce the summary to only a vague topic recap.\n\
+    - If a summary of the conversation before this point is given, carry forward every fact in it that is still true; drop only what later messages superseded. When shortening an earlier summary to fit, trim superseded or verbose background first and keep User requests, Open problems, and active Task progress intact.\n\
+    - Copy file paths, function and type names, commands, identifiers and error messages exactly as written. Distinguish clearly between facts verified by observed tool/test output and unverified assumptions or pending proposals. Drop raw file contents, full command output and anything superseded. Never invent a fact that is not in the transcript.\n\
     - Write in the language the user wrote in, no preamble, under these headings, leaving out a heading with nothing under it:\n\
-      - User requests — what the user asked for (the latest request in their own words) and every standing instruction or constraint still in force.\n\
+      - User requests — what the user asked for (the latest request in their own words), every standing instruction or constraint still in force, and any mid-session preferences or scope limits.\n\
+      - Task progress — current plan steps (done, in progress, and remaining todo items) and how far the work has progressed.\n\
       - Decisions — what was decided and why, including anything the user corrected.\n\
       - Changes — files created, changed or deleted, and what changed in each.\n\
-      - Commands and results — commands run and what they proved.\n\
+      - Commands and results — commands or checks run, what they proved, and what remains unverified.\n\
       - Tried and failed — approaches that did not work and why, so they are not repeated.\n\
-      - Open problems — errors still unresolved, quoted exactly.\n\
+      - Open problems — errors, blockers, or risks still unresolved, quoted exactly.\n\
       - Next step — what was about to be done next.\n\
   </preservation_and_output_format>\n\
 </compaction_instructions>";

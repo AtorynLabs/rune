@@ -331,6 +331,13 @@ pub fn add_with_format(settings: &Shared, provider: NewProvider<'_>) -> Result<V
     if name.is_empty() {
         return Err(Error::invalid("a provider needs a name"));
     }
+    if let Some(collision) = panic::lock(settings).providers.list.iter().find_map(|p| {
+        (p.name.eq_ignore_ascii_case(name) && p.name.as_str() != name).then(|| p.name.clone())
+    }) {
+        return Err(Error::invalid(format!(
+            "A connection named `{collision}` already exists (connection names are case-insensitive)."
+        )));
+    }
     let chosen = preset_name.unwrap_or(name);
     let key = key.map(str::trim).unwrap_or("");
 
@@ -646,22 +653,48 @@ pub fn configure_model(
         .providers
         .get(provider)
         .ok_or_else(|| Error::NotFound(format!("provider {provider}")))?;
+    if let Some(custom) = &mut model.custom_reasoning {
+        let mut cleaned = Vec::new();
+        for raw in custom.drain(..) {
+            let item = raw.trim();
+            if item.is_empty() {
+                continue;
+            }
+            if !cleaned
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(item))
+            {
+                cleaned.push(item.to_string());
+            }
+        }
+        if cleaned.is_empty() {
+            model.custom_reasoning = None;
+            model.manual_fields.retain(|f| f != "custom_reasoning");
+        } else {
+            *custom = cleaned;
+            if !model.manual_fields.iter().any(|f| f == "custom_reasoning") {
+                model.manual_fields.push("custom_reasoning".into());
+            }
+        }
+    }
     if let Some(options) = &model.reasoning_options {
-        let choices = model.reasoning_choices(config.api_kind());
-        let unchanged_options = config
-            .model(&model.id)
-            .is_some_and(|old| old.reasoning_options.as_ref() == Some(options));
-        if options.is_empty()
-            || options.iter().any(|option| {
-                !choices.contains(option)
-                    && !(unchanged_options
-                        && config.api_kind() == "9router"
-                        && !model.router_level_allowed(option))
-            })
-        {
-            return Err(Error::invalid(
-                "Choose at least one supported reasoning option",
-            ));
+        if !model.has_custom_reasoning() {
+            let choices = model.provider_reasoning_choices(config.api_kind());
+            let unchanged_options = config
+                .model(&model.id)
+                .is_some_and(|old| old.reasoning_options.as_ref() == Some(options));
+            if options.is_empty()
+                || options.iter().any(|option| {
+                    !(option == "auto" || choices.contains(option))
+                        && !(unchanged_options
+                            && config.api_kind() == "9router"
+                            && !model.router_level_allowed(option))
+                })
+            {
+                return Err(Error::invalid(
+                    "Choose at least one supported reasoning option",
+                ));
+            }
         }
     }
     // A level chosen for a model whose reasoning nobody published says it
@@ -678,6 +711,34 @@ pub fn configure_model(
         return Err(Error::invalid(
             "Reasoning cannot be disabled for this model",
         ));
+    }
+    // The wire field this model's reasoning is asked for in, where the person
+    // named one (Alt+C › Thinking format). It is the answer for an endpoint
+    // whose shape no catalogue describes, so a word Rune cannot send is
+    // refused here — before a request carries it into a 400 that names
+    // nothing — and `auto` is stored as what it means: no opinion, which is
+    // the absent field (owner, 2026-11-16).
+    if let Some(written) = model.thinking_format.clone() {
+        let normalized =
+            super::providers::canonical_thinking_format(&written).ok_or_else(|| {
+                Error::invalid(format!(
+                    "Unknown thinking format: {written}. Supported: auto, {}.",
+                    super::providers::THINKING_FORMATS.join(", ")
+                ))
+            })?;
+        model.thinking_format = normalized.map(String::from);
+    }
+    // A format is the person settling how this model is asked, which is the
+    // same kind of statement as choosing a level: it says the model reasons.
+    // It is kept as theirs, so a catalogue refresh that publishes nothing
+    // does not take it back.
+    if model.thinking_format.is_some()
+        && !model.manual_fields.iter().any(|f| f == "thinking_format")
+    {
+        model.manual_fields.push("thinking_format".into());
+    }
+    if model.reasoning_support().is_none() && model.thinking_format.is_some() {
+        model.thinking = true;
     }
     // The person may vouch for inputs the endpoint never published (a gateway
     // whose /models says nothing about its models), but only in the vocabulary
@@ -1027,7 +1088,49 @@ fn vendor_row(api: &str, row: &mut Value) {
     };
     let number = |v: &Value| v.as_f64().or_else(|| v.as_str()?.parse().ok());
     let mut prices = serde_json::Map::new();
+    // Unlid wraps real published model metadata inside a nested `unlid` object
+    // while leaving top-level OpenAI `/models` fields minimal. Hoist only real
+    // published fields — never guess modalities from model names.
+    if let Some(nested) = row.get("unlid").and_then(Value::as_object).cloned() {
+        if let Some(obj) = row.as_object_mut() {
+            for key in [
+                "context_length",
+                "max_output",
+                "pricing",
+                "supports_tools",
+                "supports_reasoning",
+                "can_disable_reasoning",
+                "input_modalities",
+            ] {
+                if !obj.contains_key(key) {
+                    if let Some(v) = nested.get(key) {
+                        if !v.is_null() {
+                            obj.insert(key.into(), v.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
     match api {
+        // Google Gemini `/v1beta/models`: map ONLY fields actually returned by
+        // the API (`inputTokenLimit`, `outputTokenLimit`, `maxTemperature`,
+        // `thinking` boolean, `supportedGenerationMethods`). Never invent
+        // `supported_efforts` or `input_modalities` that Google did not publish.
+        "google" => {
+            if row.get("context_length").is_none() {
+                if let Some(limit) = row.get("inputTokenLimit").and_then(Value::as_u64) {
+                    row["context_length"] = json!(limit);
+                }
+            }
+            if let Some(max_temp) = row.get("maxTemperature").and_then(number) {
+                if max_temp.is_finite() && max_temp > 0.0 {
+                    row["parameter_limits"]["temperature"] =
+                        json!({"minimum": 0.0, "maximum": max_temp});
+                }
+            }
+            return;
+        }
         // Together's model list: USD per million tokens under `input` and
         // `output`; `type` names what a model is for.
         "together" => {
@@ -1125,7 +1228,7 @@ fn catalogue_entry(row: &Value) -> Option<ModelInfo> {
         )
     });
 
-    let mut efforts: Vec<String> = row
+    let raw_efforts: Vec<String> = row
         .pointer("/reasoning/supported_efforts")
         .or_else(|| row.pointer("/capabilities/supported_efforts"))
         .or_else(|| row.pointer("/capabilities/efforts"))
@@ -1134,6 +1237,7 @@ fn catalogue_entry(row: &Value) -> Option<ModelInfo> {
         .or_else(|| row.pointer("/reasoning/efforts"))
         .or_else(|| row.get("supported_efforts"))
         .or_else(|| row.get("reasoning_efforts"))
+        .or_else(|| row.get("thinking_levels"))
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
@@ -1142,6 +1246,10 @@ fn catalogue_entry(row: &Value) -> Option<ModelInfo> {
         })
         .unwrap_or_default();
 
+    let effort_list_allows_off = raw_efforts
+        .iter()
+        .any(|e| matches!(e.to_ascii_lowercase().as_str(), "none" | "off" | "disabled"));
+    let mut efforts = raw_efforts;
     super::providers::sort_efforts(&mut efforts);
 
     if let Some(levels) = row
@@ -1156,6 +1264,11 @@ fn catalogue_entry(row: &Value) -> Option<ModelInfo> {
         );
         super::providers::sort_efforts(&mut efforts);
     }
+    let supported_features: Vec<&str> = row
+        .get("supported_features")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
     let explicit_reasoning = row
         .pointer("/capabilities/reasoning")
         .and_then(Value::as_bool)
@@ -1203,7 +1316,8 @@ fn catalogue_entry(row: &Value) -> Option<ModelInfo> {
         || row
             .get("thinking")
             .is_some_and(|t| !t.is_null() && t != false)
-        || row.pointer("/reasoning/supported_efforts").is_some();
+        || row.pointer("/reasoning/supported_efforts").is_some()
+        || supported_features.contains(&"reasoning");
 
     let thinking = explicit_reasoning.unwrap_or(
         has_reasoning_param || cap_reasoning || !efforts.is_empty() || thinking_required,
@@ -1211,6 +1325,8 @@ fn catalogue_entry(row: &Value) -> Option<ModelInfo> {
     if !thinking {
         efforts.clear();
     }
+    let price = per_million(row);
+    let modalities = modalities_of(row);
     let mut known = Vec::new();
     for (field, paths) in [
         (
@@ -1230,6 +1346,7 @@ fn catalogue_entry(row: &Value) -> Option<ModelInfo> {
                 "/thinking",
                 "/supports_reasoning",
                 "/supported_parameters",
+                "/supported_features",
             ],
         ),
         (
@@ -1241,10 +1358,11 @@ fn catalogue_entry(row: &Value) -> Option<ModelInfo> {
                 "/capabilities/reasoning_effort",
                 "/supported_efforts",
                 "/reasoning_efforts",
+                "/thinking_levels",
                 "/capabilities/thinkingEffortSupported",
             ],
         ),
-        ("price", vec!["/pricing"]),
+        ("price", vec!["/pricing", "/pricing_per_million_usd"]),
         (
             "context",
             vec![
@@ -1252,6 +1370,8 @@ fn catalogue_entry(row: &Value) -> Option<ModelInfo> {
                 "/context_window",
                 "/max_context_length",
                 "/max_context_tokens",
+                "/max_model_len",
+                "/inputTokenLimit",
                 "/capabilities/contextWindow",
             ],
         ),
@@ -1262,6 +1382,9 @@ fn catalogue_entry(row: &Value) -> Option<ModelInfo> {
                 "/max_completion_tokens",
                 "/max_tokens",
                 "/max_output_tokens",
+                "/max_output_length",
+                "/max_output",
+                "/outputTokenLimit",
                 "/capabilities/maxOutput",
             ],
         ),
@@ -1271,12 +1394,19 @@ fn catalogue_entry(row: &Value) -> Option<ModelInfo> {
                 "/architecture/input_modalities",
                 "/input_modalities",
                 "/capabilities",
+                "/vision",
             ],
         ),
     ] {
         if paths.iter().any(|p| row.pointer(p).is_some()) {
             known.push(field.into());
         }
+    }
+    if price.is_some() && !known.iter().any(|k| k == "price") {
+        known.push("price".into());
+    }
+    if !modalities.is_empty() && !known.iter().any(|k| k == "modalities") {
+        known.push("modalities".into());
     }
     let tools = row
         .pointer("/capabilities/tools")
@@ -1285,6 +1415,10 @@ fn catalogue_entry(row: &Value) -> Option<ModelInfo> {
             row.pointer("/capabilities/function_calling")
                 .and_then(Value::as_bool)
         })
+        .or_else(|| row.get("supports_tools").and_then(Value::as_bool))
+        .or_else(|| row.get("tool_call").and_then(Value::as_bool))
+        .or_else(|| row.get("function_call").and_then(Value::as_bool))
+        .or_else(|| supported_features.contains(&"tools").then_some(true))
         .or_else(|| {
             row.get("supported_parameters")
                 .and_then(Value::as_array)
@@ -1300,9 +1434,29 @@ fn catalogue_entry(row: &Value) -> Option<ModelInfo> {
         })
         .or_else(|| {
             row.pointer("/architecture/output_modalities")
+                .or_else(|| row.get("output_modalities"))
                 .and_then(Value::as_array)
                 .map(|a| a.iter().any(|m| m == "text"))
+        })
+        .or_else(|| {
+            row.get("type").and_then(Value::as_str).and_then(|kind| {
+                match kind.to_ascii_lowercase().as_str() {
+                    "embedding" | "embeddings" | "video" | "audio" | "image" | "tts" | "asr"
+                    | "speech" | "rerank" | "moderation" => Some(false),
+                    "chat" | "language" => Some(true),
+                    _ => None,
+                }
+            })
         });
+
+    let mut metadata = row.clone();
+    if (effort_list_allows_off
+        || row.get("can_disable_reasoning").and_then(Value::as_bool) == Some(true))
+        && metadata.pointer("/reasoning/can_disable").is_none()
+        && metadata.get("reasoning").is_none_or(Value::is_object)
+    {
+        metadata["reasoning"]["can_disable"] = json!(true);
+    }
 
     let model = ModelInfo {
         known,
@@ -1315,6 +1469,7 @@ fn catalogue_entry(row: &Value) -> Option<ModelInfo> {
         default_effort: row
             .pointer("/reasoning/default_effort")
             .or_else(|| row.pointer("/capabilities/default_reasoning_effort"))
+            .or_else(|| row.get("reasoning_default"))
             .and_then(Value::as_str)
             .map(String::from),
         thinking_modes: row
@@ -1327,7 +1482,7 @@ fn catalogue_entry(row: &Value) -> Option<ModelInfo> {
                     .collect()
             })
             .unwrap_or_default(),
-        metadata: row.clone(),
+        metadata,
         id,
         max_output: row
             .pointer("/top_provider/max_completion_tokens")
@@ -1339,6 +1494,8 @@ fn catalogue_entry(row: &Value) -> Option<ModelInfo> {
             })
             .or_else(|| row.get("max_tokens").and_then(|v| v.as_u64()))
             .or_else(|| row.get("max_output_tokens").and_then(|v| v.as_u64()))
+            .or_else(|| row.get("max_output_length").and_then(|v| v.as_u64()))
+            .or_else(|| row.get("max_output").and_then(|v| v.as_u64()))
             .or_else(|| row.get("outputTokenLimit").and_then(Value::as_u64)),
         context: row
             .get("context_length")
@@ -1349,15 +1506,17 @@ fn catalogue_entry(row: &Value) -> Option<ModelInfo> {
             })
             .or_else(|| row.get("context_window").and_then(|v| v.as_u64()))
             .or_else(|| row.get("max_context_length").and_then(|v| v.as_u64()))
-            .or_else(|| row.get("max_context_tokens").and_then(|v| v.as_u64())),
+            .or_else(|| row.get("max_context_tokens").and_then(|v| v.as_u64()))
+            .or_else(|| row.get("max_model_len").and_then(|v| v.as_u64()))
+            .or_else(|| row.get("inputTokenLimit").and_then(|v| v.as_u64())),
         thinking,
         reasoning_enabled: None,
         reasoning_options: None,
         thinking_required,
         efforts,
         supported_parameters,
-        price: per_million(row),
-        modalities: modalities_of(row),
+        price,
+        modalities,
         ..Default::default()
     };
     Some(model)
@@ -1378,16 +1537,35 @@ fn catalogue_entry(row: &Value) -> Option<ModelInfo> {
 /// [`crate::media::Attachment::inline_reason`] reports as "support is not
 /// published" rather than as a refusal the model never stated.
 fn modalities_of(row: &Value) -> Vec<String> {
+    let normalize = |raw: &str| -> Option<&'static str> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "text" => Some("text"),
+            "image" | "images" | "vision" => Some("image"),
+            "audio" | "speech" => Some("audio"),
+            "video" => Some("video"),
+            "file" | "files" | "pdf" | "document" | "documents" => Some("file"),
+            _ => None,
+        }
+    };
+    let push_unique = |out: &mut Vec<String>, item: &str| {
+        if !out.iter().any(|existing| existing == item) {
+            out.push(item.to_string());
+        }
+    };
     if let Some(list) = row
         .pointer("/architecture/input_modalities")
         .or_else(|| row.get("input_modalities"))
         .and_then(Value::as_array)
     {
-        return list
-            .iter()
-            .filter_map(|m| m.as_str())
-            .map(String::from)
-            .collect();
+        let mut out = Vec::new();
+        for m in list.iter().filter_map(Value::as_str) {
+            if let Some(norm) = normalize(m) {
+                push_unique(&mut out, norm);
+            } else {
+                push_unique(&mut out, m);
+            }
+        }
+        return out;
     }
     if row.get("capabilities").is_some_and(Value::is_object) {
         let caps = &row["capabilities"];
@@ -1395,31 +1573,60 @@ fn modalities_of(row: &Value) -> Vec<String> {
         if caps["image_input"]["supported"].as_bool() == Some(true)
             || caps["vision"].as_bool() == Some(true)
         {
-            inputs.push("image".into());
+            push_unique(&mut inputs, "image");
         }
         if caps["pdf_input"]["supported"].as_bool() == Some(true)
             || caps["pdf"].as_bool() == Some(true)
+            || caps["file"].as_bool() == Some(true)
         {
-            inputs.push("file".into());
+            push_unique(&mut inputs, "file");
         }
-        if caps["audioInput"].as_bool() == Some(true) {
-            inputs.push("audio".into());
+        if caps["audioInput"].as_bool() == Some(true)
+            || caps["audio"].as_bool() == Some(true)
+            || caps["audio_input"]["supported"].as_bool() == Some(true)
+        {
+            push_unique(&mut inputs, "audio");
         }
-        if caps["videoInput"].as_bool() == Some(true) {
-            inputs.push("video".into());
+        if caps["videoInput"].as_bool() == Some(true)
+            || caps["video"].as_bool() == Some(true)
+            || caps["video_input"]["supported"].as_bool() == Some(true)
+        {
+            push_unique(&mut inputs, "video");
         }
         return inputs;
     }
-    // A flat OpenAI-shaped catalogue states capability only through the
-    // parameters it accepts. Only a named input capability is lifted out;
-    // everything else about the model stays exactly what the row said.
+    // Top-level capability booleans (e.g. Refuseles `"vision": true`) or flat
+    // `supported_parameters` naming input kinds.
+    let mut flat = Vec::new();
+    for (flag, kind) in [
+        ("vision", "image"),
+        ("audio", "audio"),
+        ("video", "video"),
+        ("pdf", "file"),
+        ("file", "file"),
+    ] {
+        if row.get(flag).and_then(Value::as_bool) == Some(true) {
+            push_unique(&mut flat, kind);
+        }
+    }
     let params: &[Value] = row
         .get("supported_parameters")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    if params.iter().any(|p| p.as_str() == Some("vision")) {
-        return vec!["text".to_string(), "image".to_string()];
+    for p in params.iter().filter_map(Value::as_str) {
+        if matches!(p, "vision" | "audio" | "video" | "pdf" | "file") {
+            if let Some(norm) = normalize(p) {
+                push_unique(&mut flat, norm);
+            }
+        }
+    }
+    if !flat.is_empty() {
+        let mut out = vec!["text".to_string()];
+        for item in flat {
+            push_unique(&mut out, &item);
+        }
+        return out;
     }
     Vec::new()
 }
@@ -1430,12 +1637,16 @@ fn modalities_of(row: &Value) -> Vec<String> {
 /// price a turn, and a half-filled `Price` would be quietly wrong on every
 /// answer rather than loudly absent on one screen.
 fn per_million(row: &Value) -> Option<Price> {
-    let rate = |field: &str| -> Option<f64> {
-        let raw = row.pointer(&format!("/pricing/{field}"))?;
+    let raw_num = |ptr: &str| -> Option<f64> {
+        let raw = row.pointer(ptr)?;
         let n = match raw {
             Value::String(s) => s.parse::<f64>().ok()?,
             other => other.as_f64()?,
         };
+        (n.is_finite() && n >= 0.0).then_some(n)
+    };
+    let rate = |field: &str| -> Option<f64> {
+        let n = raw_num(&format!("/pricing/{field}"))?;
         let converted = n * 1_000_000.0;
         (converted.is_finite() && converted >= 0.0).then_some(converted)
     };
@@ -1509,17 +1720,72 @@ fn per_million(row: &Value) -> Option<Price> {
             ..Default::default()
         });
     }
-    let input = rate("prompt")?;
-    let output = rate("completion")?;
-    Some(Price {
-        input,
-        cached: rate("input_cache_read").unwrap_or(input),
-        output,
-        overrides,
-        cache_write: rate("input_cache_write"),
-        cache_write_1h: rate("input_cache_write_1h"),
-        ..Default::default()
-    })
+    if let (Some(input), Some(output)) = (rate("prompt"), rate("completion")) {
+        return Some(Price {
+            input,
+            cached: rate("input_cache_read").unwrap_or(input),
+            output,
+            overrides,
+            cache_write: rate("input_cache_write"),
+            cache_write_1h: rate("input_cache_write_1h"),
+            ..Default::default()
+        });
+    }
+    // Self-describing per-million USD pricing schemas (TokenHarbor, Unlid,
+    // Refuseles, SoloRouter). Unambiguous key names carry their own unit.
+    for (in_ptr, out_ptr, cache_ptr, write_ptr, divisor) in [
+        (
+            "/pricing/input_usd_per_1m",
+            "/pricing/output_usd_per_1m",
+            "/pricing/cache_read_usd_per_1m",
+            Some("/pricing/cache_write_usd_per_1m"),
+            1.0,
+        ),
+        (
+            "/pricing/input_usd_per_m",
+            "/pricing/output_usd_per_m",
+            "/pricing/cached_input_usd_per_m",
+            Some("/pricing/cache_write_usd_per_m"),
+            1.0,
+        ),
+        (
+            "/pricing/input_per_m",
+            "/pricing/output_per_m",
+            "/pricing/cached_input_per_m",
+            Some("/pricing/cache_write_per_m"),
+            1.0,
+        ),
+        (
+            "/pricing_per_million_usd/input",
+            "/pricing_per_million_usd/output",
+            "/pricing_per_million_usd/cache_read",
+            Some("/pricing_per_million_usd/cache_write"),
+            1.0,
+        ),
+        (
+            "/pricing/input_per_1m_tokens_cents",
+            "/pricing/output_per_1m_tokens_cents",
+            "/pricing/cached_input_per_1m_tokens_cents",
+            None,
+            100.0,
+        ),
+    ] {
+        if let (Some(in_raw), Some(out_raw)) = (raw_num(in_ptr), raw_num(out_ptr)) {
+            let input = in_raw / divisor;
+            let output = out_raw / divisor;
+            let cached = raw_num(cache_ptr).map(|n| n / divisor).unwrap_or(input);
+            let cache_write = write_ptr.and_then(|p| raw_num(p).map(|n| n / divisor));
+            return Some(Price {
+                input,
+                cached,
+                output,
+                overrides,
+                cache_write,
+                ..Default::default()
+            });
+        }
+    }
+    None
 }
 
 /// Show the request that *would* be sent, and send nothing.
@@ -1766,6 +2032,17 @@ pub fn describe(settings: &Shared, current: &ModelSettings, catalogue: bool) -> 
         "price": model.and_then(|m| m.price.as_ref()),
         "thinking_required": model.map(|m| m.thinking_required || m.reasoning_options.as_ref().is_some_and(|v| !v.iter().any(|s| s == "off"))).unwrap_or(false),
         "thinking_disabled": model.map(|m| m.reasoning_support() == Some(false) || m.reasoning_options.as_ref().is_some_and(|v| !v.iter().any(|s| s != "off"))).unwrap_or(false),
+        // The wire field this model's reasoning is asked for in (`auto` when
+        // nobody said), and every word a person may put there. A custom
+        // endpoint's shape is not in any catalogue, so this is the one place
+        // the choice can be made — and a frontend cannot offer a vocabulary it
+        // was not told (owner, 2026-11-16).
+        "thinking_format": model
+            .and_then(|m| super::providers::normalize_thinking_format(m.thinking_format.as_deref()))
+            .unwrap_or("auto"),
+        "thinking_formats": std::iter::once("auto")
+            .chain(super::providers::THINKING_FORMATS)
+            .collect::<Vec<_>>(),
         "suppressed": config
             .map(|c| current.suppressed(c))
             .unwrap_or_default()
@@ -1837,11 +2114,6 @@ pub fn describe(settings: &Shared, current: &ModelSettings, catalogue: bool) -> 
                         list.push("off".to_string());
                     }
                     if let Some(m) = model {
-                        if !thinking_disabled
-                            && m.route_default_level(config.map_or("", |c| c.api_kind()))
-                        {
-                            list.push(super::providers::ROUTE_DEFAULT.to_string());
-                        }
                         if !thinking_disabled {
                             list.extend(m.effort_choices(config.map_or("", |c| c.api_kind())));
                         }
@@ -2493,7 +2765,10 @@ mod tests {
         let mut offered = vec!["off".to_string()];
         offered.extend(super::super::providers::ROUTER_LEVELS.map(String::from));
         assert_eq!(stub.reasoning_choices("9router"), offered);
-        assert_eq!(stub.reasoning_choices("openrouter"), ["off", "on"]);
+        assert!(
+            stub.reasoning_choices("openrouter").is_empty(),
+            "non-9router model with unpublished reasoning must not fabricate provider choices"
+        );
 
         let mut chosen = stub.clone();
         chosen.reasoning_options = Some(["off", "low", "max"].map(String::from).to_vec());
@@ -2664,7 +2939,7 @@ mod tests {
             .iter()
             .find(|knob| knob["key"] == "effort")
             .unwrap();
-        assert_eq!(effort["choices"], json!(["off", "default", "high"]));
+        assert_eq!(effort["choices"], json!(["off", "high"]));
         assert_eq!(
             described["models"][0]["reasoning_options"],
             json!(["off", "minimal", "high"])
@@ -2802,5 +3077,265 @@ mod tests {
             lock.secrets.keys_metadata("custom-ai")[0].name,
             "Primary Key"
         );
+    }
+
+    #[test]
+    fn custom_provider_reasoning_options_subset_survives_save_reopen_and_toggle() {
+        let s = on_disk("custom-reasoning-subset");
+        let mut cfg = preset("compatible").unwrap().build("sk-custom");
+        cfg.name = "MyCustom".into();
+        cfg.base_url = "https://example.invalid/v1".into();
+        cfg.models = vec![ModelInfo {
+            id: "custom-reasoner".into(),
+            ..Default::default()
+        }];
+        panic::lock(&s).providers.list.push(cfg);
+
+        // 1. Provider Reasoning does not fabricate levels when endpoint published none.
+        let initial = panic::lock(&s)
+            .providers
+            .get("MyCustom")
+            .unwrap()
+            .model("custom-reasoner")
+            .unwrap()
+            .clone();
+        assert!(initial.provider_reasoning_choices("compatible").is_empty());
+
+        // 2. Enabling Tier-1 Custom Reasoning (including `ultra` and numeric budget)
+        // overrides provider Reasoning and exposes exact custom options.
+        let mut chosen = initial.clone();
+        chosen.reasoning_enabled = Some(true);
+        chosen.custom_reasoning = Some(vec![
+            "off".into(),
+            "low".into(),
+            "high".into(),
+            "ultra".into(),
+            "16384".into(),
+        ]);
+        chosen.default_effort = Some("low".into());
+        configure_model(&s, "MyCustom", chosen).expect("saving Custom Reasoning must succeed");
+
+        let saved = panic::lock(&s)
+            .providers
+            .get("MyCustom")
+            .unwrap()
+            .model("custom-reasoner")
+            .unwrap()
+            .clone();
+        assert!(saved.has_custom_reasoning());
+        assert_eq!(
+            saved.effort_choices("compatible"),
+            vec!["low", "high", "ultra", "16384"]
+        );
+
+        let mut ms = ModelSettings {
+            provider: "MyCustom".into(),
+            model: "custom-reasoner".into(),
+            thinking: true,
+            effort: Some("low".into()),
+            ..Default::default()
+        };
+        let desc = describe(&s, &ms, false);
+        let effort_choices = desc["knobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|k| k["key"] == "effort")
+            .unwrap()["choices"]
+            .clone();
+        assert_eq!(
+            effort_choices,
+            json!(["off", "low", "high", "ultra", "16384"])
+        );
+        assert!(ms.set("effort", "max", Some(&saved), "compatible").is_err());
+        assert!(ms
+            .set("effort", "ultra", Some(&saved), "compatible")
+            .is_ok());
+
+        // 3. Disabling Custom Reasoning (`None`) cleanly falls back to provider Reasoning.
+        let mut disabled = saved.clone();
+        disabled.custom_reasoning = None;
+        configure_model(&s, "MyCustom", disabled).expect("disabling Custom Reasoning must succeed");
+        let after_disable = panic::lock(&s)
+            .providers
+            .get("MyCustom")
+            .unwrap()
+            .model("custom-reasoner")
+            .unwrap()
+            .clone();
+        assert!(!after_disable.has_custom_reasoning());
+        assert!(after_disable.effort_choices("compatible").is_empty());
+    }
+
+    #[test]
+    fn vendor_catalogues_extract_full_google_and_gateway_metadata() {
+        let read = |api: &str, mut row: Value| {
+            vendor_row(api, &mut row);
+            catalogue_entry(&row).unwrap()
+        };
+
+        // 1. Google Gemini `/v1beta/models`: ONLY real API fields — no fabricated efforts or modalities.
+        let gemini = read(
+            "google",
+            json!({
+                "id": "gemini-2.5-flash",
+                "inputTokenLimit": 1048576,
+                "outputTokenLimit": 65536,
+                "supportedGenerationMethods": ["generateContent", "countTokens"],
+                "maxTemperature": 2,
+                "thinking": true
+            }),
+        );
+        assert_eq!(gemini.context, Some(1048576));
+        assert_eq!(gemini.input_limit, Some(1048576));
+        assert_eq!(gemini.max_output, Some(65536));
+        assert!(gemini.thinking);
+        assert!(
+            gemini.efforts.is_empty(),
+            "Google API does not publish efforts"
+        );
+        assert!(
+            gemini.modalities.is_empty(),
+            "Google API does not publish modalities"
+        );
+        assert_eq!(
+            gemini.provider_reasoning_choices("google"),
+            vec!["off", "on"]
+        );
+
+        // 2. TokenHarbor pricing + tool_call
+        let th = read(
+            "compatible",
+            json!({
+                "id": "claude-fable-5.1",
+                "context_length": 1000000,
+                "tool_call": true,
+                "pricing": {
+                    "input_usd_per_1m": 10,
+                    "output_usd_per_1m": 50,
+                    "cache_read_usd_per_1m": 0.25,
+                    "cache_write_usd_per_1m": 12.5
+                },
+                "reasoning": {"efforts": ["low", "medium", "high", "xhigh"]}
+            }),
+        );
+        let th_p = th.price.unwrap();
+        assert!((th_p.input - 10.0).abs() < 1e-9);
+        assert!((th_p.output - 50.0).abs() < 1e-9);
+        assert!((th_p.cached - 0.25).abs() < 1e-9);
+        assert_eq!(th_p.cache_write, Some(12.5));
+        assert_eq!(th.tools, Some(true));
+
+        // 3. DeepRelay cents pricing + none in reasoning_efforts
+        let dr = read(
+            "compatible",
+            json!({
+                "id": "deeprelay/deepseek-v4-pro",
+                "context_length": 1048576,
+                "reasoning_efforts": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+                "pricing": {
+                    "input_per_1m_tokens_cents": 132,
+                    "output_per_1m_tokens_cents": 396,
+                    "cached_input_per_1m_tokens_cents": 13
+                }
+            }),
+        );
+        let dr_p = dr.price.clone().unwrap();
+        assert!((dr_p.input - 1.32).abs() < 1e-9);
+        assert!((dr_p.output - 3.96).abs() < 1e-9);
+        assert!((dr_p.cached - 0.13).abs() < 1e-9);
+        assert!(dr.turns_off());
+
+        // 4. Refuseles per-m pricing + top-level vision + reasoning_default
+        let rf = read(
+            "compatible",
+            json!({
+                "id": "deepseek-v4.1-flash-abliterated",
+                "vision": true,
+                "context_length": 1048576,
+                "reasoning_efforts": ["off", "low", "high", "max"],
+                "reasoning_default": "low",
+                "pricing": {"input_per_m": 0.12, "cached_input_per_m": 0.019, "output_per_m": 0.45}
+            }),
+        );
+        assert!(rf.accepts("image"));
+        assert_eq!(rf.default_effort.as_deref(), Some("low"));
+        assert!(rf.turns_off());
+        assert!((rf.price.unwrap().input - 0.12).abs() < 1e-9);
+
+        // 5. Unlid nested object hoist (real fields only, no name-guessing)
+        let ul = read(
+            "compatible",
+            json!({
+                "id": "abliterated-model",
+                "unlid": {
+                    "name": "Abliterated Model (multimodal)",
+                    "context_length": 262144,
+                    "max_output": 262134,
+                    "supports_tools": true,
+                    "supports_reasoning": true,
+                    "can_disable_reasoning": true,
+                    "pricing": {"input_usd_per_m": 1.03, "output_usd_per_m": 3.09, "cached_input_usd_per_m": 0.103}
+                }
+            }),
+        );
+        assert_eq!(ul.context, Some(262144));
+        assert_eq!(ul.max_output, Some(262134));
+        assert!(ul.thinking);
+        assert!(ul.turns_off());
+        assert_eq!(ul.tools, Some(true));
+        assert!(
+            ul.modalities.is_empty(),
+            "must not fabricate modalities from model name"
+        );
+        assert!((ul.price.unwrap().output - 3.09).abs() < 1e-9);
+
+        // 6. Groq supported_features + non-chat speech output
+        let groq_chat = read(
+            "groq",
+            json!({
+                "id": "qwen/qwen3.8-27b",
+                "context_length": 131072,
+                "max_output_length": 16384,
+                "input_modalities": ["text", "image"],
+                "output_modalities": ["text"],
+                "supported_features": ["tools", "json_mode", "reasoning"]
+            }),
+        );
+        assert!(groq_chat.thinking);
+        assert_eq!(groq_chat.tools, Some(true));
+        assert_eq!(groq_chat.max_output, Some(16384));
+        let groq_tts = read(
+            "groq",
+            json!({
+                "id": "canopylabs/orpheus",
+                "input_modalities": ["text"],
+                "output_modalities": ["speech"]
+            }),
+        );
+        assert_eq!(groq_tts.chat, Some(false));
+
+        // 7. 9Router thinking_levels & VikeyAI max_model_len & SoloRouter pricing_per_million_usd
+        let r9 = read(
+            "9router",
+            json!({
+                "id": "ag/claude-opus-4-6",
+                "thinking_levels": ["none", "low", "medium", "high", "max"]
+            }),
+        );
+        assert_eq!(r9.efforts, vec!["low", "medium", "high", "max"]);
+        assert!(r9.turns_off());
+        let vikey = read("compatible", json!({"id": "v/m", "max_model_len": 500000}));
+        assert_eq!(vikey.context, Some(500000));
+        let solo = read(
+            "compatible",
+            json!({
+                "id": "s/emb",
+                "type": "embedding",
+                "pricing_per_million_usd": {"input": 0.117, "output": 0.0}
+            }),
+        );
+        assert_eq!(solo.chat, Some(false));
+        assert!((solo.price.unwrap().input - 0.117).abs() < 1e-9);
     }
 }

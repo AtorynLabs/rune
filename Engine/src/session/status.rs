@@ -109,7 +109,28 @@ pub fn current(rt: &Runtime, st: &SessionState, settings: &ModelSettings) -> Val
     // that moves makes every request a status change. Empty while none runs,
     // which is told as `none` once the model holds a list ([`changes`]).
     values.push(("background tasks", running_tasks(&st.background.running())));
+    values.push(("sub-agent models", active_sub_agent_models(&config)));
     values
+}
+
+fn active_sub_agent_models(config: &crate::settings::configuration::Configuration) -> String {
+    let list: Vec<String> = config
+        .get("sub_agent.models")
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["enabled"].as_bool() == Some(true))
+        .filter_map(|item| {
+            let p = item["provider"].as_str()?;
+            let id = item["id"].as_str()?;
+            Some(format!("{p}:{id}"))
+        })
+        .collect();
+    if list.is_empty() {
+        "none".to_string()
+    } else {
+        list.join(", ")
+    }
 }
 
 /// `bg_1 (PID 42, started 2026-11-04 09:30:12, log /path); bg_2 (…)`, or

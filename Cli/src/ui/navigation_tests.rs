@@ -391,6 +391,7 @@ fn modified_wheels_equal_three_plain_notches_on_every_scrollable_surface() {
                 active_seconds: 1,
                 model: None,
                 size_bytes: 1,
+                branches: Vec::new(),
             })
             .collect();
         a.input.clear();

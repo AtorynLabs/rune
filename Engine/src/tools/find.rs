@@ -32,18 +32,22 @@ impl Tool for FindFiles {
         ToolDecl {
             name: "find_files".into(),
             description:
-                "Find files by path pattern. Supports wildcards (*, **, ?), character classes ([a-z]), alternatives (a|b), and brace expansions ({a,b}). *.py matches at any depth; src/**/*.py only under src."
+                "Find files by path pattern. Supports wildcards (*, **, ?), character classes ([a-z]), alternatives (a|b), and brace expansions ({a,b}). Always scope large workspaces with a folder prefix when known (e.g. src/**/*.py) so the walk does not spend its entry budget in unrelated trees."
                     .into(),
             parameters: flat_schema(
                 json!({
                     "pattern": {
                         "type": "string",
-                        "description": "Glob pattern from the workspace root, e.g. *.{ts,tsx}, docs/**/*.md, or {package.json,README.md}."
+                        "description": "Glob pattern from the project directory (or an absolute/`~/` path), e.g. *.{ts,tsx}, {package.json,README.md}, src/**/*.py, or docs/{api,guide}/*.md. Bare names without `/` match at any depth; patterns with `/` match from the top folder. Supports `*`, `**`, `?`, `[a-z]`, `{a,b}`, nested `{a,{b,c}}` (max 256 expansions), and `a|b`. Bash extglobs like `!(...)` are treated literally and match nothing."
+                    },
+                    "exclude": {
+                        "type": "string",
+                        "description": "Optional glob pattern of files or folders to exclude (default none — nothing is excluded unless you specify it). Supports `*`, `**`, `?`, `[a-z]`, `{a,b}`, and `a|b`, e.g. `node_modules|target|dist` or `{node_modules,dist}/**`. Excluded directories are pruned before descending so they do not spend entry budget."
                     },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Maximum matches. Default and ceiling: find_files results in <status>."
+                        "description": "Maximum matching file paths to return. Default and ceiling: find_files results in <status>. Use a smaller limit when you only need to check whether matching files exist."
                     }
                 }),
                 &["pattern"],
@@ -69,6 +73,7 @@ impl Tool for FindFiles {
             return Err(crate::Error::Cancelled);
         }
         let raw = field_str(args, "pattern")?;
+        let exclude = super::field_given_str(args, "exclude");
         let max_matches = self.0.config.number("find_files.matches") as usize;
         let limit = field_opt_u64(args, "limit")
             .map(|l| (l as usize).min(max_matches))
@@ -81,29 +86,53 @@ impl Tool for FindFiles {
         // every tool names a path (`Jail::display`): from the workspace root,
         // or whole when it lies outside it.
         let scope = super::Scope::of(ctx.jail, raw)?;
+        let walk_opts = Options::configured(&self.0.config).with_exclude(exclude);
 
         let mut hits: Vec<String> = Vec::new();
         let mut stats = None;
         if !scope.files.is_empty() {
             for file in &scope.files {
-                hits.push(ctx.jail.display(file));
+                let rel = ctx.jail.display(file);
+                let name = file
+                    .file_name()
+                    .map(|n| n.to_string_lossy())
+                    .unwrap_or_default();
+                if walk_opts.exclude.iter().any(|g| {
+                    if g.is_bare_name() {
+                        g.matches(&name)
+                    } else {
+                        g.matches(&rel)
+                    }
+                }) {
+                    continue;
+                }
+                hits.push(rel);
                 if hits.len() >= limit {
                     break;
                 }
             }
         } else if let Some(file) = &scope.file {
-            hits.push(ctx.jail.display(file));
+            let rel = ctx.jail.display(file);
+            let name = file
+                .file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_default();
+            if !walk_opts.exclude.iter().any(|g| {
+                if g.is_bare_name() {
+                    g.matches(&name)
+                } else {
+                    g.matches(&rel)
+                }
+            }) {
+                hits.push(rel);
+            }
         } else {
-            stats = Some(walk::walk(
-                &scope.dir,
-                &Options::configured(&self.0.config),
-                |e| {
-                    if scope.glob.as_ref().is_none_or(|glob| glob.matches(&e.rel)) {
-                        hits.push(ctx.jail.display(&e.path));
-                    }
-                    hits.len() < limit && !ctx.cancelled()
-                },
-            )?);
+            stats = Some(walk::walk(&scope.dir, &walk_opts, |e| {
+                if scope.glob.as_ref().is_none_or(|glob| glob.matches(&e.rel)) {
+                    hits.push(ctx.jail.display(&e.path));
+                }
+                hits.len() < limit && !ctx.cancelled()
+            })?);
         }
 
         let mut out = format!("=== {raw} — {} match(es) ===\n", hits.len());

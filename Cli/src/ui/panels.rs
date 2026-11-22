@@ -22,9 +22,12 @@ pub fn document(app: &App, width: usize) -> super::panel_view::Document {
     let mut doc = match app.panel {
         // Its keys head the panel, where the list cannot scroll them away.
         Panel::Undo | Panel::Redo => return super::undo::document(app, width),
+        Panel::Rewind => return super::rewind::document(app, width),
         Panel::Context => context_document(app, width),
         Panel::Logs => logs_document(app, width),
         Panel::Shells => shells_document(app, width),
+        Panel::SubAgents => sub_agents_document(app, width),
+        Panel::Drafts => drafts_document(app, width),
         Panel::Link => {
             let mut doc = super::panel_view::Document::plain(render(app, width));
             doc.from_top = true;
@@ -46,9 +49,12 @@ pub fn render(app: &App, width: usize) -> Sink {
         Panel::Settings => return super::settings::render(app, width, 32).0,
         Panel::Tasks => out.append(&tasks(app, width)),
         Panel::Undo | Panel::Redo => return super::undo::document(app, width).sink,
+        Panel::Rewind => return super::rewind::document(app, width).sink,
         Panel::Logs => out.append(&logs_document(app, width).sink),
         Panel::Context => out.append(&context_document(app, width).sink),
         Panel::Shells => out.append(&shells_document(app, width).sink),
+        Panel::SubAgents => out.append(&sub_agents_document(app, width).sink),
+        Panel::Drafts => out.append(&drafts_document(app, width).sink),
         Panel::Capabilities => {
             out.append(&title(
                 "CAPABILITIES",
@@ -147,6 +153,7 @@ fn hint(app: &App) -> String {
     match app.panel {
         Panel::Settings => super::settings::hint(app),
         Panel::Undo | Panel::Redo => String::new(),
+        Panel::Rewind => "↑↓/wheel choose · Enter twice within 3s to rewind · Esc close".into(),
         Panel::Logs => {
             "↑↓/wheel choose · Enter details · PgUp/PgDn read open details · /logs all|warn|error · Esc close"
                 .into()
@@ -159,6 +166,16 @@ fn hint(app: &App) -> String {
         // one. See [`key`].
         Panel::Context => "pgup/pgdn or the wheel to scroll · esc close".into(),
         Panel::Link => "Enter open web · C copy destination · Esc close".into(),
+        Panel::SubAgents => {
+            if app.sub_agent_open.is_some() {
+                "↑↓/pgup/pgdn or wheel scroll · esc back to list".into()
+            } else {
+                "↑↓/wheel choose · enter open task & logs · esc close".into()
+            }
+        }
+        Panel::Drafts => {
+            "type below to edit live · pgup/pgdn or wheel to scroll · ctrl+d or esc close".into()
+        }
         Panel::Tasks | Panel::Help | Panel::Capabilities | Panel::None => {
             "esc close · or just carry on typing".into()
         }
@@ -381,34 +398,355 @@ fn separator(width: usize) -> String {
     format!("    {RULE}{}{RESET}", "─".repeat(width.saturating_sub(6)))
 }
 
+fn sub_agents_document(app: &App, width: usize) -> super::panel_view::Document {
+    use super::ansi::ADDED;
+    let mut doc = super::panel_view::Document::reader();
+    if let Some(open_id) = app.sub_agent_open.as_deref() {
+        if let Some(sa) = app.sub_agents.iter().find(|a| a.id == open_id) {
+            let mut out = title(
+                &format!("SUB-AGENT · {}", sa.name),
+                &format!("{} · {} · {}", sa.model, sa.mode, sa.status),
+                width,
+            );
+            let now_ms = runeengine::store::now_ms();
+            let elapsed_s =
+                ((sa.finished_at.unwrap_or(now_ms) - sa.started_at).max(0) / 1000) as u64;
+            let cost_str = sa
+                .cost_micros
+                .map(|m| format!(" · ${:.4}", m as f64 / 1_000_000.0))
+                .unwrap_or_default();
+            out.push(row(
+                "usage",
+                format!(
+                    "{TEXT}in {} · out {} · cache {}{} · {} · step {}{}{RESET}",
+                    super::draw::thousands(sa.tok_in),
+                    super::draw::thousands(sa.tok_out),
+                    super::draw::thousands(sa.cache_in),
+                    cost_str,
+                    super::draw::format_duration(elapsed_s),
+                    sa.step,
+                    sa.step_warning
+                        .map_or_else(String::new, |w| format!(" (warn {w})")),
+                ),
+            ));
+            if !sa.files_modified.is_empty() {
+                out.push(row(
+                    "files",
+                    format!("{TEXT}{}{RESET}", sa.files_modified.join(", ")),
+                ));
+            }
+            out.push(row(
+                "scope",
+                format!(
+                    "{MUTED}{}{RESET}",
+                    sa.path.as_deref().unwrap_or("entire workspace")
+                ),
+            ));
+            if let Some(perm) = &sa.pending_permission {
+                out.push(row(
+                    "approval",
+                    format!(
+                        "{WARN}{} ({}) — {} — {}{RESET}",
+                        perm.req_id, perm.tool, perm.preview, perm.reason
+                    ),
+                ));
+            }
+            if let Some(err) = &sa.error {
+                out.push(row("error", format!("{WARN}{err}{RESET}")));
+            }
+            out.push(String::new());
+            doc.append_sink("header", out);
+
+            let mut task_sink = super::draw::Sink::default();
+            heading_into(
+                &mut task_sink,
+                "  ",
+                "ASSIGNED TASK",
+                width.saturating_sub(4),
+            );
+            let md_w = width.saturating_sub(4).max(16);
+            let task_md = super::markdown::render_response(&sa.task, md_w);
+            for line in task_md.lines {
+                task_sink.push(if line.is_empty() {
+                    String::new()
+                } else {
+                    format!("  {line}")
+                });
+            }
+            task_sink.push(String::new());
+            doc.append_sink("task", task_sink);
+
+            if !sa.tasks.is_empty() {
+                let mut plan_sink = super::draw::Sink::default();
+                heading_into(&mut plan_sink, "  ", "WORKER PLAN", width.saturating_sub(4));
+                for item in &sa.tasks {
+                    let v = serde_json::json!({ "text": item.text, "status": item.status });
+                    for line in task_lines(&v, width.saturating_sub(4)) {
+                        plan_sink.push(format!("  {line}"));
+                    }
+                }
+                plan_sink.push(String::new());
+                doc.append_sink("plan", plan_sink);
+            }
+
+            if let Some(sum) = &sa.summary {
+                let mut sum_sink = super::draw::Sink::default();
+                heading_into(&mut sum_sink, "  ", "REPORT", width.saturating_sub(4));
+                let sum_md = super::markdown::render_response(sum, md_w);
+                for line in sum_md.lines {
+                    sum_sink.push(if line.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  {line}")
+                    });
+                }
+                sum_sink.push(String::new());
+                doc.append_sink("summary", sum_sink);
+            }
+
+            let mut logs_sink = super::draw::Sink::default();
+            heading_into(&mut logs_sink, "  ", "WORKER LOGS", width.saturating_sub(4));
+            match std::fs::read_to_string(&sa.log_path) {
+                Ok(raw_logs) if raw_logs.trim().is_empty() => {
+                    logs_sink.push(format!("  {MUTED}(no log lines written yet){RESET}"));
+                }
+                Ok(raw_logs) => {
+                    let lines: Vec<&str> = raw_logs.lines().collect();
+                    let start = lines.len().saturating_sub(80);
+                    for line in &lines[start..] {
+                        logs_sink.extend(paragraph(line, MUTED, 2, width));
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    logs_sink.push(format!("  {MUTED}(no log lines written yet){RESET}"));
+                }
+                Err(err) => {
+                    logs_sink.push(format!("  {WARN}(could not read worker log: {err}){RESET}"));
+                }
+            }
+            doc.append_sink("logs", logs_sink);
+            return doc;
+        }
+    }
+
+    doc.centre = true;
+    let mut out = title(
+        "SUB-AGENTS",
+        "delegated workers in this session, newest first",
+        width,
+    );
+    if app.sub_agents.is_empty() {
+        out.push(format!(
+            "  {MUTED}No sub-agents have been spawned in this session yet.{RESET}"
+        ));
+        doc.append_sink("empty", out);
+        return doc;
+    }
+
+    let running = app
+        .sub_agents
+        .iter()
+        .filter(|a| a.status == "running")
+        .count();
+    let waiting = app
+        .sub_agents
+        .iter()
+        .filter(|a| a.status == "waiting_permission")
+        .count();
+    let done = app.sub_agents.iter().filter(|a| a.status == "done").count();
+    let errors = app
+        .sub_agents
+        .iter()
+        .filter(|a| matches!(a.status.as_str(), "error" | "stopped"))
+        .count();
+    out.push(row(
+        "workers",
+        format!(
+            "{ADDED}{running} running{RESET} {FAINT}·{RESET} {WARN}{waiting} approval{RESET} {FAINT}·{RESET} {TEXT}{done} done{RESET} {FAINT}·{RESET} {MUTED}{errors} stopped/err{RESET}"
+        ),
+    ));
+    out.push(String::new());
+    doc.append_sink("header", out);
+
+    let selected = app.panel_row.min(app.sub_agents.len() - 1);
+    let now_ms = runeengine::store::now_ms();
+    for (i, sa) in app.sub_agents.iter().enumerate() {
+        let is_sel = i == selected;
+        let mark = if is_sel {
+            format!("{ACCENT}›{RESET}")
+        } else {
+            " ".to_string()
+        };
+        let status_ink = match sa.status.as_str() {
+            "running" => ADDED,
+            "waiting_permission" | "error" => WARN,
+            _ => MUTED,
+        };
+        let elapsed_s = ((sa.finished_at.unwrap_or(now_ms) - sa.started_at).max(0) / 1000) as u64;
+        let line1 = format!(
+            "  {mark} {TEXT}{}{} {FAINT}·{RESET} {MUTED}{}{RESET} {FAINT}·{RESET} {MUTED}{}{RESET} {FAINT}·{RESET} {status_ink}{}{RESET}",
+            sa.name,
+            ansi::RESET,
+            sa.model,
+            sa.mode,
+            sa.status
+        );
+        let cost_str = sa
+            .cost_micros
+            .map(|m| format!(" · ${:.4}", m as f64 / 1_000_000.0))
+            .unwrap_or_default();
+        let line2 = format!(
+            "      {FAINT}in {} · out {} · cache {}{} · {} · step {}{RESET}",
+            super::draw::thousands(sa.tok_in),
+            super::draw::thousands(sa.tok_out),
+            super::draw::thousands(sa.cache_in),
+            cost_str,
+            super::draw::format_duration(elapsed_s),
+            sa.step
+        );
+        let range = doc.append_at(
+            format!("sa:{}", sa.id),
+            vec![line1, line2, String::new()],
+            |line_idx| {
+                if line_idx < 2 {
+                    super::draw::Hit::SubAgent(i)
+                } else {
+                    super::draw::Hit::None
+                }
+            },
+        );
+        if is_sel {
+            doc.focus = Some(range.start..range.start + 2);
+        }
+    }
+    doc
+}
+
+fn drafts_document(app: &App, width: usize) -> super::panel_view::Document {
+    let mut doc = super::panel_view::Document::reader();
+    let mut out = title(
+        "DRAFT",
+        "full unsent composition and cross-process drafts — keep typing below",
+        width,
+    );
+    let chars = app.input.chars().count();
+    let lines_count = if app.input.is_empty() {
+        0
+    } else {
+        app.input.lines().count().max(1)
+    };
+    let synced_count = app
+        .composition
+        .draft
+        .as_ref()
+        .map_or(0, |d| d.history.len());
+    out.push(row(
+        "composer",
+        format!(
+            "{TEXT}{chars} char(s) · {lines_count} line(s) · {} attachment(s){RESET}",
+            app.attached.len()
+        ),
+    ));
+    if let Some(draft) = app.composition.draft.as_ref() {
+        out.push(row(
+            "sync",
+            format!("{MUTED}realtime cross-process ({synced_count} saved entry/entries){RESET}"),
+        ));
+        let _ = draft;
+    } else if app.session.is_some() {
+        out.push(row(
+            "sync",
+            format!("{MUTED}session composer · live mirror{RESET}"),
+        ));
+    }
+    out.push(String::new());
+    doc.append_sink("header", std::mem::take(&mut out));
+
+    if !app.attached.is_empty() {
+        let mut att = super::draw::Sink::default();
+        heading_into(&mut att, "  ", "ATTACHMENTS", width.saturating_sub(4));
+        for (i, item) in app.attached.iter().enumerate() {
+            let size_label = crate::ui::picker::format_session_size(item.size);
+            att.push(format!(
+                "  {ACCENT}{}.{} {TEXT}{}{RESET} {MUTED}({size_label}){RESET}",
+                i + 1,
+                ansi::RESET,
+                ansi::plain(&item.path)
+            ));
+        }
+        att.push(String::new());
+        doc.append_sink("attachments", att);
+    }
+
+    let mut body = super::draw::Sink::default();
+    heading_into(
+        &mut body,
+        "  ",
+        &format!("CURRENT INPUT · {chars} CHAR"),
+        width.saturating_sub(4),
+    );
+    if app.input.is_empty() {
+        body.push(format!(
+            "  {MUTED}(composer is empty — type below to compose){RESET}"
+        ));
+    } else {
+        body.extend(paragraph(&app.input, TEXT, 2, width));
+    }
+    body.push(String::new());
+    doc.append_sink("input", body);
+
+    doc
+}
+
 fn help(app: &App, width: usize) -> Sink {
+    let cfg = super::runtime_configuration().snapshot();
+    let sc = |id: &str| super::shortcuts::active_chord(id, &cfg).to_lowercase();
     let mut out = title("KEYS", "everything this screen answers to", width);
     for (key, what) in [
-        ("ctrl+o", "the session panel: context, cache, spend"),
-        ("ctrl+r", "open every folded step and every thought"),
-        ("ctrl+g", "settings — model, sampling, providers"),
-        ("ctrl+t", "the agent's plan"),
         (
-            "/undo",
+            sc("toggle_sidebar"),
+            "the session panel: context, cache, spend",
+        ),
+        (
+            sc("toggle_steps"),
+            "open every folded step and every thought",
+        ),
+        (sc("open_settings"), "settings — model, sampling, providers"),
+        (sc("toggle_tasks"), "the agent's plan"),
+        (sc("toggle_drafts"), "full unsent draft and attachments"),
+        (
+            "/undo".to_string(),
             "put a file back the way it was before this session",
         ),
-        ("/redo", "put back what an undo of a file replaced"),
-        ("ctrl+l", "repaint the whole screen"),
-        ("alt+t", "cycle thinking: off → provider effort levels"),
-        ("tab", "permission mode: Ask → Auto → Full"),
         (
-            "ctrl+c",
+            "/redo".to_string(),
+            "put back what an undo of a file replaced",
+        ),
+        (sc("redraw_screen"), "repaint the whole screen"),
+        (
+            sc("cycle_thinking"),
+            "cycle thinking: off → provider effort levels",
+        ),
+        (sc("cycle_mode"), "permission mode: Ask → Auto → Full"),
+        (
+            "ctrl+c".to_string(),
             "twice to leave · never stops a running turn on first press",
         ),
-        ("esc", "twice to stop AI · close a panel when idle"),
-        ("↑ ↓", "walk the command list, or a panel's rows"),
-        ("← → enter", "answer a permission question"),
         (
-            "pgup/pgdn",
+            "esc".to_string(),
+            "twice to stop AI · close a panel when idle",
+        ),
+        (
+            "↑ ↓".to_string(),
+            "walk the command list, or a panel's rows",
+        ),
+        ("← → enter".to_string(), "answer a permission question"),
+        (
+            "pgup/pgdn".to_string(),
             "composer history; ↑/↓ move rows then history at ends",
         ),
-        ("ctrl+↓", "jump to the latest row of the chat"),
-        ("ctrl/alt+wheel", "scroll the chat 3× as far"),
+        (sc("jump_latest"), "jump to the latest row of the chat"),
+        ("ctrl/alt+wheel".to_string(), "scroll the chat 3× as far"),
     ] {
         out.push(format!(
             "  {ACCENT}{key:<14}{} {MUTED}{what}{}",
@@ -422,9 +760,14 @@ fn help(app: &App, width: usize) -> Sink {
         "one canonical key per action · temporary history is field-local",
         width,
     ));
-    for (key, _, action) in super::editing::BINDINGS {
+    for (default_key, _, action) in super::editing::BINDINGS {
+        let shown = super::shortcuts::ALL
+            .iter()
+            .find(|d| matches!(d.kind, super::shortcuts::Kind::Editing(a) if a == *action))
+            .map(|d| super::shortcuts::active_chord(d.id, &cfg))
+            .unwrap_or_else(|| (*default_key).to_string());
         out.push(format!(
-            "  {ACCENT}{key:<18}{} {MUTED}{}{}",
+            "  {ACCENT}{shown:<18}{} {MUTED}{}{}",
             ansi::RESET,
             action.description(),
             ansi::RESET
@@ -1220,8 +1563,11 @@ pub fn click_shell(app: &mut App, index: usize, d: &mut Driver) {
 }
 
 pub fn wheel(app: &mut App, up: bool, multiplier: usize, d: &mut Driver) {
-    if matches!(app.panel, Panel::Logs | Panel::Shells)
+    if (app.panel == Panel::Logs && app.log_open.is_none())
+        || (app.panel == Panel::Shells && app.shell_open.is_none())
+        || (app.panel == Panel::SubAgents && app.sub_agent_open.is_none())
         || (matches!(app.panel, Panel::Undo | Panel::Redo) && app.undo_diff.is_none())
+        || app.panel == Panel::Rewind
     {
         for _ in 0..multiplier {
             key(app, if up { &Key::Up } else { &Key::Down }, d);
@@ -1230,6 +1576,22 @@ pub fn wheel(app: &mut App, up: bool, multiplier: usize, d: &mut Driver) {
         let rows = super::runtime_configuration().number("ui.scroll_lines") as usize;
         app.panel_view
             .scroll_by(up, rows.saturating_mul(multiplier));
+    }
+}
+
+pub fn click_sub_agent(app: &mut App, index: usize) {
+    if app.panel != Panel::SubAgents || app.sub_agents.is_empty() {
+        return;
+    }
+    let idx = index.min(app.sub_agents.len().saturating_sub(1));
+    if app.panel_row == idx {
+        if let Some(sa) = app.sub_agents.get(idx) {
+            app.sub_agent_open = Some(sa.id.clone());
+            app.panel_view.reset();
+        }
+    } else {
+        app.panel_row = idx;
+        app.panel_view.reveal();
     }
 }
 
@@ -1260,15 +1622,108 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
     if matches!(app.panel, Panel::Undo | Panel::Redo) {
         return super::undo::key(app, key, d);
     }
+    if app.panel == Panel::Rewind {
+        return super::rewind::key(app, key, d);
+    }
+    if app.panel == Panel::SubAgents {
+        if app.sub_agent_open.is_some() {
+            match key {
+                Key::Up => {
+                    app.panel_view.scroll_by(true, 1);
+                    return true;
+                }
+                Key::Down => {
+                    app.panel_view.scroll_by(false, 1);
+                    return true;
+                }
+                Key::PageUp => {
+                    let page = app.panel_view.page();
+                    app.panel_view.scroll_by(true, page);
+                    return true;
+                }
+                Key::PageDown => {
+                    let page = app.panel_view.page();
+                    app.panel_view.scroll_by(false, page);
+                    return true;
+                }
+                Key::Home => {
+                    app.panel_view.scroll_by(true, usize::MAX / 2);
+                    return true;
+                }
+                Key::End => {
+                    app.panel_view.scroll_by(false, usize::MAX / 2);
+                    return true;
+                }
+                Key::Enter => {
+                    app.sub_agent_open = None;
+                    app.panel_view.reset();
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        let rows = app.sub_agents.len();
+        let at = app.panel_row.min(rows.saturating_sub(1));
+        let to = match key {
+            Key::Up => Some(at.saturating_sub(1)),
+            Key::Down => Some((at + 1).min(rows.saturating_sub(1))),
+            Key::PageUp => Some(at.saturating_sub(5)),
+            Key::PageDown => Some((at + 5).min(rows.saturating_sub(1))),
+            Key::Home => Some(0),
+            Key::End => Some(rows.saturating_sub(1)),
+            Key::Enter => {
+                if let Some(sa) = app.sub_agents.get(at) {
+                    app.sub_agent_open = Some(sa.id.clone());
+                    app.panel_view.reset();
+                }
+                return true;
+            }
+            _ => None,
+        };
+        if let Some(to) = to {
+            app.panel_row = to;
+            app.panel_view.reveal();
+            return true;
+        }
+    }
     if app.panel == Panel::Shells {
         let entries = shell_entries(app);
         let rows = entries.len();
-        if app.shell_open.is_some() && matches!(key, Key::PageUp | Key::PageDown) {
-            let page = app.panel_view.page();
-            app.panel_view.scroll_by(*key == Key::PageUp, page);
-            return true;
+        if app.shell_open.is_some() {
+            if matches!(key, Key::PageUp | Key::PageDown) {
+                let page = app.panel_view.page();
+                app.panel_view.scroll_by(*key == Key::PageUp, page);
+                return true;
+            }
+            if rows <= 1 {
+                match key {
+                    Key::Up => {
+                        app.panel_view.scroll_by(true, 1);
+                        return true;
+                    }
+                    Key::Down => {
+                        app.panel_view.scroll_by(false, 1);
+                        return true;
+                    }
+                    Key::Home => {
+                        app.panel_view.scroll_by(true, usize::MAX);
+                        return true;
+                    }
+                    Key::End => {
+                        app.panel_view.scroll_by(false, usize::MAX);
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
         }
         let at = app.panel_row.min(rows.saturating_sub(1));
+        if app.shell_open.is_some()
+            && ((*key == Key::Up && at == 0) || (*key == Key::Down && at + 1 >= rows))
+        {
+            app.panel_view.scroll_by(*key == Key::Up, 1);
+            return true;
+        }
         let to = match key {
             Key::Up => Some(at.saturating_sub(1)),
             Key::Down => Some((at + 1).min(rows.saturating_sub(1))),
@@ -1338,6 +1793,7 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
         app.panel,
         Panel::Context | Panel::Help | Panel::Tasks | Panel::Capabilities | Panel::Link
     );
+    let page_only_reader = app.panel == Panel::Drafts;
     match key {
         Key::Enter
             if reader
@@ -1355,12 +1811,12 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
             app.panel_view.scroll_by(false, 1);
             true
         }
-        Key::PageUp if reader => {
+        Key::PageUp if reader || page_only_reader => {
             let rows = app.panel_view.page();
             app.panel_view.scroll_by(true, rows);
             true
         }
-        Key::PageDown if reader => {
+        Key::PageDown if reader || page_only_reader => {
             let rows = app.panel_view.page();
             app.panel_view.scroll_by(false, rows);
             true
@@ -1932,5 +2388,69 @@ mod tests {
         // Second Enter closes it again
         assert!(key(&mut app, &Key::Enter, &mut d));
         assert!(app.shell_open.is_none());
+    }
+
+    #[test]
+    fn shells_single_long_open_output_scrolls_with_wheel_and_arrows() {
+        let mut d = super::super::test_driver("shells-single-scroll");
+        let mut app = configured();
+        app.panel = Panel::Shells;
+        let long_tail = (1..=60)
+            .map(|i| format!("output line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.shells_detail = vec![json!({
+            "task_id": "bg_only",
+            "pid": 1234,
+            "command": "echo long",
+            "out_file": "/tmp/bg_only.txt",
+            "started_at": 1000,
+            "finished_at": null,
+            "status": "running",
+            "exit_code": null,
+            "tail": long_tail,
+            "shell": "Bash",
+            "prompt": "$"
+        })];
+        app.shell_open = Some("bg_only".into());
+        let doc = document(&app, 80);
+        let initial_top = app.panel_view.top(Panel::Shells, &doc, 80, 18);
+        assert_eq!(initial_top, 0);
+
+        // Wheel down and Down arrow must scroll down through the long open output
+        wheel(&mut app, false, 3, &mut d);
+        let after_wheel = app.panel_view.top(Panel::Shells, &doc, 80, 18);
+        assert!(
+            after_wheel > 0,
+            "wheel down must advance viewport top: {after_wheel}"
+        );
+
+        assert!(key(&mut app, &Key::Down, &mut d));
+        let after_down = app.panel_view.top(Panel::Shells, &doc, 80, 18);
+        assert!(
+            after_down > after_wheel,
+            "Down arrow must scroll further: {after_down}"
+        );
+
+        assert!(key(&mut app, &Key::End, &mut d));
+        let at_end = app.panel_view.top(Panel::Shells, &doc, 80, 18);
+        assert!(at_end > after_down, "End key must reach bottom: {at_end}");
+    }
+
+    #[test]
+    fn drafts_panel_shows_current_input_char_count_and_no_synced_section() {
+        let mut app = configured();
+        app.panel = Panel::Drafts;
+        app.input = "hello rune".into();
+        let doc = document(&app, 80);
+        let rendered: String = doc
+            .sink
+            .lines
+            .iter()
+            .map(|l| ansi::plain(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("CURRENT INPUT · 10 CHAR"), "{rendered}");
+        assert!(!rendered.contains("SYNCED WORKSPACE DRAFT"), "{rendered}");
     }
 }

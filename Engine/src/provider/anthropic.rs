@@ -38,7 +38,7 @@ use super::assembly::Assembly;
 use super::{Chunk, Message, Request};
 use crate::error::{Error, Result};
 use crate::media;
-use crate::settings::providers::{ModelInfo, ProviderConfig};
+use crate::settings::providers::{normalize_thinking_format, ModelInfo, ProviderConfig};
 use crate::store::sessions::Role;
 
 /// The floor Anthropic requires of a thinking budget.
@@ -79,8 +79,14 @@ pub(crate) fn body(req: &Request, cfg: &ProviderConfig) -> Value {
         Some(controls) => controls.thinks(),
         None if cfg.api_kind() == "9router" => false,
         None => {
+            // A model whose reasoning nobody published (an id added by hand,
+            // or a gateway whose `/models` returns ids alone) is not a model
+            // that cannot think: only a catalogue saying so is
+            // (`reasoning_support() == Some(false)`, which this leaves out).
+            // Without that distinction a Claude-compatible endpoint added by
+            // hand could never be asked to think at all (owner, 2026-11-16).
             (s.thinking || model.is_some_and(|m| m.thinking_required))
-                && model.is_none_or(|m| m.thinking)
+                && model.is_none_or(|m| m.thinking || m.reasoning_support().is_none())
         }
     };
     if !s.is_suppressed(cfg, "temperature") {
@@ -102,24 +108,37 @@ pub(crate) fn body(req: &Request, cfg: &ProviderConfig) -> Value {
             body.insert("output_config".into(), json!({ "effort": effort }));
         }
     } else if thinking && cfg.api_kind() != "9router" {
-        if model.is_some_and(|m| m.thinking_modes.iter().any(|mode| mode == "adaptive")) {
+        // The level the person chose, where one is stored. A model that
+        // published a list is held to it; a model that published none — a
+        // custom endpoint, a row with an id alone — is not refused, because
+        // silence is not a refusal (owner, 2026-11-16).
+        let has_custom = model.is_some_and(ModelInfo::has_custom_reasoning);
+        let level = s.effort.as_deref().filter(|level| {
+            has_custom
+                || model
+                    .is_none_or(|m| m.efforts.is_empty() || m.efforts.iter().any(|l| l == level))
+        });
+        let numeric = level.and_then(|level| level.parse::<u64>().ok());
+        let format = normalize_thinking_format(model.and_then(|m| m.thinking_format.as_deref()));
+        let custom = cfg.api_kind() == "compatible" || has_custom;
+        let adaptive = model
+            .is_some_and(|m| m.thinking_modes.iter().any(|mode| mode == "adaptive"))
+            || format == Some("thinking_object")
+            || (format == Some("reasoning_effort") && level.is_some())
+            || (custom && format.is_none() && level.is_some_and(|_| numeric.is_none()));
+        if adaptive {
             body.insert("thinking".into(), json!({"type":"adaptive"}));
-            if let Some(effort) = s
-                .effort
-                .as_ref()
-                .filter(|e| model.is_some_and(|m| m.efforts.contains(e)))
-            {
+            // A level word travels as the effort; one the catalogue listed
+            // travels too, numeric or not, exactly as it did before — that is
+            // the model naming its own control.
+            let listed = |level: &str| model.is_some_and(|m| m.efforts.iter().any(|l| l == level));
+            if let Some(effort) = level.filter(|level| numeric.is_none() || listed(level)) {
                 body.insert("output_config".into(), json!({"effort":effort}));
             }
         } else {
             // No budget-bound discovery API is available; documented manual-thinking
             // minimum as of 2026-09-14. The checked shaping boundary rejects smaller outputs.
-            let raw = s
-                .effort
-                .as_ref()
-                .and_then(|e| e.parse::<u64>().ok())
-                .unwrap_or(max_tokens / 2)
-                .max(MIN_THINKING_BUDGET);
+            let raw = numeric.unwrap_or(max_tokens / 2).max(MIN_THINKING_BUDGET);
             let budget = raw.min(max_tokens.saturating_sub(1));
             body.insert(
                 "thinking".into(),

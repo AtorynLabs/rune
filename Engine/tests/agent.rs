@@ -893,6 +893,7 @@ fn a_session_whose_context_predates_fingerprints_is_told_once_and_then_tracked()
         id: 7,
         session: h.session,
         project: None,
+        branch: None,
     });
     h.engine = next;
     h.events = events;
@@ -2353,6 +2354,7 @@ fn the_mode_survives_closing_and_resuming_the_session() {
         id: 35,
         session: h.session,
         project: None,
+        branch: None,
     });
     let ack = wait_for_ack(&h.events, 35);
     assert_eq!(ack["mode"], json!("auto"));
@@ -2378,6 +2380,7 @@ fn resuming_a_session_from_a_different_project_is_refused() {
         id: 38,
         session: h.session,
         project: Some("/some/other/mismatched/project/path".into()),
+        branch: None,
     });
     let (ok, err) = wait_for_ack_result(&h.events, 38);
     assert!(!ok, "resuming from another project must fail");
@@ -2391,6 +2394,7 @@ fn resuming_a_session_from_a_different_project_is_refused() {
         id: 39,
         session: h.session,
         project: Some(h.project.to_string_lossy().to_string()),
+        branch: None,
     });
     let (ok2, _) = wait_for_ack_result(&h.events, 39);
     assert!(ok2, "resuming within same project must succeed");
@@ -6069,7 +6073,7 @@ fn instruction_ownership_survives_tool_execution_and_both_wire_dialects() {
         "owned\n"
     );
     let sent = provider.last_sent().unwrap();
-    assert_eq!(sent.request.tools.len(), 14);
+    assert_eq!(sent.request.tools.len(), 20);
     let registry = runeengine::tools::Registry::default();
     for declaration in &sent.request.tools {
         let action = &declaration.parameters["properties"]["action"];
@@ -6096,7 +6100,7 @@ fn instruction_ownership_survives_tool_execution_and_both_wire_dialects() {
         let payload = wire.to_string();
         assert_eq!(
             payload.matches(runeengine::tools::ACTION_DESC).count(),
-            14,
+            20,
             "{payload}"
         );
         assert_eq!(payload.matches("Every call starts with action").count(), 0);
@@ -6606,6 +6610,7 @@ fn classifier_snapshot_pins_content_missing_and_failed_reload_until_explicit_rel
         id: 7,
         session: h.session,
         project: None,
+        branch: None,
     });
     h.engine = next;
     h.events = events;
@@ -7131,6 +7136,7 @@ fn question_form_survives_classifier_failure_and_rejects_invalid_replies() {
             id: 5,
             session: h.session,
             project: None,
+            branch: None,
         });
         h.engine.handle(Command::SessionMode {
             id: 6,
@@ -9822,6 +9828,7 @@ fn configure_model_while_turn_runs_never_deadlocks_and_cancel_stops_instantly() 
         id: 753,
         session: h.session,
         project: None,
+        branch: None,
     });
     let ack_resume = wait_for_ack(&h.events, 753);
     assert_eq!(ack_resume["session"], json!(h.session));
@@ -10778,6 +10785,7 @@ fn background_completion_after_cancel_wakes_the_still_active_session() {
         id: 940,
         session: h.session,
         project: None,
+        branch: None,
     });
     wait_for_ack(&h.events, 940);
     assert!(
@@ -10921,6 +10929,7 @@ fn active_turn_compacts_old_complete_groups_without_replaying_tools() {
         id: 808,
         session: h.session,
         project: None,
+        branch: None,
     });
     wait_for_ack(&events, 808);
     h.engine = engine;
@@ -15033,11 +15042,7 @@ fn a_model_deleted_added_again_or_added_by_hand_can_have_its_thinking_configured
         .find(|k| k["key"] == "effort")
         .cloned()
         .unwrap();
-    assert_eq!(
-        effort["choices"],
-        json!(["off", "default", "low", "max"]),
-        "{effort}"
-    );
+    assert_eq!(effort["choices"], json!(["off", "low", "max"]), "{effort}");
 }
 
 #[test]
@@ -16848,4 +16853,180 @@ fn an_image_reaches_a_catalogue_that_names_vision_only_as_a_parameter_over_a_rea
         "the request must include the inline base64 image data: {}",
         bodies[0]
     );
+}
+
+#[test]
+fn sub_agent_obeys_tool_truncation_limits() {
+    use std::sync::Mutex;
+
+    struct SubAgentMock {
+        seen_sub_tool_results: Mutex<Vec<String>>,
+        main_step: Mutex<usize>,
+        sub_step: Mutex<usize>,
+    }
+
+    impl Provider for SubAgentMock {
+        fn name(&self) -> &str {
+            "mock"
+        }
+        fn stream(
+            &self,
+            request: &Request,
+            sink: &mut dyn FnMut(Chunk) -> Flow,
+        ) -> runeengine::Result<()> {
+            if matches!(request.control.role, Some("title" | "sanitizer")) {
+                let _ = sink(Chunk::Text("ok".into()));
+                return Ok(());
+            }
+            let is_sub = request.control.role == Some("sub_agent");
+            if is_sub {
+                let mut step = self.sub_step.lock().unwrap();
+                *step += 1;
+                if *step == 1 {
+                    let _ = sink(Chunk::ToolCall {
+                        id: "sa_r1".into(),
+                        name: "inspect_file".into(),
+                        args: json!({ "action": "read big file", "path": "big.txt" }),
+                    });
+                } else {
+                    for msg in &request.messages {
+                        if msg.tool_name.as_deref() == Some("inspect_file") {
+                            self.seen_sub_tool_results
+                                .lock()
+                                .unwrap()
+                                .push(msg.content.clone());
+                        }
+                    }
+                    let _ = sink(Chunk::Text("verified truncation".into()));
+                }
+            } else {
+                let mut step = self.main_step.lock().unwrap();
+                *step += 1;
+                if *step == 1 {
+                    let _ = sink(Chunk::ToolCall {
+                        id: "m1".into(),
+                        name: "spawn_sub_agent".into(),
+                        args: json!({
+                            "action": "spawn reader",
+                            "agents": [{
+                                "name": "reader",
+                                "model": "mock:sa-model",
+                                "mode": "read_only",
+                                "task": "read big.txt"
+                            }]
+                        }),
+                    });
+                } else {
+                    let _ = sink(Chunk::Text("spawned".into()));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let base = temp("sub_agent_truncation");
+    let project = base.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let big_text = (1..=60)
+        .map(|i| format!("line number {i} with enough padding text to exceed 150 chars"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(project.join("big.txt"), &big_text).unwrap();
+
+    let data_dir = base.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let mut pcfg = runeengine::settings::providers::preset("compatible")
+        .unwrap()
+        .build("");
+    pcfg.name = "mock".into();
+    pcfg.base_url = "http://127.0.0.1:9".into();
+    pcfg.secret = None;
+    pcfg.models = vec![
+        runeengine::settings::manage::catalogue_entry_for_test(&json!({
+            "id": "sa-model"
+        }))
+        .unwrap(),
+    ];
+    configure_providers(&data_dir, json!({ "list": [pcfg] }));
+    runeengine::settings::configuration::Configuration::edit(
+        &data_dir,
+        Some("inspect_file.max_output_chars"),
+        Some(json!(150)),
+        false,
+        None,
+    )
+    .unwrap();
+    runeengine::settings::configuration::Configuration::edit(
+        &data_dir,
+        Some("sub_agent.models"),
+        Some(json!([{ "provider": "mock", "id": "sa-model", "enabled": true }])),
+        false,
+        None,
+    )
+    .unwrap();
+
+    runeengine::settings::configuration::Configuration::edit(
+        &data_dir,
+        Some("sanitizer.enabled"),
+        Some(json!(false)),
+        false,
+        None,
+    )
+    .unwrap();
+    let provider = Arc::new(SubAgentMock {
+        seen_sub_tool_results: Mutex::new(Vec::new()),
+        main_step: Mutex::new(0),
+        sub_step: Mutex::new(0),
+    });
+    let cfg = Config::at(
+        base.join("rune.db"),
+        data_dir,
+        Arc::clone(&provider) as Arc<dyn Provider>,
+    )
+    .unwrap();
+    let (mut engine, events) = Engine::start(cfg).unwrap();
+    let session = engine.open(project.to_str().unwrap()).unwrap().id();
+    engine.handle(Command::Prompt {
+        id: 1,
+        session,
+        text: "spawn reader".into(),
+        attach: Vec::new(),
+    });
+    let mut done_main = false;
+    let mut sub_finished = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline && !(done_main && sub_finished) {
+        if let Ok(ev) = events.recv_timeout(std::time::Duration::from_millis(200)) {
+            match ev {
+                Event::PermissionRequest { req, .. } => {
+                    engine.handle(Command::PermissionReply {
+                        id: 2,
+                        req,
+                        decision: Decision::AllowOnce,
+                    });
+                }
+                Event::Error { message, .. } => panic!("unexpected engine error: {message}"),
+                Event::Done { .. } => done_main = true,
+                Event::SubAgents { agents, .. } if agents.iter().any(|a| a.status == "done") => {
+                    sub_finished = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        done_main && sub_finished,
+        "done_main={done_main} sub_finished={sub_finished}"
+    );
+    let results = provider.seen_sub_tool_results.lock().unwrap().clone();
+    assert!(
+        !results.is_empty(),
+        "sub-agent should have received tool_result"
+    );
+    assert!(
+        results[0].contains("output limit 150 characters"),
+        "sub-agent inspect_file must obey max_output_chars=150: {}",
+        results[0]
+    );
+    let _ = std::fs::remove_dir_all(&base);
 }

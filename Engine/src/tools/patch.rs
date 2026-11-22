@@ -30,15 +30,15 @@ impl Tool for PatchFile {
                 json!({
                     "path": {
                         "type": "string",
-                        "description": "The file to patch."
+                        "description": "Exact path to the existing file to modify (workspace-relative, absolute, `~/...`, or `@memory/...`). Verify the path and read the target lines with `inspect_file` first."
                     },
                     "old_str": {
                         "type": "string",
-                        "description": "The exact text to replace, spaces and line breaks included (excluding the line-number prefix shown by inspect_file). Copy it from the most recent read or patch in this turn, since text recalled from memory rarely matches exactly, and include enough surrounding lines for it to appear exactly once."
+                        "description": "Exact verbatim snippet to replace, preserving every space, tab, indentation level, and newline (never include the `line|` number prefix printed by `inspect_file`). Copy directly from your most recent `inspect_file` or `patch_file` in this turn and include enough surrounding context lines so `old_str` appears **exactly once** in the file; zero or multiple matches are rejected."
                     },
                     "new_str": {
                         "type": "string",
-                        "description": "The text that replaces it. An empty string deletes old_str."
+                        "description": "Exact replacement text that substitutes `old_str` in full. Pass an empty string `\"\"` to delete `old_str` cleanly."
                     }
                 }),
                 &["path", "old_str", "new_str"],

@@ -598,6 +598,14 @@ fn table(rows: &[String], width: usize, prose: ansi::Ink) -> super::draw::Sink {
         }
         if n == 0 {
             out.chrome(edge("├", "┼", "┤"), super::draw::Hit::None);
+        } else if n + 1 < body.len() {
+            // Separate data rows with one clean blank row inside the columns so
+            // multi-line cells never visually merge into the next row.
+            let mut spacer = format!("  {RULE}│{}", ansi::RESET);
+            for w in &widths {
+                spacer.push_str(&format!(" {} {RULE}│{}", " ".repeat(*w), ansi::RESET));
+            }
+            out.chrome(ansi::truncate(&spacer, width), super::draw::Hit::None);
         }
     }
     out.chrome(edge("└", "┴", "┘"), super::draw::Hit::None);

@@ -42,7 +42,7 @@ impl Tool for CallMcpTool {
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 48,
-                "description": "The MCP server's id."
+                "description": "Connected MCP server ID exactly as listed in <status> or `discover_capabilities`."
             }),
         );
         props.insert(
@@ -51,14 +51,14 @@ impl Tool for CallMcpTool {
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 128,
-                "description": "The tool's name on that server."
+                "description": "Exact remote tool name offered by `server_id` (discoverable via `discover_capabilities` with `kind: \"tool\"`)."
             }),
         );
         props.insert(
             "arguments".into(),
             json!({
                 "type": "object",
-                "description": "Only the fields the external tool's input schema declares; no proxy fields such as action or reason unless that schema declares them."
+                "description": "JSON arguments object matching ONLY the remote tool's declared input schema; never inject Rune proxy fields like `action` or `reason` unless the remote schema declares them."
             }),
         );
         ToolDecl {

@@ -73,6 +73,20 @@ pub struct MediaEviction {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BranchInfo {
+    pub branch_id: String,
+    pub label: String,
+    #[serde(default)]
+    pub parent_turn: Option<i64>,
+    #[serde(default)]
+    pub turns: i64,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionMeta {
     pub id: i64,
     pub project: String,
@@ -85,6 +99,8 @@ pub struct SessionMeta {
     pub model: Option<String>,
     #[serde(default)]
     pub settings: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_branch: Option<String>,
 }
 
 impl From<&Session> for SessionMeta {
@@ -99,6 +115,7 @@ impl From<&Session> for SessionMeta {
             active_seconds: s.active_seconds,
             model: s.model.clone(),
             settings: None,
+            active_branch: None,
         }
     }
 }
@@ -586,6 +603,220 @@ impl JsonlStore {
             .collect();
         Ok(filtered)
     }
+
+    pub fn invalidate_transcript(&self, session_id: i64) {
+        crate::panic::lock(&self.transcripts)
+            .by_session
+            .remove(&session_id);
+    }
+
+    fn rewrite_jsonl<T: Serialize>(&self, session_id: i64, file: &str, items: &[T]) -> Result<()> {
+        let dir = self.ensure_session_dir(session_id)?;
+        let path = dir.join(file);
+        if items.is_empty() {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            return Ok(());
+        }
+        let mut buf = Vec::new();
+        for item in items {
+            serde_json::to_writer(&mut buf, item)?;
+            buf.push(b'\n');
+        }
+        crate::settings::secrets::atomic_write(&path, &buf)
+    }
+
+    pub fn write_messages(&self, session_id: i64, messages: &[Message]) -> Result<()> {
+        self.rewrite_jsonl(session_id, "session.jsonl", messages)?;
+        self.invalidate_transcript(session_id);
+        Ok(())
+    }
+
+    pub fn write_toolcalls(&self, session_id: i64, toolcalls: &[ToolCall]) -> Result<()> {
+        self.rewrite_jsonl(session_id, "toolcalls.jsonl", toolcalls)
+    }
+
+    pub fn write_compactions(&self, session_id: i64, records: &[CompactionRecord]) -> Result<()> {
+        self.rewrite_jsonl(session_id, "compactions.jsonl", records)
+    }
+
+    pub fn branches_dir(&self, session_id: i64) -> PathBuf {
+        self.session_dir(session_id).join("branches")
+    }
+
+    pub fn next_branch_id(&self, session_id: i64) -> String {
+        let root = self.branches_dir(session_id);
+        let mut idx = 1usize;
+        loop {
+            let candidate = format!("b{idx}");
+            if !root.join(&candidate).exists() {
+                return candidate;
+            }
+            idx += 1;
+        }
+    }
+
+    pub fn save_branch_snapshot(
+        &self,
+        session_id: i64,
+        branch_id: &str,
+        info: &BranchInfo,
+    ) -> Result<()> {
+        let dir = self.ensure_session_dir(session_id)?;
+        let branch_dir = dir.join("branches").join(branch_id);
+        fs::create_dir_all(&branch_dir)?;
+        for file in [
+            "session.jsonl",
+            "toolcalls.jsonl",
+            "compactions.jsonl",
+            "tasks.json",
+            "meta.json",
+        ] {
+            let src = dir.join(file);
+            let dst = branch_dir.join(file);
+            if src.exists() {
+                fs::copy(&src, &dst)?;
+            } else {
+                let _ = fs::remove_file(&dst);
+            }
+        }
+        crate::settings::secrets::atomic_write(&branch_dir.join("branch.json"), &pretty(info)?)
+    }
+
+    pub fn list_branches(&self, session_id: i64) -> Result<Vec<BranchInfo>> {
+        let meta = self.read_meta(session_id)?;
+        let active_id = meta
+            .as_ref()
+            .and_then(|m| m.active_branch.as_deref())
+            .unwrap_or("main")
+            .to_string();
+        let current_turns = self
+            .read_messages_shared(session_id)?
+            .iter()
+            .map(|m| m.turn)
+            .max()
+            .unwrap_or(0);
+        let current_created = meta.as_ref().map_or(0, |m| m.created_at);
+
+        let mut branches = Vec::new();
+        let branches_root = self.branches_dir(session_id);
+        let main_saved = branches_root.join("main").join("branch.json");
+        if active_id == "main" {
+            branches.push(BranchInfo {
+                branch_id: "main".into(),
+                label: "primary session".into(),
+                parent_turn: None,
+                turns: current_turns,
+                created_at: current_created,
+                active: true,
+            });
+        } else if let Ok(bytes) = fs::read(&main_saved) {
+            if let Ok(mut info) = serde_json::from_slice::<BranchInfo>(&bytes) {
+                info.active = false;
+                branches.push(info);
+            }
+        } else {
+            branches.push(BranchInfo {
+                branch_id: "main".into(),
+                label: "primary session".into(),
+                parent_turn: None,
+                turns: current_turns,
+                created_at: current_created,
+                active: false,
+            });
+        }
+
+        if let Ok(entries) = fs::read_dir(&branches_root) {
+            let mut others = Vec::new();
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == "main" {
+                    continue;
+                }
+                if let Ok(bytes) = fs::read(entry.path().join("branch.json")) {
+                    if let Ok(mut info) = serde_json::from_slice::<BranchInfo>(&bytes) {
+                        info.active = info.branch_id == active_id;
+                        if info.active {
+                            info.turns = current_turns;
+                        }
+                        others.push(info);
+                    }
+                }
+            }
+            others.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+            branches.extend(others);
+        }
+        Ok(branches)
+    }
+
+    pub fn activate_branch(&self, session_id: i64, target_branch: &str) -> Result<()> {
+        let dir = self.ensure_session_dir(session_id)?;
+        let mut meta = self.read_meta(session_id)?.ok_or_else(|| {
+            crate::error::Error::NotFound(format!("session {session_id} metadata"))
+        })?;
+        let current = meta.active_branch.as_deref().unwrap_or("main").to_string();
+        if current == target_branch {
+            return Ok(());
+        }
+        let target_dir = dir.join("branches").join(target_branch);
+        if !target_dir.join("branch.json").exists() {
+            if target_branch == "main" {
+                return Ok(());
+            }
+            return Err(crate::error::Error::NotFound(format!(
+                "branch `{target_branch}` on session #{session_id}"
+            )));
+        }
+        let current_turns = self
+            .read_messages_shared(session_id)?
+            .iter()
+            .map(|m| m.turn)
+            .max()
+            .unwrap_or(0);
+        let existing_current = fs::read(dir.join("branches").join(&current).join("branch.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<BranchInfo>(&b).ok());
+        let current_info = BranchInfo {
+            branch_id: current.clone(),
+            label: existing_current
+                .as_ref()
+                .map(|b| b.label.clone())
+                .unwrap_or_else(|| {
+                    if current == "main" {
+                        "primary session".into()
+                    } else {
+                        current.clone()
+                    }
+                }),
+            parent_turn: existing_current.and_then(|b| b.parent_turn),
+            turns: current_turns,
+            created_at: meta.updated_at,
+            active: false,
+        };
+        self.save_branch_snapshot(session_id, &current, &current_info)?;
+
+        for file in [
+            "session.jsonl",
+            "toolcalls.jsonl",
+            "compactions.jsonl",
+            "tasks.json",
+        ] {
+            let src = target_dir.join(file);
+            let dst = dir.join(file);
+            if src.exists() {
+                fs::copy(&src, &dst)?;
+            } else {
+                let _ = fs::remove_file(&dst);
+            }
+        }
+        meta.active_branch = (target_branch != "main").then(|| target_branch.to_string());
+        self.write_meta(&meta)?;
+        self.invalidate_transcript(session_id);
+        Ok(())
+    }
 }
 
 /// Whether `file` is empty or ends with a newline — whether a record appended
@@ -775,6 +1006,7 @@ mod tests {
             active_seconds: 0,
             model: Some("m".into()),
             settings: None,
+            active_branch: None,
         }
     }
 

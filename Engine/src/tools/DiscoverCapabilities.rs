@@ -39,18 +39,18 @@ impl Tool for DiscoverCapabilities {
                     "kind": {
                         "type": "string",
                         "enum": ["all", "skill", "tool", "resource"],
-                        "description": "What to look for."
+                        "description": "Category filter: `skill` (installed/product skills), `tool` (MCP tools & their JSON input schemas), `resource` (MCP resource URIs), or `all`."
                     },
                     "query": {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 512,
-                        "description": "Keywords to search for, * for everything, or the exact id of one entry as an earlier result listed it."
+                        "description": "Search keywords, `*` to list everything in `kind`, or an exact entry ID from an earlier result or <available_skills>."
                     },
                     "page": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Which page of the results to read: 1 for the first, the default."
+                        "description": "1-based page number to retrieve when results span multiple pages (defaults to 1)."
                     }
                 }
             }),

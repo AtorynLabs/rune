@@ -222,12 +222,12 @@ fn run(args: args::Args) -> Result<(), String> {
 
         Cmd::Ui => {
             let project = driver::workspace(args.project)?;
-            ui::run(d, project, None, handed.window, refused)
+            ui::run(d, project, None, None, handed.window, refused)
         }
 
-        Cmd::Resume { session } => {
+        Cmd::Resume { session, branch } => {
             let project = driver::workspace(args.project)?;
-            ui::run(d, project, Some(session), handed.window, refused)
+            ui::run(d, project, Some(session), branch, handed.window, refused)
         }
 
         Cmd::Once { text } => {
@@ -246,9 +246,9 @@ fn run(args: args::Args) -> Result<(), String> {
                 let project = driver::workspace(args.project.clone()).ok();
                 if ui::term::is_tty() {
                     let picked = ui::picker::pick(&mut d, project.as_deref())?;
-                    if let Some(session_id) = picked {
+                    if let Some((session_id, branch_id)) = picked {
                         let project = driver::workspace(args.project)?;
-                        return ui::run(d, project, Some(session_id), None, None);
+                        return ui::run(d, project, Some(session_id), branch_id, None, None);
                     }
                     Ok(())
                 } else {

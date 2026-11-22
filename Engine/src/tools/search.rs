@@ -31,30 +31,34 @@ impl Tool for SearchText {
     fn declaration(&self) -> ToolDecl {
         ToolDecl {
             name: "search_text".into(),
-            description: "Search file contents. Returns path:line: text for each matching line."
+            description: "Search file contents line by line, returning `path:line: text` for each matching line. Single-line matcher only: patterns never span across newline boundaries."
                 .into(),
             parameters: flat_schema(
                 json!({
                     "pattern": {
                         "type": "string",
-                        "description": "The text to find, or a regular expression when regex is true. In both, | separates alternatives."
+                        "description": "Text or regex to search within each line. When `regex` is false, `|` separates literal alternatives (e.g. `foo|bar`). When `regex` is true, supported syntax is: literals, `.`, `[...]` / `[^...]`, `\\d \\D \\w \\W \\s \\S`, `\\b \\B` (word boundaries), `^` / `$`, `* + ? {m,n}` (greedy or lazy `+?`), `(...)` / `(?:...)`, `|`, and inline case flags `(?i)` or `(?i:...)`. Unsupported (will fail or miss): lookarounds `(?=...)` / `(?!...)` / `(?<=...)`, backreferences `\\1`, and multiline `\\n` matching across lines. Example regex: `\\bfn\\s+handle_[a-z_]+` or `(?i)error|timeout`."
                     },
                     "regex": {
                         "type": "boolean",
-                        "description": "Treat pattern as a regular expression. Default false."
+                        "description": "Treat `pattern` as a regular expression when true, or as literal text (with `|` alternation) when false. Default false — keep false for exact symbol/punctuation searches like `foo.bar()` so special characters need no escaping."
                     },
                     "case_sensitive": {
                         "type": "boolean",
-                        "description": "Match letter case exactly. Default true."
+                        "description": "Match letter case exactly when true, or case-insensitively when false. Default true. Prefer setting this to false instead of wrapping characters in `[Aa][Bb]`."
                     },
                     "include": {
                         "type": "string",
-                        "description": "Search only files whose name or path matches this glob, e.g. *.{py,sh}, src/server/main.go, or {src,tests}/**/*.rs."
+                        "description": "Optional glob restricting which files are searched, using the same syntax as `find_files` (`*`, `**`, `?`, `[a-z]`, `{a,b}`, `a|b`), or a single exact file path — e.g. *.{py,sh}, src/server/main.go, or {src,tests}/**/*.rs. Always narrow `include` to a known folder on large repositories so the walk does not hit `scan.max_entries` before reaching your target."
+                    },
+                    "exclude": {
+                        "type": "string",
+                        "description": "Optional glob pattern of files or folders to exclude from searching (default none — nothing is excluded unless you specify it). Supports `*`, `**`, `?`, `[a-z]`, `{a,b}`, and `a|b`, e.g. `node_modules|target|dist|*.min.js`. Excluded directories are pruned before descending."
                     },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Maximum matching lines. Default and ceiling: search_text results in <status>."
+                        "description": "Maximum matching lines to return. Defaults to and is capped by `search_text results` in <status>."
                     }
                 }),
                 &["pattern"],
@@ -104,6 +108,8 @@ impl Tool for SearchText {
             Some(include) => super::Scope::of(ctx.jail, include)?,
             None => super::Scope::workspace(ctx.jail),
         };
+        let walk_opts = Options::configured(&self.0.config)
+            .with_exclude(super::field_given_str(args, "exclude"));
 
         let mut hits: Vec<String> = Vec::new();
         let mut notices = String::new();
@@ -152,20 +158,16 @@ impl Tool for SearchText {
                         scan(file);
                     }
                     None => {
-                        stats = Some(walk::walk(
-                            &scope.dir,
-                            &Options::configured(&self.0.config),
-                            |e| {
-                                if scope
-                                    .glob
-                                    .as_ref()
-                                    .is_some_and(|glob| !glob.matches(&e.rel))
-                                {
-                                    return true;
-                                }
-                                scan(&e.path)
-                            },
-                        )?);
+                        stats = Some(walk::walk(&scope.dir, &walk_opts, |e| {
+                            if scope
+                                .glob
+                                .as_ref()
+                                .is_some_and(|glob| !glob.matches(&e.rel))
+                            {
+                                return true;
+                            }
+                            scan(&e.path)
+                        })?);
                     }
                 }
             }

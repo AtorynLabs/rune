@@ -652,6 +652,7 @@ fn every_original_steer_is_seen_and_sanitized_once_across_calls_and_restart() {
         id: 12,
         session: h.id,
         project: Some(h.project.to_string_lossy().into_owned()),
+        branch: None,
     });
     loop {
         if matches!(
@@ -733,6 +734,7 @@ fn sanitizer_custom_failure_uses_active_once_and_raw_failure_is_settled() {
         id: 88,
         session: h.id,
         project: Some(h.project.to_string_lossy().into_owned()),
+        branch: None,
     });
     loop {
         if matches!(

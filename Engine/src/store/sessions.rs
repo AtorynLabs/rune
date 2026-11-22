@@ -939,6 +939,137 @@ pub(crate) fn action_of(args: &str) -> String {
         .unwrap_or_default()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RewindTurnPreview {
+    pub turn: i64,
+    pub prompt: String,
+    pub created_at: i64,
+    pub files_written_after: Vec<String>,
+    pub terminal_calls_after: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RewindPreview {
+    pub branch_id: String,
+    pub turns: Vec<RewindTurnPreview>,
+}
+
+impl Db {
+    pub fn list_branches(&self, session: i64) -> Result<Vec<super::jsonl::BranchInfo>> {
+        self.jsonl.list_branches(session)
+    }
+
+    pub fn activate_branch(&self, session: i64, branch: Option<&str>) -> Result<()> {
+        let target = branch.unwrap_or("main");
+        self.jsonl.activate_branch(session, target)
+    }
+
+    pub fn rewind_preview(&self, session: i64) -> Result<RewindPreview> {
+        let meta = self.jsonl.read_meta(session)?;
+        let branch_id = meta
+            .and_then(|m| m.active_branch)
+            .unwrap_or_else(|| "main".into());
+        let messages = self.jsonl.read_messages_shared(session)?;
+        let toolcalls = self.jsonl.read_toolcalls(session)?;
+        let checkpoints = self.checkpoints(session)?;
+
+        let mut user_turns = Vec::new();
+        for msg in messages.iter() {
+            if msg.role == Role::User {
+                user_turns.push((msg.turn, msg.content.clone(), msg.created_at));
+            }
+        }
+        user_turns.sort_by_key(|(turn, _, _)| *turn);
+        user_turns.dedup_by_key(|(turn, _, _)| *turn);
+
+        let mut turns = Vec::with_capacity(user_turns.len());
+        for (turn, prompt, created_at) in user_turns {
+            let mut files_after = std::collections::BTreeSet::new();
+            for cp in checkpoints.iter().filter(|c| c.turn > turn) {
+                for f in &cp.files {
+                    files_after.insert(f.path.clone());
+                }
+            }
+            let terminal_after: Vec<String> = toolcalls
+                .iter()
+                .filter(|tc| tc.turn > turn && tc.name == "terminal_use")
+                .map(|tc| tc.action.lines().next().unwrap_or("").trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            turns.push(RewindTurnPreview {
+                turn,
+                prompt,
+                created_at,
+                files_written_after: files_after.into_iter().collect(),
+                terminal_calls_after: terminal_after,
+            });
+        }
+        Ok(RewindPreview { branch_id, turns })
+    }
+
+    pub fn create_safe_branch_and_rewind(&self, session: i64, target_turn: i64) -> Result<String> {
+        let messages = self.jsonl.read_messages_shared(session)?;
+        let max_turn = messages.iter().map(|m| m.turn).max().unwrap_or(0);
+        if target_turn < 1 || target_turn > max_turn {
+            return Err(Error::invalid(format!(
+                "invalid rewind target turn {target_turn}"
+            )));
+        }
+        let branch_id = self.jsonl.next_branch_id(session);
+        let branch_info = super::jsonl::BranchInfo {
+            branch_id: branch_id.clone(),
+            label: format!("before rewind to turn {target_turn}"),
+            parent_turn: Some(target_turn),
+            turns: max_turn,
+            created_at: now_ms(),
+            active: false,
+        };
+        self.jsonl
+            .save_branch_snapshot(session, &branch_id, &branch_info)?;
+
+        let kept_msgs: Vec<Message> = messages
+            .iter()
+            .filter(|m| m.turn <= target_turn)
+            .cloned()
+            .collect();
+        let max_kept_id = kept_msgs.iter().map(|m| m.id).max().unwrap_or(0);
+        self.jsonl.write_messages(session, &kept_msgs)?;
+
+        let toolcalls = self.jsonl.read_toolcalls(session)?;
+        let kept_tc: Vec<ToolCall> = toolcalls
+            .into_iter()
+            .filter(|tc| tc.turn <= target_turn)
+            .collect();
+        self.jsonl.write_toolcalls(session, &kept_tc)?;
+
+        let compactions = self.jsonl.read_compactions(session)?;
+        let kept_comp: Vec<super::jsonl::CompactionRecord> = compactions
+            .into_iter()
+            .filter(|c| c.through_id <= max_kept_id)
+            .collect();
+        self.jsonl.write_compactions(session, &kept_comp)?;
+
+        // Clear stale post-rewind plan tasks so the live view and resumed session
+        // never display plan steps created in turns > target_turn.
+        self.jsonl.write_tasks(session, &[])?;
+
+        self.conn().execute(
+            "DELETE FROM token_usage WHERE session_id = ?1 AND turn > ?2",
+            params![session, target_turn],
+        )?;
+        let ts = now_ms();
+        self.conn().execute(
+            "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
+            params![session, ts],
+        )?;
+        if let Some(mut meta) = self.jsonl.read_meta(session)? {
+            meta.updated_at = ts;
+            self.jsonl.write_meta(&meta)?;
+        }
+        Ok(branch_id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1381,5 +1512,44 @@ mod tests {
         assert!(reader.get_session(first.id).is_err());
         drop(reader);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rewind_creates_safe_branch_and_truncates_active_history() {
+        let db = Db::memory().unwrap();
+        let s = db.create_session("/tmp/proj").unwrap();
+        db.append_message(s.id, NewMessage::plain(1, Role::User, "first"))
+            .unwrap();
+        db.append_message(s.id, NewMessage::plain(1, Role::Assistant, "r1"))
+            .unwrap();
+        db.append_message(s.id, NewMessage::plain(2, Role::User, "second"))
+            .unwrap();
+        db.append_message(s.id, NewMessage::plain(2, Role::Assistant, "r2"))
+            .unwrap();
+        db.append_message(s.id, NewMessage::plain(3, Role::User, "third"))
+            .unwrap();
+        db.append_message(s.id, NewMessage::plain(3, Role::Assistant, "r3"))
+            .unwrap();
+
+        let preview = db.rewind_preview(s.id).unwrap();
+        assert_eq!(preview.turns.len(), 3);
+
+        let branch_id = db.create_safe_branch_and_rewind(s.id, 1).unwrap();
+        assert_eq!(branch_id, "b1");
+
+        let active_msgs = db.history(s.id).unwrap();
+        assert_eq!(active_msgs.len(), 2);
+        assert!(active_msgs.iter().all(|m| m.turn == 1));
+
+        let branches = db.list_branches(s.id).unwrap();
+        assert_eq!(branches.len(), 2);
+        assert_eq!(branches[0].branch_id, "main");
+        assert_eq!(branches[1].branch_id, "b1");
+        assert_eq!(branches[1].turns, 3);
+
+        db.activate_branch(s.id, Some("b1")).unwrap();
+        assert_eq!(db.history(s.id).unwrap().len(), 6);
+        db.activate_branch(s.id, None).unwrap();
+        assert_eq!(db.history(s.id).unwrap().len(), 2);
     }
 }

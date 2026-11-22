@@ -85,6 +85,9 @@ pub struct Tool {
     /// does not want the other forty opened with it. `/verbose` still opens
     /// everything at once for anybody working without a pointer.
     pub open: bool,
+    /// Per-item expanded indices for multi-worker steps (`spawn_sub_agent`),
+    /// so clicking one worker expands only that worker instead of all of them.
+    pub open_items: std::collections::BTreeSet<usize>,
     /// Held back from the transcript while nothing of the call has arrived yet.
     ///
     /// A tool's arguments stream in pieces, and the first piece is often just
@@ -207,6 +210,7 @@ impl Tool {
             ask: None,
             trimmed_lines: 0,
             open: false,
+            open_items: std::collections::BTreeSet::new(),
             hidden: false,
         }
     }
@@ -364,6 +368,8 @@ impl Tool {
         self.displayed_counts().hash(h);
         self.trimmed_lines.hash(h);
         self.open.hash(h);
+        self.open_items.hash(h);
+        self.hidden.hash(h);
         self.ask.hash(h);
         self.duration.hash(h);
         // A live call's elapsed time is drawn as it runs, and a settled one's
@@ -514,6 +520,45 @@ pub fn notification_parts(text: &str) -> (String, String) {
         }
         None => (inside.trim().to_string(), String::new()),
     }
+}
+
+/// Split a sub-agent `<system_notification>` into a concise header line (with
+/// internal absolute log-file paths stripped for clean UI) and a markdown body
+/// (e.g. the sub-agent's `Summary:` or approval details) so the renderer can
+/// format the body like main-chat markdown and fold it with `X lines cut`.
+pub fn sub_agent_notification_parts(text: &str) -> Option<(String, String)> {
+    let trimmed = text.trim();
+    let inside = trimmed
+        .strip_prefix("<system_notification>")
+        .unwrap_or(trimmed);
+    let inner = inside
+        .split_once("</system_notification>")
+        .map_or(inside, |(before, _)| before)
+        .trim();
+    if !inner.starts_with("Sub-agent ") {
+        return None;
+    }
+    let (header_raw, body) = if let Some((h, b)) = inner.split_once("\nSummary:\n") {
+        (h.trim(), b.trim().to_string())
+    } else if let Some((h, b)) = inner.split_once('\n') {
+        (h.trim(), b.trim().to_string())
+    } else {
+        (inner, String::new())
+    };
+    // Strip noisy internal absolute log path (`Log: /home/.../sa_N.log`) from the
+    // chat header; full logs remain one Enter away inside `/sub-agent`.
+    let clean_header = if let Some((before_log, after_log)) = header_raw.split_once(". Log: ") {
+        let rest = after_log
+            .split_once(". ")
+            .map(|(_, tail)| format!(". {tail}"))
+            .unwrap_or_default();
+        format!("{before_log}{rest}")
+    } else if let Some((before_log, _)) = header_raw.split_once(" Log: ") {
+        before_log.trim_end_matches('.').to_string()
+    } else {
+        header_raw.to_string()
+    };
+    Some((clean_header, body))
 }
 
 impl Block {

@@ -418,10 +418,12 @@ pub(crate) fn body(req: &Request, cfg: &ProviderConfig) -> Value {
     }
     let model = cfg.model(&req.settings.model);
     let mut pending_media = Vec::new();
+    let api_kind = cfg.api_kind();
     for (i, m) in req.messages.iter().enumerate() {
         messages.push(wire_message(
             m,
             model,
+            api_kind,
             &media,
             last_user_idx == Some(i),
             i,
@@ -434,7 +436,7 @@ pub(crate) fn body(req: &Request, cfg: &ProviderConfig) -> Value {
                 "Media returned by tool {} (external content):",
                 m.tool_name.as_deref().unwrap_or("MCP")
             );
-            pending_media.push(json!({"role":"user","content":user_parts(&media_message,model,&media,last_user_idx==Some(i),i,&history_allowlist)}));
+            pending_media.push(json!({"role":"user","content":user_parts(&media_message,model,api_kind,&media,last_user_idx==Some(i),i,&history_allowlist)}));
         }
         if req
             .messages
@@ -517,9 +519,11 @@ pub(crate) fn body(req: &Request, cfg: &ProviderConfig) -> Value {
 /// The assistant branch is the one that matters: an assistant turn that asked
 /// for tools must carry those calls, or the `tool` messages that follow have
 /// nothing to attach to and the request is rejected outright.
+#[allow(clippy::too_many_arguments)]
 fn wire_message(
     m: &Message,
     model: Option<&ModelInfo>,
+    api_kind: &str,
     provider: &media::MediaLimits,
     is_current: bool,
     msg_idx: usize,
@@ -538,7 +542,7 @@ fn wire_message(
         Role::User if !m.media.is_empty() => {
             json!({
                 "role": "user",
-                "content": user_parts(m, model, provider, is_current, msg_idx, history_allowlist)
+                "content": user_parts(m, model, api_kind, provider, is_current, msg_idx, history_allowlist)
             })
         }
         // A context row is Rune's, not the user's, but no endpoint has another
@@ -682,6 +686,7 @@ fn usage_of(value: &Value) -> Option<Chunk> {
 fn user_parts(
     m: &Message,
     model: Option<&ModelInfo>,
+    api_kind: &str,
     provider: &media::MediaLimits,
     is_current: bool,
     msg_idx: usize,
@@ -715,9 +720,19 @@ fn user_parts(
                     "type": "input_audio",
                     "input_audio": { "data": data, "format": audio_format(&mime) }
                 }),
+                "video" if api_kind == "google" => json!({
+                    "type": "image_url",
+                    "image_url": { "url": format!("data:{mime};base64,{data}") }
+                }),
                 "video" => json!({
                     "type": "video_url",
                     "video_url": { "url": format!("data:{mime};base64,{data}") }
+                }),
+                // Google's OpenAI-compatible shim accepts inline PDF data URIs
+                // under `image_url`, while rejecting `type: "file"`.
+                _ if api_kind == "google" => json!({
+                    "type": "image_url",
+                    "image_url": { "url": format!("data:{mime};base64,{data}") }
                 }),
                 // A PDF, which this shape carries as a named file rather than a
                 // data URL.
@@ -741,9 +756,14 @@ fn audio_format(mime: &str) -> &'static str {
         "audio/wav" | "audio/x-wav" => "wav",
         "audio/mpeg" | "audio/mp3" => "mp3",
         "audio/ogg" => "ogg",
+        "audio/opus" => "opus",
         "audio/flac" | "audio/x-flac" => "flac",
         "audio/aac" => "aac",
         "audio/mp4" | "audio/m4a" | "audio/x-m4a" => "m4a",
+        "audio/webm" => "webm",
+        "audio/aiff" => "aiff",
+        "audio/amr" => "amr",
+        "audio/pcm" => "pcm",
         _ => "wav",
     }
 }
@@ -1102,6 +1122,7 @@ mod tests {
         let wire = wire_message(
             &message,
             None,
+            "openai",
             &media::MediaLimits::default(),
             false,
             0,
@@ -1116,6 +1137,7 @@ mod tests {
         let other = wire_message(
             &message,
             None,
+            "openai",
             &media::MediaLimits::default(),
             false,
             0,
@@ -1151,6 +1173,7 @@ mod tests {
         let wire = wire_message(
             &m,
             None,
+            "openai",
             &media::MediaLimits::default(),
             true,
             0,
@@ -1176,6 +1199,7 @@ mod tests {
         let wire = wire_message(
             &m,
             None,
+            "openai",
             &media::MediaLimits::default(),
             true,
             0,
@@ -1193,6 +1217,7 @@ mod tests {
         let wire = wire_message(
             &m,
             None,
+            "openai",
             &media::MediaLimits::default(),
             true,
             0,
@@ -1201,6 +1226,66 @@ mod tests {
         );
         assert_eq!(wire["role"], json!("tool"));
         assert_eq!(wire["tool_call_id"], json!("call_9"));
+    }
+
+    #[test]
+    fn google_multimodal_wire_uses_data_uri_for_pdf_and_video_and_accurate_audio_formats() {
+        assert_eq!(audio_format("audio/opus"), "opus");
+        assert_eq!(audio_format("audio/webm"), "webm");
+        assert_eq!(audio_format("audio/aiff"), "aiff");
+        assert_eq!(audio_format("audio/mpeg"), "mp3");
+        let dir = std::env::temp_dir().join(format!("rune-g-mm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("doc.pdf");
+        std::fs::write(&pdf_path, b"%PDF-1.4\n%test").unwrap();
+        let att = media::Attachment::at(&pdf_path).unwrap();
+        let model = ModelInfo {
+            id: "gemini-2.5-flash".into(),
+            modalities: vec![
+                "text".into(),
+                "image".into(),
+                "audio".into(),
+                "video".into(),
+                "file".into(),
+            ],
+            ..Default::default()
+        };
+        let msg = Message::user("read pdf").with_media(vec![att]);
+        let g_parts = user_parts(
+            &msg,
+            Some(&model),
+            "google",
+            &media::MediaLimits::default(),
+            true,
+            0,
+            &Default::default(),
+        );
+        assert!(g_parts
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["type"] == "image_url"
+                && p["image_url"]["url"]
+                    .as_str()
+                    .is_some_and(|u| u.starts_with("data:application/pdf;base64,"))));
+        let oai_parts = user_parts(
+            &msg,
+            Some(&model),
+            "openai",
+            &media::MediaLimits::default(),
+            true,
+            0,
+            &Default::default(),
+        );
+        assert!(oai_parts
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["type"] == "file"
+                && p["file"]["file_data"]
+                    .as_str()
+                    .is_some_and(|u| u.starts_with("data:application/pdf;base64,"))));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

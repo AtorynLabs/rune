@@ -37,6 +37,7 @@
 
 #[path = "CallMcpTool.rs"]
 pub mod call_mcp;
+pub mod computer_use;
 pub mod create;
 #[path = "DiscoverCapabilities.rs"]
 pub mod discovery;
@@ -48,6 +49,7 @@ pub mod process_control;
 #[path = "ReadMcpResource.rs"]
 pub mod resource;
 pub mod search;
+pub mod sub_agent;
 pub mod terminal;
 pub mod track;
 pub mod web_fetch;
@@ -368,6 +370,9 @@ pub struct ToolCtx<'a> {
     /// frontend that knows the size is the one that sends `tool.resize`.
     pub term_size: (u16, u16),
     pub background: &'a Arc<crate::session::background::BackgroundTaskManager>,
+    pub sub_agents: &'a Arc<crate::session::sub_agent::SubAgentManager>,
+    /// True when the active session model has `image` modality configured in Alt+C.
+    pub vision_capable: bool,
     /// Who reads this call's result.
     pub reader: Reader,
     pub emit: &'a mut dyn FnMut(Event),
@@ -712,6 +717,12 @@ impl Registry {
                 Arc::new(questions::AskUserQuestions),
                 Arc::new(create::CreateFile(Arc::clone(&limits))),
                 Arc::new(patch::PatchFile(Arc::clone(&limits))),
+                Arc::new(sub_agent::SpawnSubAgent),
+                Arc::new(sub_agent::SubAgentStatus),
+                Arc::new(sub_agent::SubAgentSend),
+                Arc::new(sub_agent::SubAgentApproval),
+                Arc::new(sub_agent::SubAgentControl),
+                Arc::new(computer_use::ComputerUse(Arc::clone(&limits))),
             ],
         }
     }
@@ -1743,6 +1754,7 @@ mod tests {
             vec![
                 "ask_user_questions",
                 "call_mcp_tool",
+                "computer_use",
                 "create_file",
                 "discover_capabilities",
                 "find_files",
@@ -1751,6 +1763,11 @@ mod tests {
                 "process_control",
                 "read_mcp_resource",
                 "search_text",
+                "spawn_sub_agent",
+                "sub_agent_approval",
+                "sub_agent_control",
+                "sub_agent_send",
+                "sub_agent_status",
                 "terminal_use",
                 "track_tasks",
                 "web_fetch",
@@ -1794,6 +1811,7 @@ mod tests {
                 "find_files",
                 "inspect_file",
                 "search_text",
+                "sub_agent_status",
                 "web_fetch",
                 "web_search"
             ]
@@ -1959,12 +1977,15 @@ mod tests {
                 if [
                     "tasks",
                     "questions",
+                    "agents",
                     "view_range",
                     "options",
                     "selected",
                     "answers",
                     "allowed_domains",
                     "blocked_domains",
+                    "actions",
+                    "args",
                 ]
                 .contains(&key.as_str())
                 {

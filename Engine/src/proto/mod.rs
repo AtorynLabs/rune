@@ -17,7 +17,7 @@ use serde_json::Value;
 /// changed field. A frontend compares it with the `protocol` its session host
 /// reports and hands itself over to the installed build on a mismatch, instead
 /// of silently skipping lines it cannot parse.
-pub const PROTOCOL: u32 = 23;
+pub const PROTOCOL: u32 = 24;
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // FRONTEND → ENGINE
@@ -137,6 +137,30 @@ pub enum Command {
         session: i64,
         #[serde(default)]
         project: Option<String>,
+        #[serde(default)]
+        branch: Option<String>,
+    },
+
+    #[serde(rename = "session.branches")]
+    SessionBranches {
+        #[serde(default)]
+        id: u64,
+        session: i64,
+    },
+
+    #[serde(rename = "session.rewind_preview")]
+    SessionRewindPreview {
+        #[serde(default)]
+        id: u64,
+        session: i64,
+    },
+
+    #[serde(rename = "session.rewind")]
+    SessionRewind {
+        #[serde(default)]
+        id: u64,
+        session: i64,
+        turn: i64,
     },
 
     /// Stored messages of a session, oldest first.
@@ -193,6 +217,14 @@ pub enum Command {
     /// Background shell processes tracked in this session, with their live output tails.
     #[serde(rename = "session.shells")]
     SessionShells {
+        #[serde(default)]
+        id: u64,
+        session: i64,
+    },
+
+    /// Active and recent sub-agents spawned in this session (`/sub-agent`).
+    #[serde(rename = "session.sub_agents")]
+    SessionSubAgents {
         #[serde(default)]
         id: u64,
         session: i64,
@@ -818,6 +850,9 @@ impl Command {
             | Command::SessionOpen { id, .. }
             | Command::SessionList { id, .. }
             | Command::SessionResume { id, .. }
+            | Command::SessionBranches { id, .. }
+            | Command::SessionRewindPreview { id, .. }
+            | Command::SessionRewind { id, .. }
             | Command::SessionReturning { id, .. }
             | Command::SessionHistory { id, .. }
             | Command::SessionLogs { id, .. }
@@ -830,6 +865,7 @@ impl Command {
             | Command::SessionClients { id, .. }
             | Command::SessionTasks { id, .. }
             | Command::SessionShells { id, .. }
+            | Command::SessionSubAgents { id, .. }
             | Command::Prompt { id, .. }
             | Command::PromptSteer { id, .. }
             | Command::Cancel { id, .. }
@@ -1379,6 +1415,72 @@ pub enum Event {
         running: usize,
         tasks: Vec<BackgroundShell>,
     },
+
+    /// Conversation and files were rewound to `turn` (with pre-rewind state kept in `branch_id`).
+    #[serde(rename = "session_rewound")]
+    SessionRewound {
+        session: i64,
+        turn: i64,
+        branch_id: String,
+    },
+
+    /// Live summary of sub-agents in this session (`/sub-agent`).
+    #[serde(rename = "sub_agents")]
+    SubAgents {
+        session: i64,
+        active: usize,
+        agents: Vec<SubAgentSummary>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubAgentPendingPerm {
+    pub req_id: String,
+    pub tool: String,
+    pub action: String,
+    pub preview: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubAgentTask {
+    pub text: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubAgentSummary {
+    pub id: String,
+    pub name: String,
+    pub model: String,
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub task: String,
+    pub status: String,
+    pub step: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_warning: Option<u64>,
+    pub tok_in: u64,
+    pub tok_out: u64,
+    pub cache_in: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_micros: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files_modified: Vec<String>,
+    pub started_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub tasks: Vec<SubAgentTask>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_permission: Option<SubAgentPendingPerm>,
+    #[serde(default)]
+    pub log_path: String,
 }
 
 /// Summary of one background shell process for UI indicators and `/shells`.
@@ -1446,6 +1548,8 @@ impl Event {
             | Event::Compacted { session, .. }
             | Event::Done { session, .. }
             | Event::BackgroundTasks { session, .. }
+            | Event::SubAgents { session, .. }
+            | Event::SessionRewound { session, .. }
             | Event::HostUpgrading { session }
             | Event::StreamReset { session } => Some(*session),
             Event::Error { session, .. } | Event::Log { session, .. } => *session,

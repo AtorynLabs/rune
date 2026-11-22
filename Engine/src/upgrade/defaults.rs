@@ -77,7 +77,12 @@ pub(super) fn same(kind: Kind, a: &Value, b: &Value) -> bool {
     match kind {
         // A model, a generation table, capabilities and a connection are
         // always choices: their defaults are absences, never written.
-        Kind::Model | Kind::Generation | Kind::Capabilities | Kind::Connection => false,
+        Kind::Model
+        | Kind::Generation
+        | Kind::Capabilities
+        | Kind::Shortcuts
+        | Kind::SubAgentModels
+        | Kind::Connection => false,
         Kind::ToolNames => {
             fn set(v: &Value) -> Option<std::collections::BTreeSet<&str>> {
                 v.as_array()

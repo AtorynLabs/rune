@@ -128,6 +128,50 @@ impl Db {
         }
         Ok(out)
     }
+
+    /// Ascending by turn, for turns strictly greater than `turn`.
+    pub fn checkpoints_after(&self, session: i64, turn: i64) -> Result<Vec<Checkpoint>> {
+        let mut st = self.conn().prepare(
+            "SELECT id, turn, created_at, manifest FROM checkpoints
+             WHERE session_id = ?1 AND turn > ?2 ORDER BY turn ASC",
+        )?;
+        let rows = st.query_map(params![session, turn], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, turn, created_at, manifest) = row?;
+            out.push(Checkpoint {
+                id,
+                turn,
+                created_at,
+                files: serde_json::from_str(&manifest)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Delete checkpoint manifests and session file rows for turns > `turn`.
+    pub fn delete_checkpoints_after(&self, session: i64, turn: i64) -> Result<()> {
+        self.conn().execute(
+            "DELETE FROM checkpoints WHERE session_id = ?1 AND turn > ?2",
+            params![session, turn],
+        )?;
+        self.conn().execute(
+            "DELETE FROM session_files WHERE session_id = ?1 AND first_turn > ?2",
+            params![session, turn],
+        )?;
+        self.conn().execute(
+            "UPDATE session_files SET last_turn = ?2 WHERE session_id = ?1 AND last_turn > ?2",
+            params![session, turn],
+        )?;
+        Ok(())
+    }
 }
 
 /// One file a session has touched, with the state it had **before the session

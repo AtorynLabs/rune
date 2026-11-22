@@ -368,17 +368,6 @@ pub fn failure_text(tool: &Tool) -> String {
     }
 }
 
-/// Why a call failed, in the words the model was told — without Rune's tags:
-/// what a person reads when they open a failed write. The tool's summary when
-/// there is no notice.
-pub fn failure_reason(tool: &Tool) -> String {
-    let parsed = runeengine::tools::notice::split(&tool.content);
-    if !parsed.notices.is_empty() {
-        return parsed.notices.join("\n");
-    }
-    tool.summary.clone()
-}
-
 /// The engine's code for how a call failed (`tool`, `invalid`, `denied`, …):
 /// what the call's audit detail records, never read from its wording.
 fn failure_code(tool: &Tool) -> Option<&str> {
@@ -582,6 +571,66 @@ pub fn bullets(tool: &Tool) -> Vec<Bullet> {
             let target = cmds.first().cloned().unwrap_or_else(|| "command".into());
             vec![Bullet::new("Run", target)]
         }
+        "computer_use" => vec![computer_use_bullet(tool, args)],
+        "spawn_sub_agent" => {
+            let count = args
+                .and_then(|a| a.get("agents"))
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let target = if count == 1 {
+                args.and_then(|a| a.get("agents"))
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|a| a.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("1 worker")
+                    .to_string()
+            } else if count > 1 {
+                format!("{count} workers")
+            } else {
+                "sub-agent".into()
+            };
+            vec![Bullet::new("Spawn", target)]
+        }
+        "sub_agent_status" => {
+            let target = str_of("target").unwrap_or_else(|| "all workers".into());
+            let count = tool
+                .detail
+                .as_ref()
+                .and_then(|d| d.get("sub_agents"))
+                .and_then(Value::as_array)
+                .map(|a| format!("{} worker(s)", a.len()))
+                .unwrap_or_default();
+            vec![Bullet::new("Status", target).with_note(count)]
+        }
+        "sub_agent_send" => {
+            let target = str_of("target").unwrap_or_else(|| "worker".into());
+            let msg = str_of("message")
+                .map(|m| super::ansi::truncate(&m.replace('\n', " "), 64))
+                .unwrap_or_default();
+            vec![Bullet::new("Steer", target).with_note(msg)]
+        }
+        "sub_agent_approval" => {
+            let target = str_of("target").unwrap_or_else(|| "worker".into());
+            let allow = args
+                .and_then(|a| a.get("allow"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let verb = if allow { "Approve" } else { "Deny" };
+            let note = str_of("reason").unwrap_or_default();
+            vec![Bullet::new(verb, target).with_note(note)]
+        }
+        "sub_agent_control" => {
+            let target = str_of("target").unwrap_or_else(|| "worker".into());
+            let do_op = str_of("do").unwrap_or_else(|| "control".into());
+            let verb = match do_op.as_str() {
+                "stop" => "Stop",
+                "continue" => "Continue",
+                _ => "Control",
+            };
+            let note = str_of("model").unwrap_or_default();
+            vec![Bullet::new(verb, target).with_note(note)]
+        }
         _ => {
             if let Some(path) = &tool.progress.path {
                 vec![Bullet::new(verb_of(&tool.name, false), path.clone()).linked()]
@@ -638,9 +687,314 @@ fn verb_of(tool: &str, ranged: bool) -> &'static str {
         "terminal_use" => "Run",
         "track_tasks" => "Plan",
         "ask_user_questions" => "Ask",
+        "computer_use" => "Desktop",
+        "spawn_sub_agent" => "Spawn",
+        "sub_agent_status" => "Status",
+        "sub_agent_send" => "Steer",
+        "sub_agent_approval" => "Approval",
+        "sub_agent_control" => "Control",
         other if other.starts_with("mcp__") || other.contains("_mcp_") => "MCP",
         _ => "Do",
     }
+}
+
+fn computer_use_bullet(tool: &Tool, args: Option<&Value>) -> Bullet {
+    let str_of = |key: &str| {
+        args.and_then(|a| a.get(key))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+    let coords = || {
+        let x = args.and_then(|a| a.get("x")).and_then(Value::as_i64)?;
+        let y = args.and_then(|a| a.get("y")).and_then(Value::as_i64)?;
+        Some(format!("({x}, {y})"))
+    };
+    let pid_note = || {
+        let txt = if tool.content.is_empty() {
+            &tool.summary
+        } else {
+            &tool.content
+        };
+        txt.split("PID ")
+            .nth(1)
+            .map(|rest| format!("PID {}", rest.trim_end_matches('.')))
+            .unwrap_or_default()
+    };
+    let detail = tool.detail.as_ref();
+    let op = str_of("operation").unwrap_or_else(|| "desktop".into());
+    let mut bullet = match op.as_str() {
+        "status" => {
+            let backend = detail
+                .and_then(|d| d.get("backend"))
+                .and_then(Value::as_str)
+                .unwrap_or("desktop");
+            let driver = detail
+                .and_then(|d| d.get("raw_input_driver"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            Bullet::new("Status", backend).with_note(driver)
+        }
+        "list_apps" => {
+            let target = str_of("app").unwrap_or_else(|| "installed".into());
+            let count = detail
+                .and_then(|d| d.get("apps"))
+                .and_then(Value::as_array)
+                .map(|a| format!("{} found", a.len()))
+                .unwrap_or_default();
+            Bullet::new("Apps", target).with_note(count)
+        }
+        "list_windows" => {
+            let backend = detail
+                .and_then(|d| d.get("backend"))
+                .and_then(Value::as_str)
+                .unwrap_or("desktop");
+            let count = detail
+                .and_then(|d| d.get("windows"))
+                .and_then(Value::as_array)
+                .map(|a| format!("{} open", a.len()))
+                .unwrap_or_default();
+            Bullet::new("Windows", backend).with_note(count)
+        }
+        "inspect_tree" => {
+            let target = str_of("window_handle").unwrap_or_else(|| "active window".into());
+            let count = detail
+                .and_then(|d| d.get("elements"))
+                .and_then(Value::as_array)
+                .map(|a| format!("{} elements", a.len()))
+                .unwrap_or_default();
+            Bullet::new("Inspect", target).with_note(count)
+        }
+        "screenshot" => {
+            let target = detail
+                .and_then(|d| d.get("window_title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| str_of("window_handle"))
+                .unwrap_or_else(|| "desktop".into());
+            let w = detail.and_then(|d| d.get("width")).and_then(Value::as_u64);
+            let h = detail.and_then(|d| d.get("height")).and_then(Value::as_u64);
+            let bytes = detail.and_then(|d| d.get("bytes")).and_then(Value::as_u64);
+            let note = match (w, h, bytes) {
+                (Some(w), Some(h), Some(b)) if w > 0 && h > 0 => {
+                    format!("{w}×{h} · {}", super::picker::format_session_size(b))
+                }
+                (Some(w), Some(h), _) if w > 0 && h > 0 => format!("{w}×{h}"),
+                (_, _, Some(b)) if b > 0 => super::picker::format_session_size(b),
+                _ => String::new(),
+            };
+            Bullet::new("Capture", target).with_note(note)
+        }
+        "click" | "double_click" | "right_click" | "middle_click" => {
+            let verb = match op.as_str() {
+                "double_click" => "DblClick",
+                "right_click" => "RClick",
+                "middle_click" => "MClick",
+                _ => "Click",
+            };
+            let target = str_of("target_element")
+                .or_else(coords)
+                .unwrap_or_else(|| "pointer".into());
+            let note = detail
+                .and_then(|d| d.get("window_title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| str_of("window_handle"))
+                .unwrap_or_default();
+            Bullet::new(verb, target).with_note(note)
+        }
+        "drag" => {
+            let from = coords().unwrap_or_else(|| "(?, ?)".into());
+            let to = match (
+                args.and_then(|a| a.get("end_x")).and_then(Value::as_i64),
+                args.and_then(|a| a.get("end_y")).and_then(Value::as_i64),
+            ) {
+                (Some(ex), Some(ey)) => format!("({ex}, {ey})"),
+                _ => "(?, ?)".into(),
+            };
+            let note = str_of("window_handle").unwrap_or_default();
+            Bullet::new("Drag", format!("{from} → {to}")).with_note(note)
+        }
+        "move" => {
+            let target = str_of("target_element")
+                .or_else(coords)
+                .unwrap_or_else(|| "cursor".into());
+            let note = str_of("window_handle").unwrap_or_default();
+            Bullet::new("Move", target).with_note(note)
+        }
+        "focus_window" => {
+            let target = detail
+                .and_then(|d| d.get("title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| str_of("window_handle"))
+                .unwrap_or_else(|| "window".into());
+            Bullet::new("Focus", target)
+        }
+        "wait" => {
+            let ms = args
+                .and_then(|a| a.get("wait_ms"))
+                .and_then(Value::as_u64)
+                .unwrap_or(250);
+            Bullet::new("Wait", format!("{ms} ms"))
+        }
+        "batch" => {
+            let count = args
+                .and_then(|a| a.get("actions"))
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let note = detail
+                .and_then(|d| d.get("completed"))
+                .and_then(Value::as_u64)
+                .map(|c| format!("{c}/{count} done"))
+                .unwrap_or_else(|| format!("{count} action(s)"));
+            let target = str_of("window_handle").unwrap_or_else(|| "desktop sequence".into());
+            Bullet::new("Batch", target).with_note(note)
+        }
+        "scroll" => {
+            let delta = args
+                .and_then(|a| a.get("scroll_delta"))
+                .and_then(Value::as_i64)
+                .unwrap_or(3);
+            let dir = if delta >= 0 {
+                format!("down {delta}")
+            } else {
+                format!("up {}", -delta)
+            };
+            let note = str_of("window_handle").unwrap_or_default();
+            Bullet::new("Scroll", dir).with_note(note)
+        }
+        "type_text" => {
+            let chars = str_of("text").map_or(0, |t| t.chars().count());
+            let note = str_of("window_handle").unwrap_or_default();
+            Bullet::new("Type", format!("{chars} char(s)")).with_note(note)
+        }
+        "key_press" => {
+            let note = str_of("window_handle").unwrap_or_default();
+            Bullet::new("Key", str_of("key").unwrap_or_default()).with_note(note)
+        }
+        "launch_app" => {
+            let ws = detail
+                .and_then(|d| d.get("workspace"))
+                .and_then(Value::as_str);
+            let pid = detail
+                .and_then(|d| d.get("pid"))
+                .and_then(Value::as_u64)
+                .map(|p| format!("PID {p}"))
+                .unwrap_or_else(pid_note);
+            let note = match (ws, pid.is_empty()) {
+                (Some(w), false) => format!("{w} · {pid}"),
+                (Some(w), true) => w.to_string(),
+                (None, _) => pid,
+            };
+            Bullet::new("Launch", str_of("app").unwrap_or_default()).with_note(note)
+        }
+        "list_chrome_profiles" => {
+            let count = detail
+                .and_then(|d| d.get("profiles"))
+                .and_then(Value::as_array)
+                .map(|a| format!("{} found", a.len()))
+                .unwrap_or_default();
+            Bullet::new("Profiles", "Chrome").with_note(count)
+        }
+        "launch_chrome" => {
+            let guest = args
+                .and_then(|a| a.get("guest"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let who = if guest {
+                "Guest".to_string()
+            } else {
+                str_of("chrome_profile").unwrap_or_else(|| "Default".into())
+            };
+            let target = match str_of("url") {
+                Some(u) => format!("{who} → {u}"),
+                None => who,
+            };
+            let port = detail
+                .and_then(|d| d.get("debug_port"))
+                .and_then(Value::as_u64)
+                .map(|p| format!("CDP :{p}"));
+            let pid = detail
+                .and_then(|d| d.get("pid"))
+                .and_then(Value::as_u64)
+                .map(|p| format!("PID {p}"))
+                .unwrap_or_else(pid_note);
+            let note = match (port, pid.is_empty()) {
+                (Some(p), false) => format!("{p} · {pid}"),
+                (Some(p), true) => p,
+                (None, _) => pid,
+            };
+            Bullet::new("Browser", target).with_note(note)
+        }
+        "browser_tabs" => {
+            let count = detail
+                .and_then(|d| d.get("tabs"))
+                .and_then(Value::as_array)
+                .map(|a| format!("{} open", a.len()))
+                .unwrap_or_default();
+            Bullet::new("Tabs", "Chrome CDP").with_note(count)
+        }
+        "browser_navigate" => {
+            let target = str_of("url").unwrap_or_else(|| "tab".into());
+            let note = detail
+                .and_then(|d| d.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            Bullet::new("Navigate", target).with_note(note)
+        }
+        "browser_snapshot" => {
+            let target = detail
+                .and_then(|d| d.get("title"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| detail.and_then(|d| d.get("url")).and_then(Value::as_str))
+                .unwrap_or("page");
+            let count = detail
+                .and_then(|d| d.get("elements"))
+                .and_then(Value::as_array)
+                .map(|a| format!("{} elements", a.len()))
+                .unwrap_or_default();
+            Bullet::new("DOM", target).with_note(count)
+        }
+        "browser_action" => {
+            let sub = str_of("browser_do").unwrap_or_else(|| "click".into());
+            let target = args
+                .and_then(|a| a.get("element_index"))
+                .and_then(Value::as_u64)
+                .map(|i| format!("#{i}"))
+                .or_else(|| str_of("selector"))
+                .or_else(coords)
+                .unwrap_or_else(|| "page".into());
+            Bullet::new("CDP", format!("{sub} {target}")).with_note("background")
+        }
+        "browser_screenshot" => {
+            let target = detail
+                .and_then(|d| d.get("window_title"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("browser tab");
+            let w = detail.and_then(|d| d.get("width")).and_then(Value::as_u64);
+            let h = detail.and_then(|d| d.get("height")).and_then(Value::as_u64);
+            let note = match (w, h) {
+                (Some(w), Some(h)) if w > 0 && h > 0 => format!("{w}×{h} · CDP"),
+                _ => "CDP".into(),
+            };
+            Bullet::new("Capture", target).with_note(note)
+        }
+        other => Bullet::new("Desktop", other.to_string()),
+    };
+    if tool.state == ToolState::Failed {
+        bullet = bullet.failed(failure_text(tool));
+    }
+    bullet
 }
 
 /// A label for what is happening **right now**, which never goes backwards.
@@ -662,6 +1016,9 @@ pub fn label(tool: &str) -> &'static str {
         "web_fetch" => "Fetching",
         "discover_capabilities" => "Discovering",
         "read_mcp_resource" => "Reading",
+        "computer_use" => "Automating",
+        "spawn_sub_agent" | "sub_agent_status" | "sub_agent_send" | "sub_agent_approval"
+        | "sub_agent_control" => "Delegating",
         "process_control"
         | "manage_process"
         | "manage_processes"
@@ -1136,5 +1493,36 @@ mod tests {
         assert_eq!(list.len(), 3);
         assert_eq!(list[0]["text"], "Step 1");
         assert_eq!(list[0]["status"], "done");
+    }
+
+    #[test]
+    fn computer_use_steps_render_informative_verbs_without_do_or_tool_name() {
+        let mut t = tool(
+            "computer_use",
+            "List desktop windows",
+            json!({ "operation": "list_windows" }),
+        );
+        t.detail = Some(json!({
+            "backend": "linux_wayland_kde",
+            "windows": [{ "handle": "1", "title": "Konsole", "app": "konsole", "x": 0, "y": 0, "width": 800, "height": 600 }]
+        }));
+        let b = bullets(&t);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].verb, "Windows");
+        assert_eq!(b[0].target, "linux_wayland_kde");
+        assert_eq!(b[0].note, "1 open");
+        assert_ne!(label("computer_use"), "Working");
+        assert_eq!(label("computer_use"), "Automating");
+
+        let mut shot = tool(
+            "computer_use",
+            "Capture Chrome window",
+            json!({ "operation": "screenshot", "window_handle": "Chrome" }),
+        );
+        shot.detail = Some(json!({ "width": 1366, "height": 768, "bytes": 102400 }));
+        let sb = bullets(&shot);
+        assert_eq!(sb[0].verb, "Capture");
+        assert_eq!(sb[0].target, "Chrome");
+        assert!(sb[0].note.contains("1366×768"), "{}", sb[0].note);
     }
 }

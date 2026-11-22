@@ -5,6 +5,11 @@
    "default": {},
    "kind": "Capabilities"
   },
+  "shortcuts": {
+   "document": "appearance/layout.md",
+   "default": {},
+   "kind": "Shortcuts"
+  },
   "network.max_stream_size": {
    "document": "runtime/network.md",
    "default": "16MiB",
@@ -220,6 +225,16 @@
    "default": 1536,
    "kind": "Count(100,1000000)"
   },
+  "computer_use.enabled": {
+   "document": "tools/computer-use.md",
+   "default": true,
+   "kind": "Bool"
+  },
+  "computer_use.humanize_cursor": {
+   "document": "tools/computer-use.md",
+   "default": true,
+   "kind": "Bool"
+  },
   "tools.max_actions_per_response": {
    "document": "tools/orchestration.md",
    "default": 20,
@@ -341,6 +356,16 @@
    "document": "auxiliary/compact.md",
    "default": 2000,
    "kind": "Count(100,1000000)"
+  },
+  "sub_agent.models": {
+   "document": "auxiliary/sub-agent.md",
+   "default": [],
+   "kind": "SubAgentModels"
+  },
+  "sub_agent.max_concurrent": {
+   "document": "auxiliary/sub-agent.md",
+   "default": 10,
+   "kind": "Count(1,64)"
   },
   "title.model": {
    "document": "auxiliary/title.md",
@@ -681,8 +706,10 @@
     "thinking",
     "reasoning_enabled",
     "reasoning_options",
+    "custom_reasoning",
     "thinking_required",
     "efforts",
+    "thinking_format",
     "supported_parameters",
     "price",
     "modalities"
@@ -813,6 +840,7 @@
   "Overview": "menus/overview.md",
   "Models": "menus/models.md",
   "Generation": "menus/generation.md",
+  "SubAgentModels": "auxiliary/sub-agent.md",
   "Connections": "menus/connections.md",
   "Provider": "menus/connections.md",
   "AddProvider": "menus/connections.md",
@@ -852,6 +880,8 @@
    "ModelBusyInput",
    "ModelBusyOutput",
    "ModelReasoning",
+   "ModelCustomReasoning",
+   "ModelCustomReasoningNew",
    "ModelModalities",
    "BaseUrl",
    "ServiceUrl",
@@ -879,7 +909,11 @@
    "Sidebar",
    "ReloadClassifier",
    "Theme",
-   "ConnectModel"
+   "Shortcut",
+   "ResetShortcuts",
+   "ConnectModel",
+   "SubAgentToggle",
+   "SubAgentAdd"
   ]
  },
  "knobs": [
@@ -963,7 +997,13 @@
   "read_mcp_resource": "tools/read-mcp-resource.md",
   "call_mcp_tool": "tools/call-mcp-tool.md",
   "track_tasks": "tools/track-tasks.md",
-  "ask_user_questions": "tools/ask-user-questions.md"
+  "ask_user_questions": "tools/ask-user-questions.md",
+  "spawn_sub_agent": "tools/sub-agents.md",
+  "sub_agent_status": "tools/sub-agents.md",
+  "sub_agent_send": "tools/sub-agents.md",
+  "sub_agent_approval": "tools/sub-agents.md",
+  "sub_agent_control": "tools/sub-agents.md",
+  "computer_use": "tools/computer-use.md"
  },
  "enums": {
   "Engine/src/Capabilities/Config.rs#Transport": {

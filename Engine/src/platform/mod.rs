@@ -170,6 +170,7 @@
 #[cfg(test)]
 mod boundary;
 mod browser;
+pub mod computer_use;
 mod ledger;
 pub use browser::BrowserUrl;
 

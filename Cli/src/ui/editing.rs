@@ -181,10 +181,20 @@ impl Action {
 }
 
 pub fn action(key: &Key) -> Option<Action> {
+    if let Some(custom) =
+        super::shortcuts::resolve_editing(key, &super::runtime_configuration().snapshot())
+    {
+        return Some(custom);
+    }
     BINDINGS
         .iter()
-        .find(|(_, chord, _)| chord == key)
-        .map(|(_, _, action)| *action)
+        .find(|(_, chord, act)| {
+            *chord == *key
+                && !super::shortcuts::ALL
+                    .iter()
+                    .any(|def| matches!(def.kind, super::shortcuts::Kind::Editing(a) if a == *act))
+        })
+        .map(|(_, _, act)| *act)
 }
 
 #[derive(Clone, Copy)]
@@ -411,18 +421,20 @@ impl State {
         let before_cursor = *cursor;
         let before_anchor = self.anchor;
         let selected = self.selected(text, *cursor);
-        let mut next = text.clone();
         let mut at = *cursor;
         let mut anchor = self.anchor;
         let mut kill = None;
         let mut yank = None;
         let mut desired = None;
         let mut upstream = None;
+        let mut edited: Option<String> = None;
         if let Some(value) = insert {
+            let mut next = text.clone();
             let range = selected.unwrap_or(at..at);
             at = range.start + value.len();
             next.replace_range(range, &value);
             anchor = None;
+            edited = Some(next);
         } else if let Some(act) = act {
             use Action::*;
             let selecting = matches!(
@@ -477,6 +489,7 @@ impl State {
                 }
                 at = position;
             } else {
+                let mut next = text.clone();
                 match act {
                     Backspace | Delete | KillStart | KillEnd | KillWordLeft | KillWordRight => {
                         let range = selected.unwrap_or_else(|| match act {
@@ -552,23 +565,34 @@ impl State {
                     }
                     _ => {}
                 }
+                if next != *text {
+                    edited = Some(next);
+                }
             }
         }
         // All surfaces, including paste/yank/case-expansion/undo, obey their
         // own bounds as one transaction. A rejected edit changes no history.
-        if next.len() > options.max_bytes || next.chars().count() > options.max_chars {
-            return true;
-        }
-        if next != *text {
-            let change = change(text, &next, before_cursor, at, before_anchor, anchor);
-            self.redo.clear();
-            if change.bytes() <= HISTORY_BYTES {
-                self.undo.push(change);
-                trim_history(&mut self.undo);
+        if let Some(next) = edited {
+            let char_count = if is_plain_ascii(&next) {
+                next.len()
             } else {
-                self.undo.clear();
+                next.chars().count()
+            };
+            if next.len() > options.max_bytes || char_count > options.max_chars {
+                return true;
             }
-            *text = next;
+            if next != *text {
+                let change = change(text, &next, before_cursor, at, before_anchor, anchor);
+                self.redo.clear();
+                if change.bytes() <= HISTORY_BYTES {
+                    self.undo.push(change);
+                    trim_history(&mut self.undo);
+                } else {
+                    self.undo.clear();
+                }
+                *text = next;
+                self.known = Some(text.clone());
+            }
         }
         if let Some((value, backward)) = kill {
             self.keep_kill(value, backward);
@@ -580,7 +604,9 @@ impl State {
         self.desired = desired;
         self.upstream = upstream;
         *cursor = boundary_after(text, at);
-        self.known = Some(text.clone());
+        if self.known.as_deref() != Some(text.as_str()) {
+            self.known = Some(text.clone());
+        }
         self.last_cursor = Some(*cursor);
         true
     }
@@ -714,6 +740,11 @@ pub fn normalize_newlines(value: &str) -> String {
     value.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+fn is_plain_ascii(text: &str) -> bool {
+    text.bytes()
+        .all(|b| (0x20..0x7f).contains(&b) || b == b'\n')
+}
+
 fn boundaries(text: &str) -> Vec<usize> {
     let projection = Projection::plain(text);
     let mut stops = vec![0];
@@ -726,6 +757,9 @@ fn boundaries(text: &str) -> Vec<usize> {
     stops
 }
 pub fn boundary(text: &str, at: usize) -> usize {
+    if is_plain_ascii(text) {
+        return at.min(text.len());
+    }
     boundaries(text)
         .into_iter()
         .take_while(|&start| start <= at)
@@ -733,12 +767,18 @@ pub fn boundary(text: &str, at: usize) -> usize {
         .unwrap_or(0)
 }
 fn boundary_after(text: &str, at: usize) -> usize {
+    if is_plain_ascii(text) {
+        return at.min(text.len());
+    }
     boundaries(text)
         .into_iter()
         .find(|&start| start >= at)
         .unwrap_or(text.len())
 }
 fn previous(text: &str, at: usize) -> usize {
+    if is_plain_ascii(text) {
+        return at.min(text.len()).saturating_sub(1);
+    }
     boundaries(text)
         .into_iter()
         .take_while(|&start| start < at)
@@ -746,6 +786,9 @@ fn previous(text: &str, at: usize) -> usize {
         .unwrap_or(0)
 }
 fn following(text: &str, at: usize) -> usize {
+    if is_plain_ascii(text) {
+        return (at + 1).min(text.len());
+    }
     boundaries(text)
         .into_iter()
         .find(|&start| start > at)

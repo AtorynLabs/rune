@@ -242,6 +242,27 @@ pub(super) fn run_manual_shell(
     id: &str,
     args: &Value,
 ) -> Result<Outcome> {
+    run_manual_shell_with(rt, st, turn, id, args, Company::Alone)
+}
+
+pub(super) fn run_manual_shell_concurrent(
+    rt: &Runtime,
+    st: &SessionState,
+    turn: i64,
+    id: &str,
+    args: &Value,
+) -> Result<Outcome> {
+    run_manual_shell_with(rt, st, turn, id, args, Company::Alongside)
+}
+
+fn run_manual_shell_with(
+    rt: &Runtime,
+    st: &SessionState,
+    turn: i64,
+    id: &str,
+    args: &Value,
+    company: Company,
+) -> Result<Outcome> {
     let command = crate::tools::field_str(args, "command")?;
     let submission = crate::perm::manual_shell(command);
     run_as(
@@ -252,7 +273,7 @@ pub(super) fn run_manual_shell(
         "terminal_use",
         args,
         None,
-        Company::Alone,
+        company,
         crate::tools::Reader::Model,
         Some(&submission),
     )
@@ -526,6 +547,15 @@ fn execute(
     let log = |level, code: &str, message: String, detail| {
         super::log::record(rt, st.id, level, name, code, message, detail)
     };
+    let vision_capable = {
+        let ms = st.settings();
+        let settings_guard = panic::lock(&rt.settings);
+        settings_guard
+            .providers
+            .get(&ms.provider)
+            .and_then(|p| p.model(&ms.model))
+            .is_some_and(|m| m.modalities.iter().any(|md| md == "image"))
+    };
     let mut ctx = ToolCtx {
         shell: terminal_shell.as_deref(),
         capabilities: &st.capabilities,
@@ -545,6 +575,8 @@ fn execute(
         results: &st.results,
         term_size: st.term_size(),
         background: &st.background,
+        sub_agents: &st.sub_agents,
+        vision_capable,
         reader,
         emit: &mut emit_fn,
         log: &log,

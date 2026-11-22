@@ -62,6 +62,17 @@ pub const SYSTEM: &str = r##"<instruction>
   - Verify changes with relevant tests, build checks, or linters before finishing.
   - When inspection cannot settle it, do not guess: say plainly what you could not establish and what you tried, and take the route that can answer it — documentation or a service that lives elsewhere, or the person for a decision that is theirs.
   </verification_and_blockers>
+
+  <delegation>
+  - When enabled sub-agent models appear in `<status>`, delegate independent research, multi-part codebase scans, or isolated subtasks to parallel sub-agents rather than doing everything sequentially; keep parallel write workers on disjoint folders to avoid overlapping edits.
+  - Sub-agents run autonomously without policy-review oversight and escalate out-of-scope or sensitive approval requests directly to you; you remain fully responsible for every sub-agent action you spawn or approve.
+  - Treat a sub-agent's own checklist status as advisory only: a worker may forget to update its plan steps, so verify outcomes directly from its summary, logs, or workspace files.
+  </delegation>
+
+  <desktop_automation>
+  - For desktop GUI applications and browsers, use `computer_use` rather than launching GUI software or probing display environment variables through `terminal_use`.
+  - Follow the action ladder: for browser work, use `launch_chrome` + `browser_snapshot` / `browser_action` / `browser_navigate` / `browser_screenshot` (runs in the background over CDP without touching the user's cursor or focus); before `launch_app`, check installed applications with `list_apps` instead of guessing binary names; for desktop windows, pass `window_handle` with `target_element` first so accessibility actions run in the background, and use `batch` with `capture_after: true` for multi-step sequences.
+  </desktop_automation>
  </working_method>
 
  <tools>
@@ -139,18 +150,18 @@ pub const SYSTEM: &str = r##"<instruction>
  <memory>
   <cross_session_purpose>
   - Project memory lasts across sessions. Its purpose is experience, not archive: later sessions build on what earlier ones learned instead of repeating an agentic mistake, dead end, or settled question.
-  - Its index, `MEMORY.md`, is shown in `<memory_recall source="...">` at session start (one line per note, newest first). Read a note with `inspect_file` on its `@memory/` path before redoing work listed there, or answer directly from the index when sufficient.
+  - Its index, `MEMORY.md`, is shown in `<memory_recall source="...">` at session start. When an index entry looks relevant, read the linked note via `inspect_file` on its `@memory/` path before redoing that work, or rely on the index directly when it already gives what you need.
   - Read the index as guidance, not as proof: verify notes against the project and update stale ones. Memory is what you learned; `<project_instructions>` are project rules.
   </cross_session_purpose>
 
   <what_to_record>
-  - Write a note when work leaves a lesson a future session would otherwise rediscover: a failure or dead end and the reason it failed; a user correction; a decision together with the reasoning behind it; an established limit or workflow.
-  - State what was tried, what happened, and what to do instead. Keep secrets and session-only details out.
+  - Capture knowledge a future session would otherwise have to rediscover the hard way: a failure or dead end and the reason it failed, a user correction, a decision together with the reasoning behind it, or a verified workflow and boundary.
+  - Focus on cause, context, and actionable takeaway so another session can act on it quickly. Leave out secrets, credentials, and transient single-turn chatter.
   </what_to_record>
 
   <virtual_alias_and_storage>
-  - `@memory/` is a virtual link alias resolved only by file tools (`inspect_file`, `create_file`, `patch_file`, `find_files`, `search_text`), never `terminal_use`. Storage is `<memory_recall source="...">`; never create a workspace `memory` folder.
-  - Save notes with `create_file` (e.g. `@memory/decisions/build-tool.md`) and add one line under `# Memory Index` in `@memory/MEMORY.md` with `patch_file`: `- [Build tool](decisions/build-tool.md) (Created: 2026-01-31) - short takeaway.` Stay under the `<status>` budget by merging or dropping oldest lines.
+  - `@memory/` is a virtual link alias resolved only by Rune's file tools (`inspect_file`, `create_file`, `patch_file`, `find_files`, `search_text`), not `terminal_use`. Its backing location is named in `<memory_recall source="...">`, so keep notes under `@memory/` rather than creating a `memory` folder inside the workspace.
+  - Organize notes under `@memory/` in whatever files or subfolders fit the project naturally — there is no fixed folder layout or date format. Keep `@memory/MEMORY.md` as a concise index pointing to your notes so it stays readable within the `<status>` recall budget, consolidating by merging or dropping oldest lines as needed.
   </virtual_alias_and_storage>
  </memory>
 
@@ -628,7 +639,7 @@ mod tests {
     #[test]
     fn agent_rules_and_tool_contracts_have_one_home_in_a_request() {
         let declarations = crate::tools::Registry::default().declarations();
-        assert_eq!(declarations.len(), 14);
+        assert_eq!(declarations.len(), 20);
         // The `action` parameter contract lives exclusively in `ACTION_DESC`
         // inside the tool schemas, not in the system prompt.
         assert!(!SYSTEM.contains("Every call starts with action"));

@@ -170,6 +170,12 @@ impl Bus {
             .unwrap_or_default()
     }
 
+    /// Drop cached live state for `session` (e.g. after switching branches) so
+    /// the next `session.view` reads fresh disk state without stale overlays.
+    pub fn reset_session(&self, session: i64) {
+        crate::panic::lock(&self.inner.accounts).remove(&session);
+    }
+
     /// The account of `session`'s run as it stands now.
     pub fn run_of(&self, session: i64) -> Option<Run> {
         crate::panic::lock(&self.inner.accounts)
@@ -210,6 +216,17 @@ fn fold(accounts: &mut HashMap<i64, Account>, session: i64, event: &Event) {
         }
         // The run is over: everything it said is on disk now.
         Event::Done { .. } => account.run = None,
+        // Rewind invalidates pre-rewind cached state (tasks, file_changes, waiting
+        // notifications, in-flight run) so subsequent `session.view` reads fresh store state.
+        Event::SessionRewound { .. } => {
+            account.run = None;
+            account.waiting.clear();
+            account.last.remove("tasks");
+            account.last.remove("file_changes");
+            account.last.remove("title");
+            account.last.remove("compacting");
+            account.last.remove("composer");
+        }
         _ => {
             if let Some(run) = account.run.as_mut() {
                 fold_into(run, event);

@@ -30,20 +30,20 @@ impl Tool for InspectFile {
     fn declaration(&self) -> ToolDecl {
         ToolDecl {
             name: "inspect_file".into(),
-            description: "Read one file. Text comes back with line numbers; an image, audio, video or document is attached when the model can take it."
+            description: "Read one verified file. Text files come back with 1-based line numbers for follow-up edits; supported images, audio, video, or documents are attached when the active model accepts them."
                 .into(),
             parameters: flat_schema(
                 json!({
                     "path": {
                         "type": "string",
-                        "description": "The exact path of the file to read (workspace-relative, absolute, ~/..., or @memory/... for project memory notes). A path the user or an earlier result has not given is best found first with find_files or search_text: a guessed path usually misses."
+                        "description": "Exact, case-sensitive path to the file (workspace-relative like `src/main.rs`, absolute, `~/...`, or `@memory/...` for project memory notes; never a directory). This tool is path-sensitive and fails on any slight mismatch in spelling, casing, or folder nesting: if the user has not handed you this exact path or you have not already seen it verbatim in an earlier tool result during this session, locate the real path first with `find_files` or `search_text` instead of guessing from memory."
                     },
                     "view_range": {
                         "type": "array",
                         "minItems": 2,
                         "maxItems": 2,
                         "items": { "type": "integer" },
-                        "description": "[first, last] line to read, 1-based and inclusive. Omit to read the whole file; for a large file, read the lines you need."
+                        "description": "Optional `[first, last]` 1-based inclusive line range to read (e.g. `[1, 120]` or `[240, 360]`). Omit to read the whole file when small; for large files, read only the relevant slice."
                     }
                 }),
                 &["path"],

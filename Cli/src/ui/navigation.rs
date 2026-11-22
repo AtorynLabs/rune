@@ -10,10 +10,12 @@ impl App {
                 Awaiting::Context
                     | Awaiting::Logs
                     | Awaiting::Shells
+                    | Awaiting::SubAgents
                     | Awaiting::Capabilities
                     | Awaiting::Sessions
                     | Awaiting::UndoFiles { .. }
                     | Awaiting::UndoDiff { .. }
+                    | Awaiting::RewindPreview
             )
         });
         self.panel = panel;
@@ -21,9 +23,11 @@ impl App {
         self.panel_view.reset();
         self.log_open = None;
         self.shell_open = None;
+        self.sub_agent_open = None;
         self.undo_diff = None;
         self.undo_armed = None;
         self.undo_refused = None;
+        self.rewind_armed = None;
         self.cancel_selection();
         self.transcript_dirty = true;
     }

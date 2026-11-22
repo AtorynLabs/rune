@@ -63,7 +63,7 @@ impl Tool for WebFetch {
                     "url": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "The http:// or https:// page to read."
+                        "description": "Full public `http://` or `https://` URL to retrieve and convert to Markdown. Localhost/private-network URLs are blocked; obtain exact doc URLs via `web_search` instead of guessing paths."
                     }
                 }),
                 &["url"],

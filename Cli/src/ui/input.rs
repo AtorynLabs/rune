@@ -362,12 +362,95 @@ fn send(key: Key) {
 /// Read straight from the descriptor, never through `std::io::Stdin`: its
 /// buffer can hold bytes the kernel no longer reports, and the wait before
 /// each read ([`wait_for_input`]) would then sleep on keys already typed.
+/// Cross-chunk unbracketed paste burst tracker.
+///
+/// Termux and Android IMEs frequently deliver pasted multi-line text without
+/// bracketed-paste markers (`ESC[200~…ESC[201~`) and split across multiple
+/// `read_stdin` chunks (often ending or starting a chunk with `\r`, or having
+/// multiple consecutive `\r\r` blank lines). Tracking rapid multi-byte bursts
+/// across reads ensures every `\r` inside a paste decodes as `Key::NewLine`
+/// instead of prematurely submitting `Key::Enter`, while a human single-key
+/// Enter stays 0ms-instant.
+#[derive(Debug, Default)]
+struct PasteBurst {
+    last_read: Option<std::time::Instant>,
+    fast_bytes: usize,
+    active_until: Option<std::time::Instant>,
+}
+
+const PASTE_GAP: std::time::Duration = std::time::Duration::from_millis(30);
+const PASTE_HOLD: std::time::Duration = std::time::Duration::from_millis(120);
+const CR_DWELL_MS: i32 = 25;
+
+impl PasteBurst {
+    fn observe_chunk(&mut self, chunk: &[u8], now: std::time::Instant) {
+        let gap_fast = self
+            .last_read
+            .is_some_and(|prev| now.saturating_duration_since(prev) <= PASTE_GAP);
+        self.last_read = Some(now);
+        let has_esc = chunk.contains(&0x1b);
+        let text_bytes = chunk
+            .iter()
+            .filter(|&&b| b >= 0x20 || b == b'\t' || b == b'\r' || b == b'\n')
+            .count();
+        if has_esc {
+            if chunk.starts_with(b"\x1b[200~") {
+                self.active_until = Some(now + PASTE_HOLD);
+            }
+            self.fast_bytes = 0;
+            return;
+        }
+        let printable = chunk.iter().filter(|&&b| b >= 0x20 || b == b'\t').count();
+        let break_count = chunk.iter().filter(|&&b| b == b'\r' || b == b'\n').count();
+        let has_text_after_break = chunk
+            .iter()
+            .position(|&b| b == b'\r' || b == b'\n')
+            .is_some_and(|idx| chunk[idx + 1..].iter().any(|&b| b >= 0x20 || b == b'\t'));
+        // Never treat bare Enter-only chunks (`\r`, `\r\r`) as paste bursts so
+        // rapid double-Enter confirmations (/undo, /rewind) always stay Key::Enter.
+        if printable == 0 {
+            return;
+        }
+        if gap_fast {
+            self.fast_bytes = self.fast_bytes.saturating_add(text_bytes);
+        } else {
+            self.fast_bytes = text_bytes;
+        }
+        // Only arm paste-burst mode directly when the chunk itself proves multi-line
+        // paste (2+ line breaks or printable text following a break) or rapid
+        // continuation while already inside an active burst. A single-line chunk
+        // ending in one `\r` (e.g. `"/mode full\r"`) relies on the 25ms CR dwell
+        // check: if another chunk arrives within 25ms it arms burst (NewLine),
+        // otherwise it submits normally (Enter).
+        if break_count >= 2 || has_text_after_break || (gap_fast && self.is_active(now)) {
+            self.active_until = Some(now + PASTE_HOLD);
+        }
+    }
+
+    fn is_active(&self, now: std::time::Instant) -> bool {
+        self.active_until.is_some_and(|until| now <= until)
+    }
+
+    fn arm(&mut self, now: std::time::Instant) {
+        self.active_until = Some(now + PASTE_HOLD);
+    }
+
+    fn recently_fast(&self, now: std::time::Instant) -> bool {
+        self.is_active(now)
+            || (self.fast_bytes >= 2
+                && self
+                    .last_read
+                    .is_some_and(|prev| now.saturating_duration_since(prev) <= PASTE_GAP))
+    }
+}
+
 pub fn spawn(tx: Sender<Key>) {
     take_reader(tx);
     SPAWN_ONCE.call_once(|| {
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             let mut pending: Vec<u8> = std::mem::take(&mut *runeengine::panic::lock(typed_early()));
+            let mut burst = PasteBurst::default();
             loop {
                 // A lone `ESC` is the start of every arrow key and also a key in
                 // its own right, so it cannot be decoded until either the rest of a
@@ -389,6 +472,24 @@ pub fn spawn(tx: Sender<Key>) {
                     }
                     continue;
                 }
+                // A lone trailing `\r` held back because it arrived right after
+                // a rapid chunk: wait briefly (`CR_DWELL_MS`) for continuation
+                // bytes of an unbracketed paste split across PTY reads. Do NOT
+                // arm burst until we actually read the next bytes — a terminal
+                // reply like `ESC[0n` must still let `\r` decode as `Key::Enter`.
+                if pending == *b"\r" {
+                    let now = std::time::Instant::now();
+                    if burst.is_active(now) {
+                        pending.clear();
+                        send(Key::NewLine);
+                        continue;
+                    }
+                    if !waiting(CR_DWELL_MS) {
+                        pending.clear();
+                        send(Key::Enter);
+                        continue;
+                    }
+                }
                 honour_gate(&pending);
                 if !wait_for_input() {
                     continue;
@@ -399,16 +500,55 @@ pub fn spawn(tx: Sender<Key>) {
                 match runeengine::platform::read_stdin(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        pending.extend_from_slice(&buf[..n]);
+                        let now = std::time::Instant::now();
+                        let chunk = &buf[..n];
+                        let had_held_cr = pending == *b"\r";
+                        burst.observe_chunk(chunk, now);
+                        // If a held `\r` is immediately followed by non-escape
+                        // text or another line break (multi-chunk Termux paste),
+                        // arm paste-burst mode; if followed by an escape reply
+                        // (e.g. `ESC[0n`), leave burst unarmed so `\r` submits.
+                        if had_held_cr
+                            && !chunk.starts_with(b"\x1b")
+                            && chunk
+                                .iter()
+                                .any(|&b| b >= 0x20 || b == b'\t' || b == b'\r' || b == b'\n')
+                        {
+                            burst.arm(now);
+                        }
+                        pending.extend_from_slice(chunk);
                         // Decode by offset and drop the consumed bytes once: a
                         // burst of keys used to shift the whole buffer per key
                         // and take the sender lock per key (audit T10).
                         let mut at = 0;
                         while at < pending.len() {
-                            match decode_at(&pending[at..], &pending[..at]) {
+                            let slice = &pending[at..];
+                            let before = &pending[..at];
+                            if slice == *b"\r" && !burst.is_active(now) {
+                                // Only hold `\r` for dwell check if preceded by
+                                // characters in this chunk or a rapid burst;
+                                // a human's standalone Enter stays 0ms-instant.
+                                if !before.is_empty() || burst.recently_fast(now) {
+                                    break;
+                                }
+                            }
+                            let decoded = if slice.first() == Some(&b'\r') && burst.is_active(now) {
+                                if slice.starts_with(b"\r\n") {
+                                    Decoded::Key(Key::NewLine, 2)
+                                } else {
+                                    Decoded::Key(Key::NewLine, 1)
+                                }
+                            } else {
+                                decode_at(slice, before)
+                            };
+                            match decoded {
                                 Decoded::Need => break,
                                 Decoded::Skip(used) => at += used,
                                 Decoded::Key(key, used) => {
+                                    if matches!(key, Key::NewLine) && slice.first() == Some(&b'\r')
+                                    {
+                                        burst.arm(now);
+                                    }
                                     at += used;
                                     send(key);
                                 }
@@ -1342,5 +1482,29 @@ mod tests {
         assert!(matches!(decode(b"\x1b]1"), Decoded::Need));
         // Alt+] then typing is not swallowed.
         assert!(matches!(decode(b"\x1b]x"), Decoded::Skip(2)));
+    }
+
+    #[test]
+    fn paste_burst_distinguishes_multiline_paste_from_single_line_enter_and_double_enter() {
+        let t0 = std::time::Instant::now();
+
+        // Single-line command ending with `\r` (e.g. PTY or fast typing) must NOT arm burst immediately.
+        let mut single = PasteBurst::default();
+        single.observe_chunk(b"/mode full\r", t0);
+        assert!(!single.is_active(t0));
+
+        // Bare double-Enter (`\r\r`) must NEVER arm burst (keeps /undo and /rewind confirm working).
+        let mut dbl = PasteBurst::default();
+        dbl.observe_chunk(b"\r\r", t0);
+        assert!(!dbl.is_active(t0));
+
+        // Multi-line unbracketed paste with several Enters arms burst immediately,
+        // and rapid continuation chunks keep burst active so trailing `\r` stays NewLine.
+        let mut paste = PasteBurst::default();
+        paste.observe_chunk(b"line one\rline two\r", t0);
+        assert!(paste.is_active(t0));
+        let t1 = t0 + std::time::Duration::from_millis(10);
+        paste.observe_chunk(b"line three\r", t1);
+        assert!(paste.is_active(t1));
     }
 }

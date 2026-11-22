@@ -16,6 +16,7 @@ Read the relevant topic before changing a global auxiliary value:
 - [Sanitizer](../auxiliary/sanitizer.md): extracts user instructions for classifier review.
 - [Classifier](../auxiliary/classifier.md): reviews proposed actions against the user's policy.
 - [Compact](../auxiliary/compact.md): summarizes older conversation history.
+- [Sub-agents](../auxiliary/sub-agent.md): explicit model pool and concurrency cap for delegated workers.
 - [Title](../auxiliary/title.md): generates session titles.
 - [Shared auxiliary setting](../auxiliary/budgets.md): reasoning/output allowance.
 

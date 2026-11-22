@@ -29,11 +29,11 @@ impl Tool for CreateFile {
                 json!({
                     "path": {
                         "type": "string",
-                        "description": "The file to create or overwrite."
+                        "description": "Exact path of the file to create or replace (workspace-relative, absolute, `~/...`, or `@memory/...`). Parent directories are created if needed. Never pass a directory path or overwrite an existing file without first inspecting it when its contents matter."
                     },
                     "text": {
                         "type": "string",
-                        "description": "The file's complete content."
+                        "description": "The complete UTF-8 file content to write. Everything previously in the file is replaced whole; for targeted edits inside an existing file, prefer `patch_file`."
                     }
                 }),
                 &["path", "text"],
@@ -125,6 +125,9 @@ mod tests {
             .contains("A file that already exists is overwritten"));
         let path_prop = &decl.parameters["properties"]["path"];
         assert_eq!(path_prop["type"], "string");
-        assert_eq!(path_prop["description"], "The file to create or overwrite.");
+        assert!(path_prop["description"]
+            .as_str()
+            .unwrap()
+            .contains("Exact path of the file to create or replace"));
     }
 }

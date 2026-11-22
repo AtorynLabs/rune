@@ -35,6 +35,11 @@ pub struct Options {
     pub emit_dirs: bool,
     /// Package inspection must report unreadable paths and links instead of silently skipping them.
     pub strict: bool,
+    /// Optional model-specified exclusion patterns (`find_files`/`search_text`
+    /// `exclude`). Empty by default — nothing is excluded unless the caller
+    /// explicitly specifies patterns; matching directories are pruned before
+    /// descending so they never consume `max_entries`.
+    pub exclude: Vec<Glob>,
 }
 
 impl Default for Options {
@@ -46,6 +51,7 @@ impl Default for Options {
             hidden: true,
             emit_dirs: false,
             strict: false,
+            exclude: Vec::new(),
         }
     }
 }
@@ -64,8 +70,64 @@ impl Options {
             hidden: true,
             emit_dirs: false,
             strict: false,
+            exclude: Vec::new(),
         }
     }
+
+    pub fn with_exclude(mut self, pattern: Option<&str>) -> Self {
+        if let Some(raw) = pattern.map(str::trim).filter(|s| !s.is_empty()) {
+            self.exclude = compile_excludes(raw);
+        }
+        self
+    }
+}
+
+/// Compile a caller-supplied `exclude` glob expression (supporting `*`, `**`,
+/// `?`, `[a-z]`, `{a,b}`, and `a|b`) into matchers that also prune matching
+/// directories before descending (e.g. `node_modules/**` prunes `node_modules`).
+pub fn compile_excludes(pattern: &str) -> Vec<Glob> {
+    let mut out = Vec::new();
+    for raw in super::glob::expand_braces(pattern) {
+        let trimmed = raw.trim().replace('\\', "/");
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cleaned = trimmed.trim_start_matches("./");
+        if cleaned.is_empty() {
+            continue;
+        }
+        out.push(Glob::new(cleaned));
+        // If caller wrote `node_modules/**` or `**/target/**` or `dist/`, also
+        // prune the directory itself before descending into it.
+        if let Some(prefix) = cleaned
+            .strip_suffix("/**")
+            .or_else(|| cleaned.strip_suffix("/*"))
+            .or_else(|| cleaned.strip_suffix('/'))
+        {
+            if !prefix.is_empty() {
+                let mut dir_glob = Glob::new(prefix);
+                dir_glob.dir_only = true;
+                out.push(dir_glob);
+            }
+        }
+    }
+    out
+}
+
+fn is_excluded(excludes: &[Glob], rel: &str, name: &str, is_dir: bool) -> bool {
+    for glob in excludes {
+        if glob.dir_only && !is_dir {
+            continue;
+        }
+        if glob.is_bare_name() {
+            if glob.matches(name) {
+                return true;
+            }
+        } else if glob.matches(rel) {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone)]
@@ -201,6 +263,10 @@ where
             format!("{rel_dir}/{name}")
         };
 
+        if !opts.exclude.is_empty() && is_excluded(&opts.exclude, &rel, &name, is_dir) {
+            stats.skipped_ignored += 1;
+            continue;
+        }
         if opts.respect_ignore && ignored(rules, &rel, is_dir) {
             stats.skipped_ignored += 1;
             continue;
@@ -396,6 +462,36 @@ mod tests {
         };
         let got = collect(&dir, &opts);
         assert!(got.iter().any(|p| p.starts_with("target/")));
+    }
+
+    #[test]
+    fn explicit_exclude_prunes_directories_while_default_excludes_nothing() {
+        let dir = tree("exclude-prune");
+        std::fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+        std::fs::write(dir.join("node_modules/pkg/index.js"), "x").unwrap();
+        // Default excludes nothing.
+        let base_opts = Options {
+            respect_ignore: false,
+            ..Options::default()
+        };
+        let all = collect(&dir, &base_opts);
+        assert!(all.contains(&"node_modules/pkg/index.js".to_string()));
+        assert!(all.iter().any(|p| p.starts_with("target/")));
+
+        // Explicit exclude prunes node_modules and target before descending.
+        let excl_opts = base_opts
+            .clone()
+            .with_exclude(Some("node_modules|target/**"));
+        let mut seen_paths = Vec::new();
+        let stats = walk(&dir, &excl_opts, |e| {
+            seen_paths.push(e.rel);
+            true
+        })
+        .unwrap();
+        assert!(!seen_paths.iter().any(|p| p.starts_with("node_modules")));
+        assert!(!seen_paths.iter().any(|p| p.starts_with("target")));
+        assert!(seen_paths.contains(&"src/lib.rs".to_string()));
+        assert!(stats.skipped_ignored >= 2);
     }
 
     #[test]

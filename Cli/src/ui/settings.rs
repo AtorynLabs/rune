@@ -2,7 +2,7 @@
 //! Page ancestry is explicit. Esc cancels an editor, then returns to its parent;
 //! it never shortcuts a provider detail page directly to Overview.
 
-use super::ansi::{self, ACCENT, BOLD, MUTED, REMOVED, RESET, RULE, TEXT};
+use super::ansi::{self, ACCENT, BOLD, MUTED, OK, REMOVED, RESET, RULE, TEXT};
 use super::draw::{thousands, Hit, Sink};
 use super::input::Key;
 use super::{panels, theme, App, Awaiting, Panel};
@@ -26,6 +26,7 @@ pub enum Page {
     Overview,
     Models,
     Generation,
+    SubAgentModels,
     Connections,
     Provider(String),
     AddProvider,
@@ -68,6 +69,7 @@ impl Page {
     fn parent(&self) -> Option<Page> {
         match self {
             Self::Overview => None,
+            Self::SubAgentModels => Some(Self::Generation),
             Self::Provider(_) | Self::AddProvider => Some(Self::Connections),
             Self::Setup(_) => Some(Self::AddProvider),
             Self::Themes => Some(Self::Appearance),
@@ -92,6 +94,7 @@ impl Page {
             Self::Overview => "Overview",
             Self::Models => "Models",
             Self::Generation => "Generation",
+            Self::SubAgentModels => "Sub-agent models",
             Self::Connections => "Connections",
             Self::Runtime => "Runtime",
             Self::Provider(name) | Self::Setup(name) => name,
@@ -119,6 +122,7 @@ impl Page {
             Self::Runtime => 4,
             Self::Tools | Self::WebProviders { .. } | Self::AddWebProvider { .. } => 5,
             Self::Appearance | Self::Themes => 6,
+            Self::SubAgentModels => 2,
         }
     }
 }
@@ -158,6 +162,15 @@ pub(crate) struct DeferredConfig {
     pub due: Instant,
 }
 
+#[derive(Clone, Debug)]
+pub struct ShortcutCapture {
+    pub id: String,
+    pub title: String,
+    pub default_chord: String,
+    pub detected: Option<String>,
+    pub error: Option<String>,
+}
+
 #[derive(Default)]
 pub struct State {
     /// What a vendor offered when last asked (`service.options`): routes, zones.
@@ -166,6 +179,7 @@ pub struct State {
     parents: Vec<Location>,
     pub tabs: bool,
     pub editor: Option<Editor>,
+    pub shortcut_capture: Option<ShortcutCapture>,
     pub width: usize,
     pub height: usize,
     text_rows: Vec<super::editor::Row>,
@@ -175,13 +189,17 @@ pub struct State {
     pub(crate) serial: u64,
     pub(crate) deferred_apply: Vec<DeferredApply>,
     pub(crate) deferred_config: Vec<DeferredConfig>,
+    pub(crate) in_flight_apply: HashMap<String, (u64, String)>,
     setup: Option<ProviderDraft>,
 }
 
 impl State {
-    #[cfg(test)]
     pub(crate) fn has_deferred_apply(&self) -> bool {
         !self.deferred_apply.is_empty()
+    }
+
+    pub(crate) fn has_in_flight_apply(&self) -> bool {
+        !self.in_flight_apply.is_empty()
     }
 
     pub(crate) fn has_deferred_config(&self, key: &str) -> bool {
@@ -202,7 +220,7 @@ impl State {
 
     /// Keep the shared ancestry, including the cursor/query in every ancestor.
     pub fn navigate(&mut self, page: Page) {
-        if self.editor.is_some() {
+        if self.editor.is_some() || self.shortcut_capture.is_some() {
             return;
         }
         let mut path = vec![page.clone()];
@@ -232,11 +250,29 @@ impl State {
 
     /// False only at the root: the caller then closes Settings.
     pub fn back(&mut self) -> bool {
-        // A connection being added is left whole, never half-filled: Esc or
-        // Cancel in any of its questions goes back to the list it was chosen
-        // from, with nothing saved (owner, 2026-10-23).
-        let adding = matches!(self.location.page, Page::Setup(_));
-        if self.editor.take().is_some() && !adding {
+        if self.shortcut_capture.take().is_some() {
+            return true;
+        }
+        // Closing an open field editor always steps back one level to its form/page
+        // (including Add Provider Setup), never discarding the whole form draft.
+        if self.editor.take().is_some() {
+            return true;
+        }
+        // Stepping out of the top section tab bar returns focus to the current page.
+        if self.tabs {
+            self.tabs = false;
+            return true;
+        }
+        // On searchable model pages, Esc first clears/leaves search focus before
+        // navigating up to the parent page.
+        if matches!(self.location.page, Page::Models | Page::SubAgentModels)
+            && self.location.focus == ModelFocus::Search
+            && !self.location.query.is_empty()
+        {
+            self.location.query.clear();
+            self.location.cursor = 0;
+            self.location.editing.reset();
+            self.location.row = 0;
             return true;
         }
         if let Some(parent) = self.parents.pop() {
@@ -364,6 +400,14 @@ pub enum Field {
         provider: String,
         model: String,
     },
+    ModelCustomReasoning {
+        provider: String,
+        model: String,
+    },
+    ModelCustomReasoningNew {
+        provider: String,
+        model: String,
+    },
     /// The inputs the person vouches this model may be shown, published or
     /// not: a gateway whose /models says nothing about its models is the
     /// person's to settle (owner, 2026-11-09).
@@ -439,6 +483,7 @@ impl Editor {
         match &self.field {
             Field::Global(k) => k.ends_with(".excluded_tools") || k.ends_with(".context_tools"),
             Field::ModelReasoning { .. } => self.choices.iter().any(|c| c != "off" && c != "on"),
+            Field::ModelCustomReasoning { .. } => true,
             Field::ModelModalities { .. } => true,
             _ => false,
         }
@@ -709,6 +754,27 @@ fn aux_thinking_choices(app: &App, role: &str) -> Vec<String> {
         // Custom/unlisted model ID with no published catalog: allow binary on/off.
         return vec!["off".into(), "on".into()];
     };
+    if m.has_custom_reasoning() {
+        let custom = m.custom_reasoning.as_ref().unwrap();
+        let mut levels = m.effort_choices(api);
+        if !levels.is_empty() {
+            if custom.iter().any(|x| x.eq_ignore_ascii_case("off")) {
+                levels.insert(0, "off".to_string());
+            }
+            return levels;
+        }
+        let mut binary = Vec::new();
+        if custom.iter().any(|x| x.eq_ignore_ascii_case("off")) {
+            binary.push("off".to_string());
+        }
+        if custom.iter().any(|x| x.eq_ignore_ascii_case("on")) {
+            binary.push("on".to_string());
+        }
+        return binary;
+    }
+    if m.reasoning_support().is_none() && api != "9router" {
+        return vec!["off".into(), "on".into()];
+    }
     let raw_choices = m.reasoning_choices(api);
     if raw_choices.is_empty() {
         return Vec::new();
@@ -977,6 +1043,16 @@ pub enum Kind {
     Sidebar,
     ReloadClassifier,
     Theme(theme::ThemeMode),
+    Shortcut(String),
+    ResetShortcuts,
+    SubAgentToggle {
+        provider: String,
+        id: String,
+    },
+    SubAgentAdd {
+        provider: String,
+        id: String,
+    },
 }
 
 pub struct Row {
@@ -1071,6 +1147,7 @@ pub fn rows(app: &App) -> Vec<Row> {
         Page::ModelTierPricing { provider, model } => model_tier_rows(app, provider, model),
         Page::ModelBusyPricing { provider, model } => model_busy_rows(app, provider, model),
         Page::Generation => sampling_rows(app),
+        Page::SubAgentModels => sub_agent_model_rows(app),
         Page::Connections | Page::Provider(_) => provider_rows(app),
         Page::WebProviders { service } => web_provider_rows(app, *service),
         Page::AddWebProvider { service } => web_add_rows(app, *service),
@@ -1223,8 +1300,28 @@ fn model_setup_rows(app: &App, draft: &ProviderDraft) -> Vec<Row> {
             .help("Which wire this endpoint speaks. OpenAI-compatible: POST /chat/completions with an Authorization: Bearer token. Anthropic-compatible: POST /v1/messages with an x-api-key header. The base URL stays the endpoint's own; Rune does not guess the format from the address."),
         );
     }
+    let base_url_conflict = (!url.trim().is_empty())
+        .then(|| {
+            let target = url.trim().trim_end_matches('/');
+            provider_list(app).into_iter().find_map(|p| {
+                let existing = p["base_url"].as_str()?.trim().trim_end_matches('/');
+                if existing.eq_ignore_ascii_case(target) {
+                    p["name"].as_str().map(String::from)
+                } else {
+                    None
+                }
+            })
+        })
+        .flatten();
+    let url_note = if let Some(ref existing_name) = base_url_conflict {
+        format!("Warning: endpoint URL matches existing connection `{existing_name}`.")
+    } else if required {
+        "This provider needs an account-specific endpoint.".to_string()
+    } else {
+        "Empty uses the provider's preset endpoint.".to_string()
+    };
     rows.extend([
-        Row::new(Kind::Edit(Field::SetupUrl), "API base URL", if url.is_empty() { "[ Required ↵ ]".into() } else { format!("[ {url} ↵ ]") }).help(endpoint_help).note(if required { "This provider needs an account-specific endpoint." } else { "Empty uses the provider's preset endpoint." }),
+        Row::new(Kind::Edit(Field::SetupUrl), "API base URL", if url.is_empty() { "[ Required ↵ ]".into() } else { format!("[ {url} ↵ ]") }).help(endpoint_help).note(url_note),
         Row::new(Kind::Edit(Field::SetupKeyName), "Key name", if draft.key_name.trim().is_empty() { "[ Name this key ↵ ]".to_string() } else { format!("[ {} ↵ ]", draft.key_name) }).help("Every key carries its own label, so a ring can be told apart at a glance. Rune does not invent one."),
         Row::new(Kind::Edit(Field::SetupKey), "API key", if draft.key.is_empty() { "[ Set API key ↵ ]".into() } else { "••••••••  [ edit ↵ ]".into() }).help(hint),
         Row::new(Kind::ConnectModel, "Connect", "Connect →".into()).help("Check account access and save the connection. This contacts your endpoint; it does not prove every model or capability. Non-secret choices go to rune.toml; credentials stay in the vault."),
@@ -1282,21 +1379,6 @@ fn focus_model_field(app: &mut App) {
     );
 }
 
-fn ask_model_field(app: &mut App) -> bool {
-    let Some(draft) = app.preferences.setup.as_ref().filter(|p| !p.service) else {
-        return false;
-    };
-    if model_url_missing(app, draft) {
-        edit_now(app, Field::SetupUrl, "API base URL", "");
-        true
-    } else if draft.key.is_empty() {
-        edit_now(app, Field::SetupKey, "API key", "");
-        true
-    } else {
-        false
-    }
-}
-
 fn connect_model(app: &mut App, driver: &mut Driver) {
     let Some(draft) = app.preferences.setup.as_ref() else {
         return;
@@ -1328,16 +1410,16 @@ fn connect_model(app: &mut App, driver: &mut Driver) {
         );
         return;
     }
-    // Saving under a name in use would replace that connection whole.
-    if provider_list(app)
-        .into_iter()
-        .any(|p| p["name"].as_str() == Some(draft.name.trim()))
-    {
+    // Saving under a name in use (case-insensitive) would create ambiguity or overwrite.
+    if let Some(existing) = provider_list(app).into_iter().find_map(|p| {
+        p["name"]
+            .as_str()
+            .filter(|n| n.eq_ignore_ascii_case(draft.name.trim()))
+    }) {
         notice(
             app,
             &format!(
-                "A connection named {} already exists. Choose another connection name.",
-                draft.name.trim()
+                "A connection named `{existing}` already exists. Choose another connection name."
             ),
             Tone::Error,
         );
@@ -1562,38 +1644,49 @@ fn model_config_rows(app: &App, provider: &str, model: &str) -> Vec<Row> {
             }),
             "Reasoning",
             info.as_ref().map(|m| {
+                if m.has_custom_reasoning() {
+                    return "Overridden by Custom Reasoning".into();
+                }
                 let api = provider_api(app, provider);
-                let choices = m.reasoning_choices(api);
-                if choices.is_empty() { "Unsupported / unknown".into() }
+                let choices = m.provider_reasoning_choices(api);
+                if choices.is_empty() { "Not reported by provider".into() }
                 else if m.thinking_required && m.efforts.is_empty() && api != "9router" { "On (Mandatory)".into() }
                 else {
                     let options: Vec<_> = m.reasoning_options.as_ref().unwrap_or(&choices)
                         .iter().filter(|option| choices.contains(option)).cloned().collect();
                     let active = if app.provider() == provider && app.model() == model {
-                        let effort_opts: Vec<String> = if m.route_default_level(api) {
-                            std::iter::once(super::ROUTE_DEFAULT.to_string())
-                                .chain(options.iter().cloned())
-                                .collect()
-                        } else {
-                            options.clone()
-                        };
-                        app.effort_choice(&effort_opts)
+                        app.effort_choice(&options)
                     } else if !m.starts_thinking(api) {
                         "off".to_string()
                     } else if let Some(eff) = m.starting_effort(api) {
                         eff
-                    } else if m.route_default_level(api) {
-                        super::ROUTE_DEFAULT.to_string()
                     } else {
-                        "on".to_string()
+                        options
+                            .iter()
+                            .find(|c| *c != "off")
+                            .cloned()
+                            .unwrap_or_else(|| "on".to_string())
                     };
                     format!("{active} · {}", options.join(", "))
                 }
-            }).unwrap_or_else(|| "Unsupported / unknown".into()),
+            }).unwrap_or_else(|| "Not reported by provider".into()),
         )
         .help(&router_off_hint(provider_api(app, provider), info.as_ref())
-            .map(|(_, help)| format!("Configure reasoning support and effort levels for this model. {help}"))
-            .unwrap_or_else(|| "Configure reasoning support and effort levels for this model".into())),
+            .map(|(_, help)| format!("Provider-reported reasoning options (disable Custom Reasoning to use). {help}"))
+            .unwrap_or_else(|| "Provider-reported reasoning options (disable Custom Reasoning to use)".into())),
+        Row::new(
+            Kind::Edit(Field::ModelCustomReasoning {
+                provider: provider.into(),
+                model: model.into(),
+            }),
+            "Custom Reasoning",
+            info.as_ref()
+                .and_then(|m| m.custom_reasoning.as_ref())
+                .filter(|v| !v.is_empty())
+                .map(|v| format!("Active · {}", v.join(", ")))
+                .unwrap_or_else(|| "Disabled".into()),
+        )
+        .help("User-defined reasoning override (minimal, low, medium, high, xhigh, max, ultra, etc.) sent verbatim. Clear to disable and use provider Reasoning."),
         Row::new(
             Kind::Edit(Field::ModelModalities {
                 provider: provider.into(),
@@ -1974,22 +2067,20 @@ fn knob_choices(app: &App, key: &str) -> Option<Vec<String>> {
         if let Some(arr) = k["choices"].as_array() {
             for v in arr {
                 if let Some(s) = v.as_str() {
-                    if s != "off" && s != "none" && s != "disabled" && !list.iter().any(|x| x == s)
+                    if s != "off"
+                        && s != "none"
+                        && s != "disabled"
+                        && s != super::ROUTE_DEFAULT
+                        && !list.iter().any(|x| x == s)
                     {
                         list.push(s.to_string());
                     }
                 }
             }
         }
-        let route_default = list.iter().any(|s| s == super::ROUTE_DEFAULT);
-        list.retain(|s| s != super::ROUTE_DEFAULT);
         runeengine::settings::providers::sort_efforts(&mut list);
         if list.is_empty() {
             return None;
-        }
-        // Off, the route's own level, then the levels from least to most.
-        if route_default {
-            list.insert(0, super::ROUTE_DEFAULT.to_string());
         }
         if !thinking_required {
             list.insert(0, "off".to_string());
@@ -2189,15 +2280,6 @@ fn sampling_rows(app: &App) -> Vec<Row> {
                     help.push(' ');
                     help.push_str(explanation);
                 }
-                if key == "effort"
-                    && choices
-                        .as_ref()
-                        .is_some_and(|c| c.iter().any(|x| x == super::ROUTE_DEFAULT))
-                {
-                    help.push_str(
-                        " Route default asks for no level: the route decides whether and how much to think (a level in the model's name included; some routes do not think unless asked).",
-                    );
-                }
                 let mut row =
                     Row::new(Kind::Edit(Field::Knob(key.into())), label, disp_val).help(&help);
                 if let Some((note, _)) = off_hint {
@@ -2223,140 +2305,163 @@ fn sampling_rows(app: &App) -> Vec<Row> {
             .unwrap_or("Requires CLASSIFIER.md and Auto/Full mode")
             .into(),
     ));
-    for field in runeengine::settings::configuration::FIELDS
-        .iter()
-        .filter(|f| {
-            ["classifier.", "compact.", "title.", "sanitizer."]
-                .iter()
-                .any(|prefix| f.key.starts_with(prefix))
-        })
-    {
-        let value = field
-            .key
-            .split('.')
-            .fold(&app.settings["configuration"], |v, k| &v[k]);
-        let role = field.key.split('.').next().unwrap_or("");
-        if field.key.ends_with(".thinking") {
-            let (p_name, m_id, _, _) = aux_model_spec(app, role);
-            let info = app.lookup_model_info(&p_name, &m_id);
-            let api = provider_api(app, &p_name);
-            let choices = aux_thinking_choices(app, role);
-            if choices.is_empty() {
-                out.push(
-                    Row::new(Kind::Fact, field.key, "Unavailable".into())
-                        .help(field.help)
-                        .note("Not supported by this model or disabled in Alt+C."),
-                );
-            } else if choices.len() == 1
-                && info.as_ref().is_some_and(|m| {
-                    m.thinking_required && m.efforts.is_empty() && api != "9router"
-                })
-            {
-                out.push(
-                    Row::new(Kind::Fact, field.key, "On (Mandatory)".into())
-                        .help(field.help)
-                        .note("Mandatory for this model."),
-                );
-            } else {
-                let curr = aux_thinking_current(app, role, value, &choices);
-                let disp = if choices.len() > 1 {
-                    let labels: Vec<&str> = choices.iter().map(String::as_str).collect();
-                    format!("{} · {}", fixed_pill(&curr, &labels), choices.join(", "))
-                } else {
-                    curr
-                };
-                out.push(
-                    Row::new(Kind::Edit(Field::Global(field.key.into())), field.key, disp)
-                        .help(field.help),
-                );
-            }
-            continue;
-        }
-        let shown = if value.is_null()
-            || value.as_str() == Some("auto")
-            || value.as_str() == Some("null")
+    for prefix in [
+        "classifier.",
+        "compact.",
+        "sub_agent.",
+        "title.",
+        "sanitizer.",
+    ] {
+        for field in runeengine::settings::configuration::FIELDS
+            .iter()
+            .filter(|f| f.key.starts_with(prefix))
         {
-            if field.key.ends_with(".model") {
-                format!(
-                    "Inherited · {} / {}",
-                    app.provider(),
-                    app.settings["settings"]["model"]
-                        .as_str()
-                        .unwrap_or("selected model")
-                )
-            } else if field.key.ends_with(".timeout") {
-                field.default.trim_matches('"').to_string()
-            } else if field.key.ends_with(".max_output_tokens") {
-                let (_, m_id, max_out, _) = aux_model_spec(app, role);
-                let role_def = serde_json::from_str::<Value>(field.default)
-                    .expect("FIELDS default is valid JSON")
-                    .as_u64()
-                    .expect("output token field has an integer default");
-                let effective = max_out.map(|m| role_def.min(m)).unwrap_or(role_def);
-                match max_out {
-                    Some(m) => format!("Auto · {effective} tokens ({m_id} max: {m})"),
-                    None => format!("Auto · {effective} tokens ({m_id})"),
-                }
-            } else if field.key == "compact.fallback_context_tokens" {
-                let (_, m_id, _, ctx) = aux_model_spec(app, "compact");
-                match ctx {
-                    Some(w) => format!("Auto · {} tokens ({m_id})", thousands(w)),
-                    None => format!(
-                        "Auto · {} tokens (Default · {m_id})",
-                        thousands(
-                            serde_json::from_str::<u64>(field.default)
-                                .expect("FIELDS count default")
-                        )
-                    ),
-                }
-            } else {
-                "Auto".to_string()
-            }
-        } else if field.key.ends_with(".excluded_tools") || field.key.ends_with(".context_tools") {
-            if let Some(arr) = value.as_array() {
-                if arr.is_empty() {
-                    if field.key.ends_with(".context_tools") {
-                        "None (no historical tools)"
-                    } else {
-                        "None (reviews all tools)"
-                    }
-                    .to_string()
-                } else {
-                    format!(
-                        "{} tools {}",
-                        arr.iter().filter(|v| v.is_string()).count(),
-                        if field.key.ends_with(".context_tools") {
-                            "included in context"
-                        } else {
-                            "excluded"
-                        }
+            if field.key == "sub_agent.models" {
+                let pool = sub_agent_pool(app);
+                let active = pool.iter().filter(|(_, _, en)| *en).count();
+                let added = pool.len();
+                out.push(
+                    Row::new(
+                        Kind::Navigate(Page::SubAgentModels),
+                        field.key,
+                        format!("[ {active} active · {added} added, default disabled ↵ ]"),
                     )
+                    .help(field.help)
+                    .note("Enter opens search + horizontal model pool"),
+                );
+                continue;
+            }
+            let value = field
+                .key
+                .split('.')
+                .fold(&app.settings["configuration"], |v, k| &v[k]);
+            let role = field.key.split('.').next().unwrap_or("");
+            if field.key.ends_with(".thinking") {
+                let (p_name, m_id, _, _) = aux_model_spec(app, role);
+                let info = app.lookup_model_info(&p_name, &m_id);
+                let api = provider_api(app, &p_name);
+                let choices = aux_thinking_choices(app, role);
+                if choices.is_empty() {
+                    out.push(
+                        Row::new(Kind::Fact, field.key, "Unavailable".into())
+                            .help(field.help)
+                            .note("Not supported by this model or disabled in Alt+C."),
+                    );
+                } else if choices.len() == 1
+                    && info.as_ref().is_some_and(|m| {
+                        m.thinking_required && m.efforts.is_empty() && api != "9router"
+                    })
+                {
+                    out.push(
+                        Row::new(Kind::Fact, field.key, "On (Mandatory)".into())
+                            .help(field.help)
+                            .note("Mandatory for this model."),
+                    );
+                } else {
+                    let curr = aux_thinking_current(app, role, value, &choices);
+                    let disp = if choices.len() > 1 {
+                        let labels: Vec<&str> = choices.iter().map(String::as_str).collect();
+                        format!("{} · {}", fixed_pill(&curr, &labels), choices.join(", "))
+                    } else {
+                        curr
+                    };
+                    out.push(
+                        Row::new(Kind::Edit(Field::Global(field.key.into())), field.key, disp)
+                            .help(field.help),
+                    );
                 }
+                continue;
+            }
+            let shown = if value.is_null()
+                || value.as_str() == Some("auto")
+                || value.as_str() == Some("null")
+            {
+                if field.key.ends_with(".model") {
+                    format!(
+                        "Inherited · {} / {}",
+                        app.provider(),
+                        app.settings["settings"]["model"]
+                            .as_str()
+                            .unwrap_or("selected model")
+                    )
+                } else if field.key.ends_with(".timeout") {
+                    field.default.trim_matches('"').to_string()
+                } else if field.key.ends_with(".max_output_tokens") {
+                    let (_, m_id, max_out, _) = aux_model_spec(app, role);
+                    let role_def = serde_json::from_str::<Value>(field.default)
+                        .expect("FIELDS default is valid JSON")
+                        .as_u64()
+                        .expect("output token field has an integer default");
+                    let effective = max_out.map(|m| role_def.min(m)).unwrap_or(role_def);
+                    match max_out {
+                        Some(m) => format!("Auto · {effective} tokens ({m_id} max: {m})"),
+                        None => format!("Auto · {effective} tokens ({m_id})"),
+                    }
+                } else if field.key == "compact.fallback_context_tokens" {
+                    let (_, m_id, _, ctx) = aux_model_spec(app, "compact");
+                    match ctx {
+                        Some(w) => format!("Auto · {} tokens ({m_id})", thousands(w)),
+                        None => format!(
+                            "Auto · {} tokens (Default · {m_id})",
+                            thousands(
+                                serde_json::from_str::<u64>(field.default)
+                                    .expect("FIELDS count default")
+                            )
+                        ),
+                    }
+                } else if field.key == "sub_agent.max_concurrent" {
+                    field.default.to_string()
+                } else {
+                    "Auto".to_string()
+                }
+            } else if field.key.ends_with(".excluded_tools")
+                || field.key.ends_with(".context_tools")
+            {
+                if let Some(arr) = value.as_array() {
+                    if arr.is_empty() {
+                        if field.key.ends_with(".context_tools") {
+                            "None (no historical tools)"
+                        } else {
+                            "None (reviews all tools)"
+                        }
+                        .to_string()
+                    } else {
+                        format!(
+                            "{} tools {}",
+                            arr.iter().filter(|v| v.is_string()).count(),
+                            if field.key.ends_with(".context_tools") {
+                                "included in context"
+                            } else {
+                                "excluded"
+                            }
+                        )
+                    }
+                } else {
+                    value.to_string()
+                }
+            } else if field.key.ends_with(".model") && value.is_object() {
+                if let (Some(p), Some(id)) = (
+                    value.get("provider").and_then(Value::as_str),
+                    value.get("id").and_then(Value::as_str),
+                ) {
+                    format!("{p}:{id}")
+                } else {
+                    value.to_string()
+                }
+            } else if let Some(s) = value.as_str() {
+                s.into()
             } else {
                 value.to_string()
-            }
-        } else if field.key.ends_with(".model") && value.is_object() {
-            if let (Some(p), Some(id)) = (
-                value.get("provider").and_then(Value::as_str),
-                value.get("id").and_then(Value::as_str),
-            ) {
-                format!("{p}:{id}")
-            } else {
-                value.to_string()
-            }
-        } else if let Some(s) = value.as_str() {
-            s.into()
-        } else {
-            value.to_string()
-        };
-        out.push(
-            Row::new(
-                Kind::Edit(Field::Global(field.key.into())),
-                field.key,
-                shown,
-            )
-            .help(field.help),
-        );
+            };
+            out.push(
+                Row::new(
+                    Kind::Edit(Field::Global(field.key.into())),
+                    field.key,
+                    shown,
+                )
+                .help(field.help),
+            );
+        }
     }
     out.push(
         Row::new(
@@ -2367,6 +2472,219 @@ fn sampling_rows(app: &App) -> Vec<Row> {
         .help("Available when no turn is running. Missing rules never activate the classifier."),
     );
     out
+}
+
+fn sub_agent_pool(app: &App) -> Vec<(String, String, bool)> {
+    let val = &app.settings["configuration"]["sub_agent"]["models"];
+    val.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let p = item["provider"].as_str()?.to_string();
+            let id = item["id"].as_str()?.to_string();
+            let en = item["enabled"].as_bool().unwrap_or(false);
+            Some((p, id, en))
+        })
+        .collect()
+}
+
+fn save_sub_agent_pool(app: &mut App, entries: &[(String, String, bool)], d: &mut Driver) {
+    let arr: Vec<Value> = entries
+        .iter()
+        .map(|(p, id, en)| serde_json::json!({ "provider": p, "id": id, "enabled": en }))
+        .collect();
+    if !app.settings["configuration"].is_object() {
+        app.settings["configuration"] = serde_json::json!({});
+    }
+    if !app.settings["configuration"]["sub_agent"].is_object() {
+        app.settings["configuration"]["sub_agent"] = serde_json::json!({});
+    }
+    app.settings["configuration"]["sub_agent"]["models"] = Value::Array(arr.clone());
+    let payload = serde_json::to_string(&arr).unwrap_or_else(|_| "[]".into());
+    apply(app, "sub_agent.models", &payload, d);
+}
+
+fn active_sub_agent_using<'a>(app: &'a App, provider: &str, id: &str) -> Option<&'a str> {
+    let target = format!("{provider}:{id}");
+    app.sub_agents
+        .iter()
+        .find(|sa| {
+            matches!(sa.status.as_str(), "running" | "waiting_permission")
+                && sa.model.eq_ignore_ascii_case(&target)
+        })
+        .map(|sa| sa.name.as_str())
+}
+
+fn sub_agent_model_rows(app: &App) -> Vec<Row> {
+    let pool = sub_agent_pool(app);
+    let mut out = vec![Row::new(Kind::Fact, "ADDED MODELS", String::new())];
+    if pool.is_empty() {
+        out.push(Row::new(
+            Kind::Fact,
+            "(none added yet)",
+            "Select a model below to add (default disabled)".into(),
+        ));
+    } else {
+        for (idx, (p, id, on)) in pool.iter().enumerate() {
+            let mark = if *on { "[✓]" } else { "[ ]" };
+            let in_use = active_sub_agent_using(app, p, id).is_some();
+            let state = match (*on, in_use) {
+                (true, true) => "enabled · in use",
+                (true, false) => "enabled",
+                (false, _) => "disabled",
+            };
+            out.push(
+                Row::new(
+                    Kind::SubAgentToggle {
+                        provider: p.clone(),
+                        id: id.clone(),
+                    },
+                    &format!("{}. {mark} {p}:{id}", idx + 1),
+                    state.into(),
+                )
+                .help("Space/Enter toggle enabled · Del/Backspace remove (locked while active)"),
+            );
+        }
+    }
+    out.push(Row::new(Kind::Fact, "ALL MODELS", String::new()));
+    let q = app.preferences.location.query.trim().to_ascii_lowercase();
+    for p in provider_list(app) {
+        let Some(pname) = p["name"].as_str() else {
+            continue;
+        };
+        for m in p["models"].as_array().into_iter().flatten() {
+            let Some(id) = m["id"].as_str() else {
+                continue;
+            };
+            let full = format!("{pname}:{id}");
+            if !q.is_empty() && !full.to_ascii_lowercase().contains(&q) {
+                continue;
+            }
+            let in_use = active_sub_agent_using(app, pname, id).is_some();
+            let status = pool
+                .iter()
+                .find(|(pp, mid, _)| pp == pname && mid == id)
+                .map(|(_, _, en)| match (*en, in_use) {
+                    (true, true) => "[added · active]",
+                    (true, false) => "[added · enabled]",
+                    (false, _) => "[added · disabled]",
+                })
+                .unwrap_or("");
+            out.push(
+                Row::new(
+                    Kind::SubAgentAdd {
+                        provider: pname.to_string(),
+                        id: id.to_string(),
+                    },
+                    &full,
+                    status.to_string(),
+                )
+                .help("Enter adds (disabled by default) or removes if already added"),
+            );
+        }
+    }
+    out
+}
+
+fn sub_agent_models_body(app: &App, rows: &[Row], width: usize) -> (Sink, usize) {
+    let inner = width.saturating_sub(4).max(16);
+    let selected = app
+        .preferences
+        .location
+        .row
+        .min(rows.len().saturating_sub(1));
+    let list_focused = !app.preferences.tabs && app.preferences.location.focus == ModelFocus::List;
+    let mut body = Sink::default();
+    let mut selection_line = 0usize;
+    let mut has_all_models = false;
+
+    for (i, row) in rows.iter().enumerate() {
+        if i == selected {
+            selection_line = body.lines.len();
+        }
+        if row.is_section_header() {
+            if !body.lines.is_empty() {
+                body.push(String::new());
+                if i == selected {
+                    selection_line = body.lines.len();
+                }
+            }
+            body.push(format!("  {ACCENT}{BOLD}{}{RESET}", safe(&row.label)));
+            continue;
+        }
+        match &row.kind {
+            Kind::Fact => {
+                body.push(format!(
+                    "  {MUTED}{}  {}{RESET}",
+                    safe(&row.label),
+                    safe(&row.value)
+                ));
+            }
+            Kind::SubAgentToggle { .. } => {
+                let is_sel = list_focused && i == selected;
+                let chev = if is_sel {
+                    format!("{ACCENT}›{RESET}")
+                } else {
+                    " ".to_string()
+                };
+                let enabled = row.value == "enabled";
+                let status_ink = if enabled { OK } else { MUTED };
+                let label_ink = if is_sel {
+                    format!("{ACCENT}{BOLD}")
+                } else {
+                    TEXT.to_string()
+                };
+                let right = ansi::truncate(&row.value, 12);
+                let left_room = inner.saturating_sub(ansi::width(&right) + 4).max(12);
+                let left = ansi::truncate(&safe(&row.label), left_room);
+                let styled_left = if enabled {
+                    left.replacen("[✓]", &format!("{OK}[✓]{label_ink}"), 1)
+                } else {
+                    left.replacen("[ ]", &format!("{MUTED}[ ]{label_ink}"), 1)
+                };
+                let pad = inner.saturating_sub(2 + ansi::width(&left) + ansi::width(&right));
+                body.push_at(
+                    format!(
+                        "  {chev} {label_ink}{styled_left}{RESET}{}{status_ink}{right}{RESET}",
+                        " ".repeat(pad.max(1))
+                    ),
+                    Hit::Settings(Target::Row(i)),
+                );
+            }
+            Kind::SubAgentAdd { .. } => {
+                has_all_models = true;
+                let is_sel = list_focused && i == selected;
+                let chev = if is_sel {
+                    format!("{ACCENT}›{RESET}")
+                } else {
+                    format!("{MUTED}›{RESET}")
+                };
+                let label_ink = if is_sel {
+                    format!("{ACCENT}{BOLD}")
+                } else {
+                    TEXT.to_string()
+                };
+                let right = if row.value.is_empty() {
+                    String::new()
+                } else {
+                    format!("  {ACCENT}{}{RESET}", safe(&row.value))
+                };
+                let left_room = inner.saturating_sub(ansi::width(&right) + 4).max(12);
+                let left = ansi::truncate(&safe(&row.label), left_room);
+                body.push_at(
+                    format!("  {chev} {label_ink}{left}{RESET}{right}"),
+                    Hit::Settings(Target::Row(i)),
+                );
+            }
+            _ => {}
+        }
+    }
+    if !has_all_models {
+        body.push(format!(
+            "  {MUTED}No matching models across active connections.{RESET}"
+        ));
+    }
+    (body, selection_line)
 }
 
 fn provider_rows(app: &App) -> Vec<Row> {
@@ -3075,7 +3393,10 @@ fn screen_rows(app: &App) -> Vec<Row> {
         })
         .collect();
     }
-    vec![
+    let cfg = super::runtime_configuration().snapshot();
+    let custom_count = super::shortcuts::overrides_map(&cfg).len();
+    let mut out = vec![
+        Row::new(Kind::Fact, "THEMES", String::new()),
         Row::new(
             Kind::Navigate(Page::Themes),
             "Color theme",
@@ -3092,7 +3413,36 @@ fn screen_rows(app: &App) -> Vec<Row> {
         .help(
             "Show context, output, cache and spend beside the conversation. Saved across sessions.",
         ),
-    ]
+        Row::new(Kind::Fact, "SHORTCUTS", String::new()),
+    ];
+    for def in super::shortcuts::ALL {
+        let chord = super::shortcuts::active_chord(def.id, &cfg);
+        let customized = super::shortcuts::is_custom(def.id, &cfg);
+        let desc = if customized {
+            format!(
+                "Custom (default: {}) · {}",
+                def.default_chord, def.description
+            )
+        } else {
+            def.description.to_string()
+        };
+        out.push(
+            Row::new(Kind::Shortcut(def.id.into()), def.title, chord)
+                .note(desc)
+                .help("Press Enter to rebind via key capture (min 2 keys, conflict-checked). Overrides save to [shortcuts] in rune.toml."),
+        );
+    }
+    if custom_count > 0 {
+        out.push(
+            Row::new(
+                Kind::ResetShortcuts,
+                "Reset all shortcuts",
+                format!("[ Reset {custom_count} custom ↵ ]"),
+            )
+            .help("Restore all shortcuts to Rune defaults and remove [shortcuts] overrides from rune.toml."),
+        );
+    }
+    out
 }
 
 fn tool_config_row(app: &App, key: &str, label: &str, note: &str) -> Option<Row> {
@@ -3705,6 +4055,7 @@ fn field_placeholder(app: &App, field: &Field) -> Option<String> {
         Field::BaseUrl(_) | Field::ServiceUrl(..) => Some("empty: the default address".into()),
         Field::SetupUrl => Some("e.g. http://localhost:8888".into()),
         Field::ServiceRouteText(..) => None,
+        Field::ModelCustomReasoningNew { .. } => Some("e.g. extreme or 16384".into()),
         _ => None,
     }
 }
@@ -4049,6 +4400,49 @@ fn layout(
                     text_rows.push(geometry);
                 }
             }
+            Page::SubAgentModels => {
+                let (lines, (r, c), geometry) = input_box(
+                    "Search sub-agent models",
+                    &state.location.query,
+                    state.location.cursor,
+                    false,
+                    state.location.editing.selected(&state.location.query, state.location.cursor),
+                    "Type to filter provider:model_id across all connections…",
+                    inner,
+                );
+                if state.location.focus == ModelFocus::Search && !state.tabs {
+                    cursor = Some((head.lines.len() + r + 1, c + 3));
+                }
+                if height >= 16 {
+                    let row = text_rows.len();
+                    text_rows.push(geometry);
+                    for (index, l) in lines.into_iter().enumerate() {
+                        let target = if index == r {
+                            Target::Text { row, editor: None }
+                        } else {
+                            Target::Search
+                        };
+                        if index == r {
+                            head.push_at(format!("  {l}"), Hit::Settings(target));
+                        } else {
+                            head.chrome(format!("  {l}"), Hit::Settings(target));
+                        }
+                    }
+                } else {
+                    let projection = super::editor::Projection::plain(&state.location.query);
+                    let (geometry, col) =
+                        projection.window(state.location.cursor, width.saturating_sub(11), 11);
+                    if state.location.focus == ModelFocus::Search && !state.tabs {
+                        cursor = Some((head.lines.len() + 1, col));
+                    }
+                    let row = text_rows.len();
+                    head.push_at(
+                        format!("  {TEXT}Search: {}{RESET}", geometry.styled(state.location.editing.selected(&state.location.query, state.location.cursor))),
+                        Hit::Settings(Target::Text { row, editor: None }),
+                    );
+                    text_rows.push(geometry);
+                }
+            }
             // The knobs are this session's; the AUXILIARY rows below them are
             // `rune.toml`'s and hold for every session — the header says which.
             Page::Generation if height >= 20 => head.push(format!(
@@ -4159,7 +4553,58 @@ fn layout(
     let mut body = Sink::default();
     let mut body_cursor = None;
     let mut selection_line = 0;
-    if let Some(e) = &state.editor {
+    if let Some(cap) = &state.shortcut_capture {
+        let center_line = |raw: &str| -> String {
+            let w = ansi::width(raw);
+            let pad = width.saturating_sub(w) / 2;
+            format!("{}{raw}", " ".repeat(pad))
+        };
+        let shown = cap
+            .detected
+            .as_deref()
+            .unwrap_or("Waiting for key combination…");
+        let badge_ink = if cap.error.is_some() {
+            REMOVED
+        } else if cap.detected.is_some() {
+            OK
+        } else {
+            ACCENT
+        };
+        let badge_line = center_line(&format!(
+            "{ACCENT}[ {badge_ink}{BOLD}{}{ACCENT} ]{RESET}",
+            safe(shown)
+        ));
+        let mut msg_lines: Vec<String> = Vec::new();
+        if let Some(err) = &cap.error {
+            for l in ansi::wrap(err, inner) {
+                msg_lines.push(center_line(&format!("{REMOVED}{l}{RESET}")));
+            }
+        } else if let Some(valid) = &cap.detected {
+            msg_lines.push(center_line(&format!(
+                "{OK}Valid combination ({}). Press Enter to save to rune.toml.{RESET}",
+                safe(valid)
+            )));
+        } else {
+            msg_lines.push(center_line(&format!(
+                "{MUTED}Press a 2-3 key combination (e.g. Ctrl+K, Alt+D, Shift+Tab).{RESET}"
+            )));
+        }
+        let actions_line = center_line(&format!(
+            "{MUTED}[Enter] Apply   ·   [Backspace] Reset default   ·   [Esc] Cancel{RESET}"
+        ));
+        let block_height = 1 + 1 + msg_lines.len() + 1 + 1;
+        let top_pad = capacity.saturating_sub(block_height) / 2;
+        for _ in 0..top_pad {
+            body.push(String::new());
+        }
+        body.push(badge_line);
+        body.push(String::new());
+        for line in msg_lines {
+            body.push(line);
+        }
+        body.push(String::new());
+        body.push(actions_line);
+    } else if let Some(e) = &state.editor {
         if e.is_aux() {
             body.push(format!(
                 "  {REMOVED}{BOLD}SENSITIVE PARAMETER{RESET}  {REMOVED}— Requires double confirmation to apply.{RESET}"
@@ -4185,6 +4630,20 @@ fn layout(
                 body.push(format!("  {TEXT}{BOLD}{}{RESET}", safe(&e.title)));
                 body.push(String::new());
                 for (ci, choice) in e.choices.iter().enumerate() {
+                    let is_add_new = choice == "+ Add new...";
+                    if is_add_new {
+                        let is_focused_choice = e.button == CHOICES_FOCUS && e.cursor == ci;
+                        let (cursor_mark, text_style) = if is_focused_choice {
+                            (format!("{ACCENT}❯{RESET} "), format!("{ACCENT}{BOLD}"))
+                        } else {
+                            ("  ".to_string(), format!("{ACCENT}"))
+                        };
+                        body.push_at(
+                            format!("  {cursor_mark}[+] {text_style}Add new…{RESET}"),
+                            Hit::Settings(Target::Choice(ci)),
+                        );
+                        continue;
+                    }
                     let is_checked = if e.is_multi_choice() {
                         e.text.split(',').any(|s| s.trim() == choice)
                     } else {
@@ -4417,6 +4876,10 @@ fn layout(
         }
     } else if page == &Page::Models {
         body = model_body(app, &rs, width, capacity);
+    } else if page == &Page::SubAgentModels {
+        let (s, sel_line) = sub_agent_models_body(app, &rs, width);
+        body = s;
+        selection_line = sel_line;
     } else {
         for (i, row) in rs.iter().enumerate() {
             if i == selected {
@@ -4671,6 +5134,8 @@ fn draw_row(row: &Row, selected: bool, width: usize, split_override: Option<usiz
                 | Field::ModelBusyInput { .. }
                 | Field::ModelBusyOutput { .. }
                 | Field::ModelReasoning { .. }
+                | Field::ModelCustomReasoning { .. }
+                | Field::ModelCustomReasoningNew { .. }
                 | Field::ModelModalities { .. }
         ) | Kind::Sidebar
     ) && width >= 54
@@ -4698,6 +5163,8 @@ fn draw_row(row: &Row, selected: bool, width: usize, split_override: Option<usiz
     } else {
         let detail = if row.note.is_empty() {
             value
+        } else if matches!(row.kind, Kind::Shortcut(_)) {
+            format!("{}  {}", ansi::pad(&value, 16), safe(&row.note))
         } else if matches!(row.kind, Kind::AddService(_)) {
             // The vendor list is a table: what a vendor needs, then what it
             // is, each in its own column whatever the first one says.
@@ -5146,6 +5613,60 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
         }
         return true;
     }
+    if let Some(mut cap) = app.preferences.shortcut_capture.take() {
+        match key {
+            Key::Enter => {
+                if let Some(ref chord) = cap.detected {
+                    if cap.error.is_none() {
+                        match super::shortcuts::save_override(&cap.id, Some(chord)) {
+                            Ok(()) => notice(
+                                app,
+                                &format!("{} bound to {chord} (saved to rune.toml).", cap.title),
+                                Tone::Good,
+                            ),
+                            Err(err) => {
+                                notice(app, &format!("Could not save shortcut: {err}"), Tone::Error)
+                            }
+                        }
+                        return true;
+                    }
+                }
+                cap.error =
+                    Some("Press a valid 2-3 key combination first, or Esc to cancel.".into());
+                app.preferences.shortcut_capture = Some(cap);
+            }
+            Key::Backspace | Key::Delete => match super::shortcuts::save_override(&cap.id, None) {
+                Ok(()) => notice(
+                    app,
+                    &format!("{} reset to default ({}).", cap.title, cap.default_chord),
+                    Tone::Good,
+                ),
+                Err(err) => notice(
+                    app,
+                    &format!("Could not reset shortcut: {err}"),
+                    Tone::Error,
+                ),
+            },
+            Key::Mouse(_) => {
+                app.preferences.shortcut_capture = Some(cap);
+            }
+            other => {
+                let cfg = super::runtime_configuration().snapshot();
+                match super::shortcuts::validate_rebind(&cap.id, other, &cfg) {
+                    Ok(chord) => {
+                        cap.detected = Some(chord);
+                        cap.error = None;
+                    }
+                    Err(msg) => {
+                        cap.detected = super::shortcuts::format_key(other);
+                        cap.error = Some(msg);
+                    }
+                }
+                app.preferences.shortcut_capture = Some(cap);
+            }
+        }
+        return true;
+    }
     if let Some(ref e) = app.preferences.editor {
         let is_model_cfg = matches!(
             e.field,
@@ -5161,6 +5682,8 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
                 | Field::ModelBusyInput { .. }
                 | Field::ModelBusyOutput { .. }
                 | Field::ModelReasoning { .. }
+                | Field::ModelCustomReasoning { .. }
+                | Field::ModelCustomReasoningNew { .. }
                 | Field::ModelModalities { .. }
         );
         if !is_model_cfg && app.preferences.pending.is_some() {
@@ -5179,6 +5702,27 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
                     e.confirm_apply_at = None;
                     if e.is_multi_choice() {
                         if let Some(choice) = e.choices.get(e.cursor).cloned() {
+                            if choice == "+ Add new..." {
+                                if let Field::ModelCustomReasoning { provider, model } =
+                                    e.field.clone()
+                                {
+                                    let row = Row::new(
+                                        Kind::Edit(Field::ModelCustomReasoningNew {
+                                            provider: provider.clone(),
+                                            model: model.clone(),
+                                        }),
+                                        "Add custom reasoning",
+                                        String::new(),
+                                    )
+                                    .help("Enter a custom reasoning level name or token budget (e.g. extreme, 16384). Press Apply to add it.");
+                                    open_editor(
+                                        app,
+                                        Field::ModelCustomReasoningNew { provider, model },
+                                        &row,
+                                    );
+                                    return true;
+                                }
+                            }
                             toggle_tool(&mut e.text, &choice);
                         }
                         return true;
@@ -5275,6 +5819,25 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
                 let e = app.preferences.editor.as_mut().unwrap();
                 e.confirm_apply_at = None;
                 if let Some(tool) = e.choices.get(e.cursor).cloned() {
+                    if tool == "+ Add new..." {
+                        if let Field::ModelCustomReasoning { provider, model } = e.field.clone() {
+                            let row = Row::new(
+                                Kind::Edit(Field::ModelCustomReasoningNew {
+                                    provider: provider.clone(),
+                                    model: model.clone(),
+                                }),
+                                "Add custom reasoning",
+                                String::new(),
+                            )
+                            .help("Enter a custom reasoning level name or token budget (e.g. extreme, 16384). Press Apply to add it.");
+                            open_editor(
+                                app,
+                                Field::ModelCustomReasoningNew { provider, model },
+                                &row,
+                            );
+                            return true;
+                        }
+                    }
                     toggle_tool(&mut e.text, &tool);
                     e.button = CHOICES_FOCUS;
                 }
@@ -5362,7 +5925,7 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
                 .position(Row::navigable)
                 .is_none_or(|first| app.preferences.location.row <= first)
         };
-        if *page != Page::Models && top {
+        if !matches!(*page, Page::Models | Page::SubAgentModels) && top {
             app.preferences.tabs = true;
             return true;
         }
@@ -5383,6 +5946,122 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
                 _ => {}
             }
         }
+        if *page == Page::SubAgentModels {
+            match app.preferences.location.focus {
+                ModelFocus::Search => {
+                    app.preferences.tabs = true;
+                    return true;
+                }
+                ModelFocus::List | ModelFocus::Providers if top => {
+                    app.preferences.location.focus = ModelFocus::Search;
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    if app.preferences.location.page == Page::SubAgentModels {
+        let rs = rows(app);
+        let focus = app.preferences.location.focus;
+        let first_nav = rs.iter().position(Row::navigable).unwrap_or(0);
+        match key {
+            Key::Tab | Key::ShiftTab => app.preferences.tabs = true,
+            Key::Up => {
+                if focus == ModelFocus::Search {
+                    app.preferences.tabs = true;
+                } else {
+                    move_row(app, -1);
+                }
+            }
+            Key::Down => {
+                if focus == ModelFocus::Search {
+                    app.preferences.location.focus = ModelFocus::List;
+                    app.preferences.location.row = first_nav;
+                } else {
+                    move_row(app, 1);
+                }
+            }
+            Key::PageUp | Key::PageDown => {
+                app.preferences.location.focus = ModelFocus::List;
+                let step = (app.preferences.height / 2).max(4) as isize;
+                for _ in 0..step {
+                    move_row(app, if *key == Key::PageUp { -1 } else { 1 });
+                }
+            }
+            Key::Home if focus == ModelFocus::List => {
+                app.preferences.location.row = first_nav;
+            }
+            Key::End if focus == ModelFocus::List => {
+                if let Some(last_nav) = rs.iter().rposition(Row::navigable) {
+                    app.preferences.location.row = last_nav;
+                }
+            }
+            Key::Char(' ') if focus == ModelFocus::List => {
+                if let Some(row) = rs.get(app.preferences.location.row) {
+                    if matches!(row.kind, Kind::SubAgentToggle { .. }) {
+                        open(app, row, d);
+                    }
+                }
+            }
+            Key::Delete | Key::Backspace if focus == ModelFocus::List => {
+                if let Some(row) = rs.get(app.preferences.location.row) {
+                    let target = match &row.kind {
+                        Kind::SubAgentToggle { provider, id }
+                        | Kind::SubAgentAdd { provider, id } => {
+                            Some((provider.clone(), id.clone()))
+                        }
+                        _ => None,
+                    };
+                    if let Some((provider, id)) = target {
+                        let mut pool = sub_agent_pool(app);
+                        if pool.iter().any(|(p, m, _)| p == &provider && m == &id) {
+                            if let Some(worker) = active_sub_agent_using(app, &provider, &id) {
+                                let msg = format!(
+                                    "Cannot remove {provider}:{id} while sub-agent `{worker}` is active."
+                                );
+                                notice(app, &msg, Tone::Error);
+                                return true;
+                            }
+                            pool.retain(|(p, m, _)| !(p == &provider && m == &id));
+                            save_sub_agent_pool(app, &pool, d);
+                            settle(app);
+                            notice(
+                                app,
+                                &format!("Removed {provider}:{id} from sub-agent pool."),
+                                Tone::Good,
+                            );
+                        }
+                        return true;
+                    }
+                }
+                return true;
+            }
+            Key::Enter => {
+                if focus == ModelFocus::Search {
+                    app.preferences.location.focus = ModelFocus::List;
+                    app.preferences.location.row = first_nav;
+                } else if let Some(row) = rs.get(app.preferences.location.row) {
+                    open(app, row, d);
+                }
+            }
+            _ => {
+                let loc = &mut app.preferences.location;
+                let before = loc.query.clone();
+                if loc.editing.key(
+                    &mut loc.query,
+                    &mut loc.cursor,
+                    key,
+                    super::editing::Options::single(16_384, 16_384),
+                ) {
+                    loc.focus = ModelFocus::Search;
+                }
+                if loc.query != before {
+                    loc.row = 0;
+                    settle(app);
+                }
+            }
+        }
+        return true;
     }
     if app.preferences.location.page == Page::Models {
         let focus = app.preferences.location.focus;
@@ -5534,11 +6213,20 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
     }
     match key {
         Key::Left | Key::Right
-            if app.preferences.location.page == Page::Appearance
-                && rows(app)
-                    .get(app.preferences.location.row)
-                    .is_some_and(|r| r.kind == Kind::Navigate(Page::Themes)) =>
+            if app.preferences.location.page == Page::Appearance && {
+                let rs = rows(app);
+                let row = rs.get(app.preferences.location.row);
+                row.is_some_and(|r| r.kind == Kind::Navigate(Page::Themes))
+                    || (app.preferences.location.row == 0
+                        && row.is_some_and(|r| !r.navigable())
+                        && rs
+                            .get(1)
+                            .is_some_and(|r| r.kind == Kind::Navigate(Page::Themes)))
+            } =>
         {
+            if app.preferences.location.row == 0 {
+                app.preferences.location.row = 1;
+            }
             let next = if *key == Key::Right {
                 app.theme.next()
             } else {
@@ -5751,8 +6439,10 @@ pub fn click(app: &mut App, target: Target, col: u16, d: &mut Driver) {
                 e.confirm_apply_at = None;
             }
             (None, None)
-                if app.preferences.location.page == Page::Models
-                    && app.preferences.location.query.is_char_boundary(at) =>
+                if matches!(
+                    app.preferences.location.page,
+                    Page::Models | Page::SubAgentModels
+                ) && app.preferences.location.query.is_char_boundary(at) =>
             {
                 app.preferences.tabs = false;
                 app.preferences.location.focus = ModelFocus::Search;
@@ -5787,15 +6477,37 @@ pub fn click(app: &mut App, target: Target, col: u16, d: &mut Driver) {
             Target::Choice(ci) => {
                 if let Some(e) = app.preferences.editor.as_mut() {
                     if let Some(c) = e.choices.get(ci).cloned() {
-                        if e.is_multi_choice() {
-                            toggle_tool(&mut e.text, &c);
-                            e.cursor = ci;
-                        } else {
-                            e.text = c;
-                            e.cursor = ci;
+                        if c == "+ Add new..." {
+                            if let Field::ModelCustomReasoning { provider, model } = e.field.clone()
+                            {
+                                let row = Row::new(
+                                    Kind::Edit(Field::ModelCustomReasoningNew {
+                                        provider: provider.clone(),
+                                        model: model.clone(),
+                                    }),
+                                    "Add custom reasoning",
+                                    String::new(),
+                                )
+                                .help("Enter a custom reasoning level name or token budget (e.g. extreme, 16384). Press Apply to add it.");
+                                open_editor(
+                                    app,
+                                    Field::ModelCustomReasoningNew { provider, model },
+                                    &row,
+                                );
+                                return;
+                            }
                         }
+                        let already_focused = e.button == CHOICES_FOCUS && e.cursor == ci;
+                        e.cursor = ci;
                         e.button = CHOICES_FOCUS;
                         e.confirm_apply_at = None;
+                        if already_focused {
+                            if e.is_multi_choice() {
+                                toggle_tool(&mut e.text, &c);
+                            } else {
+                                e.text = c;
+                            }
+                        }
                     }
                 }
             }
@@ -5816,6 +6528,8 @@ pub fn click(app: &mut App, target: Target, col: u16, d: &mut Driver) {
         }
         return;
     }
+    let prev_tabs = app.preferences.tabs;
+    let prev_focus = app.preferences.location.focus;
     let row = match target {
         Target::Tabs { first, last } => {
             let mut left = 3;
@@ -5865,15 +6579,20 @@ pub fn click(app: &mut App, target: Target, col: u16, d: &mut Driver) {
         _ => return,
     };
     app.preferences.tabs = false;
+    if app.preferences.location.page == Page::SubAgentModels {
+        app.preferences.location.focus = ModelFocus::List;
+    }
     if let Some(r) = rows(app).get(row) {
-        // Opening a page/editor is reversible. A model/theme/toggle requires a
-        // second click on the selected row, matching keyboard select + Enter.
-        let open_now = matches!(
-            r.kind,
-            Kind::Navigate(_) | Kind::Edit(_) | Kind::AddPreset(_) | Kind::AddService(_)
-        ) || app.preferences.location.row == row;
+        // Consistent two-step mouse contract across every Settings screen:
+        // first click moves focus (chevron `›`) to the row; clicking an already
+        // focused row activates it just like pressing Enter.
+        let list_was_focused = !matches!(
+            app.preferences.location.page,
+            Page::Models | Page::SubAgentModels
+        ) || prev_focus == ModelFocus::List;
+        let already_focused = !prev_tabs && list_was_focused && app.preferences.location.row == row;
         app.preferences.location.row = row;
-        if open_now {
+        if already_focused {
             open(app, r, d);
         }
     }
@@ -5943,7 +6662,17 @@ pub fn open(app: &mut App, row: &Row, d: &mut Driver) {
                             .position(|c| c.eq_ignore_ascii_case(&curr))
                             .unwrap_or(0);
                         let next = (at + 1) % choices.len();
-                        apply(app, k, &choices[next], d);
+                        let val = if k == "thinking" {
+                            if choices[next].eq_ignore_ascii_case("on") {
+                                "true"
+                            } else {
+                                "false"
+                            }
+                        } else {
+                            choices[next].as_str()
+                        };
+                        set_local_setting(app, k, val);
+                        apply(app, k, val, d);
                         return;
                     }
                 }
@@ -5988,7 +6717,23 @@ pub fn open(app: &mut App, row: &Row, d: &mut Driver) {
         Kind::ConnectModel => connect_model(app, d),
         Kind::AddPreset(name) => {
             app.preferences.navigate(Page::Setup(name.clone()));
-            app.preferences.setup = Some(ProviderDraft::model(name));
+            let mut draft = ProviderDraft::model(name);
+            let existing: Vec<String> = provider_list(app)
+                .into_iter()
+                .filter_map(|p| p["name"].as_str().map(String::from))
+                .collect();
+            if existing.iter().any(|n| n.eq_ignore_ascii_case(&draft.name)) {
+                let mut n = 2usize;
+                loop {
+                    let candidate = format!("{name}-{n}");
+                    if !existing.iter().any(|e| e.eq_ignore_ascii_case(&candidate)) {
+                        draft.name = candidate;
+                        break;
+                    }
+                    n += 1;
+                }
+            }
+            app.preferences.setup = Some(draft);
             // The form is shown, never an editor over it (owner, 2026-10-23).
             focus_model_field(app);
         }
@@ -6097,6 +6842,83 @@ pub fn open(app: &mut App, row: &Row, d: &mut Driver) {
                 );
             }
         }
+        Kind::Shortcut(id) => {
+            if let Some(def) = super::shortcuts::find(id) {
+                app.preferences.shortcut_capture = Some(ShortcutCapture {
+                    id: def.id.into(),
+                    title: def.title.into(),
+                    default_chord: def.default_chord.into(),
+                    detected: None,
+                    error: None,
+                });
+            }
+        }
+        Kind::ResetShortcuts => match super::shortcuts::reset_all() {
+            Ok(()) => notice(app, "All shortcuts restored to defaults.", Tone::Good),
+            Err(err) => notice(
+                app,
+                &format!("Could not reset shortcuts: {err}"),
+                Tone::Error,
+            ),
+        },
+        Kind::SubAgentToggle { provider, id } => {
+            let mut pool = sub_agent_pool(app);
+            if let Some(entry) = pool.iter_mut().find(|(p, m, _)| p == provider && m == id) {
+                if entry.2 {
+                    if let Some(worker) = active_sub_agent_using(app, provider, id) {
+                        let msg = format!(
+                            "Cannot disable {provider}:{id} while sub-agent `{worker}` is active."
+                        );
+                        notice(app, &msg, Tone::Error);
+                        return;
+                    }
+                }
+                entry.2 = !entry.2;
+                let now_on = entry.2;
+                let (p, m) = (provider.clone(), id.clone());
+                save_sub_agent_pool(app, &pool, d);
+                notice(
+                    app,
+                    &format!(
+                        "{p}:{m} {} for sub-agents.",
+                        if now_on { "enabled" } else { "disabled" }
+                    ),
+                    Tone::Good,
+                );
+            }
+        }
+        Kind::SubAgentAdd { provider, id } => {
+            let mut pool = sub_agent_pool(app);
+            if let Some(idx) = pool.iter().position(|(p, m, _)| p == provider && m == id) {
+                if let Some(worker) = active_sub_agent_using(app, provider, id) {
+                    let msg = format!(
+                        "Cannot remove {provider}:{id} while sub-agent `{worker}` is active."
+                    );
+                    notice(app, &msg, Tone::Error);
+                    return;
+                }
+                let (p, m) = (provider.clone(), id.clone());
+                pool.remove(idx);
+                save_sub_agent_pool(app, &pool, d);
+                settle(app);
+                notice(
+                    app,
+                    &format!("Removed {p}:{m} from sub-agent pool."),
+                    Tone::Good,
+                );
+            } else {
+                let (p, m) = (provider.clone(), id.clone());
+                pool.push((p.clone(), m.clone(), false));
+                save_sub_agent_pool(app, &pool, d);
+                notice(
+                    app,
+                    &format!(
+                        "Added {p}:{m} (disabled by default). Enable it in ADDED MODELS above."
+                    ),
+                    Tone::Good,
+                );
+            }
+        }
     }
 }
 
@@ -6194,6 +7016,8 @@ fn open_editor(app: &mut App, field: Field, row: &Row) {
             | Field::ModelBusyInput { .. }
             | Field::ModelBusyOutput { .. }
             | Field::ModelReasoning { .. }
+            | Field::ModelCustomReasoning { .. }
+            | Field::ModelCustomReasoningNew { .. }
             | Field::ModelModalities { .. }
     );
     if !is_model_cfg && app.preferences.pending.is_some() {
@@ -6497,17 +7321,51 @@ fn open_editor(app: &mut App, field: Field, row: &Row) {
                 notice(app, "Model metadata unavailable.", Tone::Error);
                 return;
             };
+            if m.has_custom_reasoning() {
+                notice(
+                    app,
+                    "Custom Reasoning is active. Clear Custom Reasoning first to use provider Reasoning.",
+                    Tone::Good,
+                );
+                return;
+            }
             let api = provider_api(app, provider);
-            choices = m.reasoning_choices(api);
+            choices = m.provider_reasoning_choices(api);
             if choices.is_empty() {
                 notice(
                     app,
-                    "This model does not advertise reasoning controls.",
+                    "Provider did not report reasoning controls for this model. Use Custom Reasoning below to override.",
                     Tone::Good,
                 );
                 return;
             }
             model_reasoning_default(&m, api).unwrap_or_default()
+        }
+        Field::ModelCustomReasoning { provider, model } => {
+            clearable = true;
+            let Some(m) = app.lookup_model_info(provider, model) else {
+                notice(app, "Model metadata unavailable.", Tone::Error);
+                return;
+            };
+            choices = runeengine::settings::providers::CUSTOM_REASONING_PRESETS
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            let mut checked_items = Vec::new();
+            if let Some(existing) = m.custom_reasoning.as_ref() {
+                for item in existing {
+                    if !choices.iter().any(|c| c.eq_ignore_ascii_case(item)) {
+                        choices.push(item.clone());
+                    }
+                    checked_items.push(item.clone());
+                }
+            }
+            choices.push("+ Add new...".to_string());
+            checked_items.join(", ")
+        }
+        Field::ModelCustomReasoningNew { .. } => {
+            clearable = true;
+            String::new()
         }
         Field::ModelModalities { provider, model } => {
             clearable = false;
@@ -6537,6 +7395,10 @@ fn open_editor(app: &mut App, field: Field, row: &Row) {
         _ => row.help.clone(),
     };
     let is_multi = matches!(&field, Field::Global(k) if (k.ends_with(".excluded_tools") || k.ends_with(".context_tools")))
+        || matches!(
+            &field,
+            Field::ModelModalities { .. } | Field::ModelCustomReasoning { .. }
+        )
         || matches!(&field, Field::ModelReasoning { .. })
             && choices.iter().any(|c| c != "off" && c != "on");
     let has_choices = !choices.is_empty();
@@ -6626,6 +7488,10 @@ fn open_editor(app: &mut App, field: Field, row: &Row) {
             Field::ModelBusyInput { model, .. } => format!("{model} / Peak hours input price"),
             Field::ModelBusyOutput { model, .. } => format!("{model} / Peak hours output price"),
             Field::ModelReasoning { model, .. } => format!("{model} / Reasoning"),
+            Field::ModelCustomReasoning { model, .. } => format!("{model} / Custom Reasoning"),
+            Field::ModelCustomReasoningNew { model, .. } => {
+                format!("{model} / Add custom reasoning")
+            }
             Field::ModelModalities { model, .. } => format!("{model} / Modalities"),
             _ => row.label.clone(),
         },
@@ -6685,6 +7551,8 @@ fn save_editor(app: &mut App, d: &mut Driver) {
             | Field::ModelBusyInput { .. }
             | Field::ModelBusyOutput { .. }
             | Field::ModelReasoning { .. }
+            | Field::ModelCustomReasoning { .. }
+            | Field::ModelCustomReasoningNew { .. }
             | Field::ModelModalities { .. }
     );
     if !is_model_cfg && app.preferences.pending.is_some() {
@@ -7239,26 +8107,16 @@ fn save_editor(app: &mut App, d: &mut Driver) {
         }
         Field::SetupUrl => {
             if let Some(p) = app.preferences.setup.as_mut() {
-                p.url = text.clone();
+                p.url = text.trim().to_string();
             }
             app.preferences.editor = None;
+            // Stay on the setup form so the user can review/edit Name, Key name,
+            // API key, and explicitly press Connect to validate and submit.
             if app.preferences.setup.as_ref().is_some_and(|p| !p.service) {
-                if !ask_model_field(app) {
-                    connect_model(app, d);
-                }
+                focus(app, Field::SetupKeyName);
                 return;
             }
-            let needs_key = app
-                .preferences
-                .setup
-                .as_ref()
-                .and_then(|p| adapter_of(app, &p.preset))
-                .is_some_and(|a| a["key"] != "none" && a["keys"].as_u64().unwrap_or(0) == 0);
-            if needs_key {
-                edit_now(app, Field::SetupKeyName, "Key name", "");
-            } else {
-                connect_service(app, d);
-            }
+            focus(app, Field::SetupKeyName);
         }
         Field::SetupFormat => {
             if let Some(p) = app.preferences.setup.as_mut() {
@@ -7281,37 +8139,21 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                 p.key_name = key_name;
             }
             app.preferences.editor = None;
-            let r_list = rows(app);
-            if let Some(r) = r_list
-                .iter()
-                .find(|r| matches!(&r.kind, Kind::Edit(Field::SetupKey)))
-            {
-                open_editor(app, Field::SetupKey, r);
-            }
+            focus(app, Field::SetupKey);
         }
         Field::SetupKey => {
             if let Some(p) = app.preferences.setup.as_mut() {
                 p.key = text.clone();
             }
             app.preferences.editor = None;
-            if let Some(draft) = app.preferences.setup.as_ref().filter(|p| p.service) {
-                let adapter = adapter_of(app, &draft.preset);
-                let required = adapter.is_none_or(|a| a["key"] == "required")
-                    && adapter.and_then(|a| a["keys"].as_u64()).unwrap_or(0) == 0;
-                if text.trim().is_empty() && required {
-                    notice(app, "API key cannot be empty.", Tone::Error);
-                    return;
-                }
-                connect_service(app, d);
-            } else if let Some(draft) = app.preferences.setup.as_ref() {
-                // A model connection goes out with its key, once the address
-                // it is sent to is known; an empty key is the preset's
-                // choice to allow (`connect_model`).
-                if model_url_missing(app, draft) {
-                    ask_model_field(app);
-                } else {
-                    connect_model(app, d);
-                }
+            // Do not auto-validate or auto-submit after editing API key; return
+            // to the setup form focused on Connect so validation happens only
+            // when the user explicitly activates Connect.
+            if let Some(idx) = rows(app)
+                .iter()
+                .position(|r| matches!(r.kind, Kind::ConnectModel | Kind::Connect))
+            {
+                app.preferences.location.row = idx;
             }
         }
         Field::ModelContext {
@@ -7363,16 +8205,26 @@ fn save_editor(app: &mut App, d: &mut Driver) {
             ref provider,
             ref model,
         }
+        | Field::ModelCustomReasoning {
+            ref provider,
+            ref model,
+        }
+        | Field::ModelCustomReasoningNew {
+            ref provider,
+            ref model,
+        }
         | Field::ModelModalities {
             ref provider,
             ref model,
         } => {
-            let mut info = app.lookup_model_info(provider, model).unwrap_or_else(|| {
-                runeengine::settings::providers::ModelInfo {
-                    id: model.clone(),
-                    ..Default::default()
-                }
-            });
+            let previous = app.lookup_model_info(provider, model);
+            let mut info =
+                previous
+                    .clone()
+                    .unwrap_or_else(|| runeengine::settings::providers::ModelInfo {
+                        id: model.clone(),
+                        ..Default::default()
+                    });
             match &field {
                 Field::ModelContext { .. } => {
                     let trimmed = text.trim();
@@ -7652,6 +8504,51 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                     info.default_effort =
                         selected.iter().find(|v| *v != "off" && *v != "on").cloned();
                 }
+                Field::ModelCustomReasoning { .. } => {
+                    let selected: Vec<String> = text
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty() && *v != "+ Add new...")
+                        .map(String::from)
+                        .collect();
+                    if selected.is_empty() {
+                        // Empty / Clear disables Custom Reasoning feature cleanly.
+                        info.custom_reasoning = None;
+                        info.manual_fields.retain(|f| f != "custom_reasoning");
+                    } else {
+                        info.custom_reasoning = Some(selected.clone());
+                        info.reasoning_enabled =
+                            Some(selected.iter().any(|v| !v.eq_ignore_ascii_case("off")));
+                        info.default_effort = selected
+                            .iter()
+                            .find(|v| {
+                                !matches!(v.to_ascii_lowercase().as_str(), "off" | "on" | "auto")
+                            })
+                            .cloned();
+                        if !info.manual_fields.iter().any(|f| f == "custom_reasoning") {
+                            info.manual_fields.push("custom_reasoning".into());
+                        }
+                    }
+                }
+                Field::ModelCustomReasoningNew { .. } => {
+                    let new_val = text.trim();
+                    if !new_val.is_empty() && new_val != "+ Add new..." {
+                        let mut list = info.custom_reasoning.clone().unwrap_or_else(|| {
+                            runeengine::settings::providers::CUSTOM_REASONING_PRESETS
+                                .iter()
+                                .map(|s| s.to_string())
+                                .collect()
+                        });
+                        if !list.iter().any(|c| c.eq_ignore_ascii_case(new_val)) {
+                            list.push(new_val.to_string());
+                        }
+                        info.custom_reasoning = Some(list);
+                        info.reasoning_enabled = Some(true);
+                        if !info.manual_fields.iter().any(|f| f == "custom_reasoning") {
+                            info.manual_fields.push("custom_reasoning".into());
+                        }
+                    }
+                }
                 Field::ModelModalities { .. } => {
                     let selected: Vec<String> = text
                         .split(',')
@@ -7722,15 +8619,41 @@ fn save_editor(app: &mut App, d: &mut Driver) {
             }
             app.request(
                 d,
-                super::Awaiting::ModelConfig(p_clone.clone(), m_clone.clone(), None),
+                super::Awaiting::ModelConfig {
+                    provider: p_clone.clone(),
+                    model: m_clone.clone(),
+                    select_session: None,
+                    previous: previous.map(Box::new),
+                },
                 |id| Command::ProviderConfigureModel {
                     id,
-                    provider: p_clone,
+                    provider: p_clone.clone(),
                     model: Box::new(info_clone),
                 },
             );
-            app.preferences.editor = None;
-            app.note("Model configuration saved.");
+            let is_add_new_reasoning = matches!(field, Field::ModelCustomReasoningNew { .. });
+            if is_add_new_reasoning {
+                let row = Row::new(
+                    Kind::Edit(Field::ModelCustomReasoning {
+                        provider: p_clone.clone(),
+                        model: m_clone.clone(),
+                    }),
+                    "Custom Reasoning",
+                    String::new(),
+                )
+                .help("User-defined reasoning override (minimal, low, medium, high, xhigh, max, ultra, etc.) sent verbatim. Clear to disable and use provider Reasoning.");
+                open_editor(
+                    app,
+                    Field::ModelCustomReasoning {
+                        provider: p_clone,
+                        model: m_clone,
+                    },
+                    &row,
+                );
+            } else {
+                app.preferences.editor = None;
+            }
+            app.note("Saving model configuration…");
         }
     }
 }
@@ -7825,6 +8748,16 @@ pub(crate) fn set_local_setting(app: &mut App, key: &str, value: &str) {
 }
 
 pub(crate) fn reapply_deferred(app: &mut App) {
+    let mut in_flight: Vec<(u64, String, String)> = app
+        .preferences
+        .in_flight_apply
+        .iter()
+        .map(|(k, (tok, v))| (*tok, k.clone(), v.clone()))
+        .collect();
+    in_flight.sort_by_key(|(tok, _, _)| *tok);
+    for (_, k, v) in in_flight {
+        set_local_setting(app, &k, &v);
+    }
     let pending: Vec<(String, String)> = app
         .preferences
         .deferred_apply
@@ -7937,30 +8870,38 @@ pub fn apply(app: &mut App, key: &str, value: &str, d: &mut Driver) {
     app.preferences
         .deferred_apply
         .retain(|item| item.key != key);
+    set_local_setting(app, key, value);
     if let Some(mut draft) = app.composition.draft.clone() {
         draft.composer = app.composer_snapshot();
-        let key = key.to_string();
-        let value = value.to_string();
+        let key_owned = key.to_string();
+        let value_owned = value.to_string();
+        let key_cmd = key_owned.clone();
+        let value_cmd = value_owned.clone();
         send(
             app,
             d,
-            Operation::Setting(Some(key.clone())),
+            Operation::Setting(Some(key_owned.clone())),
             "Saving draft settings…",
             |id| Command::DraftSettings {
                 id,
                 draft: Box::new(draft),
-                key: Some(key),
-                value,
+                key: Some(key_cmd),
+                value: value_cmd,
                 provider: None,
                 custom: false,
             },
         );
+        app.preferences
+            .in_flight_apply
+            .insert(key_owned, (app.preferences.serial, value_owned));
         return;
     }
     let Some(session) = app.session else {
         return;
     };
-    let (key_str, value) = (key.to_string(), value.to_string());
+    let (key_str, value_str) = (key.to_string(), value.to_string());
+    let key_cmd = key_str.clone();
+    let value_cmd = value_str.clone();
     send(
         app,
         d,
@@ -7969,10 +8910,13 @@ pub fn apply(app: &mut App, key: &str, value: &str, d: &mut Driver) {
         |id| Command::SettingsSet {
             id,
             session,
-            key: key_str,
-            value,
+            key: key_cmd,
+            value: value_cmd,
         },
     );
+    app.preferences
+        .in_flight_apply
+        .insert(key_str, (app.preferences.serial, value_str));
 }
 
 pub fn select_model(app: &mut App, provider: String, model: String, custom: bool, d: &mut Driver) {
@@ -8017,7 +8961,18 @@ pub fn select_model(app: &mut App, provider: String, model: String, custom: bool
 }
 
 pub fn ack(app: &mut App, request: Request, ok: bool, error: Option<String>, data: Option<Value>) {
-    if request.token < app.preferences.serial {
+    if let Operation::Setting(Some(ref k)) = request.operation {
+        if let Some((tok, _)) = app.preferences.in_flight_apply.get(k) {
+            if request.token < *tok {
+                return;
+            }
+            if *tok == request.token {
+                app.preferences.in_flight_apply.remove(k);
+            }
+        } else if request.token < app.preferences.serial {
+            return;
+        }
+    } else if request.token < app.preferences.serial {
         return;
     }
     if app.preferences.pending == Some(request.token) {
@@ -8986,12 +9941,9 @@ mod tests {
             app.preferences.setup.as_ref().unwrap().key,
             "private-test-token"
         );
-        // The address the account must give is asked for next, not guessed.
-        assert_eq!(
-            app.preferences.editor.as_ref().map(|e| e.field.clone()),
-            Some(Field::SetupUrl)
-        );
-        app.preferences.editor = None;
+        // After editing API key, return to the setup form without auto-opening
+        // another editor or auto-submitting; validation runs only on Connect.
+        assert!(app.preferences.editor.is_none());
         let connect = rows(&app)
             .into_iter()
             .find(|r| r.kind == Kind::ConnectModel)
@@ -9006,11 +9958,10 @@ mod tests {
         driver.engine.shutdown();
     }
 
-    /// A preset with an address of its own is shown on its key, and the
-    /// key's Enter connects; one whose address is the account's is shown on
-    /// the address, and sends nothing until both are given (owner,
-    /// 2026-10-22). The form is the step; an editor opens on Enter, and Esc
-    /// in it leaves the whole addition (owner, 2026-10-23).
+    /// A preset with an address of its own opens on its key; editing fields
+    /// keeps the user on the setup form until explicit Connect, and Esc inside
+    /// a field editor closes only that editor (1-step back) without discarding
+    /// the draft.
     #[test]
     fn a_preset_with_its_own_address_asks_only_for_the_key() {
         let mut app = app();
@@ -9036,11 +9987,34 @@ mod tests {
             open_preset(&mut app, &mut driver, "moonshot"),
             Some(Field::SetupKey)
         );
+        // Pressing Esc while editing a Setup field closes only the editor and stays on Setup.
+        assert!(key(&mut app, &Key::Esc, &mut driver));
+        assert!(app.preferences.editor.is_none());
+        assert_eq!(
+            app.preferences.location.page,
+            Page::Setup("moonshot".into())
+        );
+        // Re-open key editor and save: stays on form focused on Connect (no premature auto-submit).
+        let key_row = rows(&app)
+            .into_iter()
+            .find(|r| matches!(r.kind, Kind::Edit(Field::SetupKey)))
+            .unwrap();
+        open(&mut app, &key_row, &mut driver);
         app.preferences.editor.as_mut().unwrap().text = "test-key".into();
         save_editor(&mut app, &mut driver);
         assert!(
+            app.preferences.pending.is_none(),
+            "key save must stay on form until Connect is explicitly pressed"
+        );
+        let connect_row = rows(&app)
+            .into_iter()
+            .nth(app.preferences.location.row)
+            .unwrap();
+        assert_eq!(connect_row.kind, Kind::ConnectModel);
+        open(&mut app, &connect_row, &mut driver);
+        assert!(
             app.preferences.pending.is_some(),
-            "the key's Enter connects"
+            "explicit Connect submits the connection"
         );
         app.preferences.pending = None;
         assert_eq!(
@@ -9052,14 +10026,25 @@ mod tests {
         save_editor(&mut app, &mut driver);
         assert!(
             app.preferences.pending.is_none(),
-            "nothing sent before the key"
+            "nothing sent before Connect"
         );
-        assert_eq!(
-            app.preferences.editor.as_ref().map(|e| e.field.clone()),
-            Some(Field::SetupKey)
+        assert!(
+            app.preferences.editor.is_none(),
+            "URL save returns to setup form instead of forcing API key editor"
         );
+        let cf_key = rows(&app)
+            .into_iter()
+            .find(|r| matches!(r.kind, Kind::Edit(Field::SetupKey)))
+            .unwrap();
+        open(&mut app, &cf_key, &mut driver);
         app.preferences.editor.as_mut().unwrap().text = "test-token".into();
         save_editor(&mut app, &mut driver);
+        assert!(app.preferences.pending.is_none());
+        let cf_connect = rows(&app)
+            .into_iter()
+            .find(|r| r.kind == Kind::ConnectModel)
+            .unwrap();
+        open(&mut app, &cf_connect, &mut driver);
         assert!(app.preferences.pending.is_some());
         driver.engine.shutdown();
     }
@@ -10211,24 +11196,24 @@ mod tests {
     /// it sits between Off and the levels, and every way of choosing (arrows,
     /// Enter, Alt+T) starts from it and can come back to it.
     #[test]
-    fn a_gateway_routes_own_level_is_a_named_choice_between_off_and_the_levels() {
+    fn a_gateway_routes_own_level_is_excluded_so_only_off_and_concrete_efforts_cycle() {
         let mut app = app();
         let mut d = super::super::test_driver("route-default-effort");
         app.settings = json!({
-            "settings": { "provider": "9router", "model": "ag/gemini-3.8-flash-high", "thinking": true },
+            "settings": { "provider": "9router", "model": "ag/gemini-3.8-flash-high", "thinking": false },
             "knobs": [
                 { "key": "thinking", "label": "Thinking", "kind": "bool" },
                 { "key": "effort", "label": "Effort", "kind": "choice",
-                  "choices": ["off", "default", "low", "medium", "high"] }
+                  "choices": ["off", "low", "medium", "high"] }
             ],
             "suppressed": []
         });
         assert_eq!(
             knob_choices(&app, "effort").unwrap(),
-            ["off", "default", "low", "medium", "high"]
+            ["off", "low", "medium", "high"]
         );
         let choices = knob_choices(&app, "effort").unwrap();
-        assert_eq!(app.effort_choice(&choices), "default");
+        assert_eq!(app.effort_choice(&choices), "off");
         assert_eq!(
             super::super::thinking_label(app.thinking(), app.effort()),
             None
@@ -10240,16 +11225,18 @@ mod tests {
             .iter()
             .find(|r| r.kind == Kind::Edit(Field::Knob("effort".into())))
             .unwrap();
-        assert_eq!(row.value, "‹ route default ›");
         assert!(
-            row.help.contains("Route default asks for no level"),
+            row.value.contains("‹") && row.value.contains("off"),
+            "{}",
+            row.value
+        );
+        assert!(
+            !row.help.contains("Route default asks for no level"),
             "{}",
             row.help
         );
 
-        // Alt+T from the route default goes to the least level; from the most
-        // it wraps to Off and then back to the route default, never a level
-        // in its place.
+        // Alt+T cycles off -> low -> ... -> high -> off cleanly.
         app.cycle_thinking(&mut d);
         assert_eq!(app.effort(), Some("low"));
         app.settings["settings"]["effort"] = json!("high");
@@ -10257,14 +11244,13 @@ mod tests {
         assert!(!app.thinking());
         app.cycle_thinking(&mut d);
         assert!(app.thinking());
-        assert_eq!(app.effort(), None);
-        assert_eq!(app.effort_choice(&choices), "default");
+        assert_eq!(app.effort(), Some("low"));
 
-        // A route that must think offers no Off; the route default stays first.
+        // A route that must think offers no Off; starts directly at concrete efforts.
         app.settings["thinking_required"] = json!(true);
         assert_eq!(
             knob_choices(&app, "effort").unwrap(),
-            ["default", "low", "medium", "high"]
+            ["low", "medium", "high"]
         );
         d.engine.shutdown();
     }
@@ -10554,6 +11540,7 @@ mod tests {
                         {
                             "id": "test-thinking-model",
                             "thinking": true, "reasoning_enabled": true,
+                            "thinking_format": "enable_thinking",
                             "context": 128000
                         }
                     ]
@@ -11618,16 +12605,23 @@ mod tests {
     }
 
     #[test]
-    fn appearance_page_has_no_preview_and_contains_color_theme_and_sidebar() {
+    fn appearance_page_has_no_preview_and_contains_themes_and_shortcuts() {
         let mut app = app();
         app.preferences.navigate(Page::Appearance);
+        settle(&mut app);
         let rs = rows(&app);
-        assert_eq!(rs.len(), 2);
-        assert_eq!(rs[0].label, "Color theme");
-        assert_eq!(rs[1].label, "Conversation side panel");
+        assert_eq!(rs[0].label, "THEMES");
+        assert_eq!(rs[1].label, "Color theme");
+        assert_eq!(rs[2].label, "Conversation side panel");
+        assert_eq!(rs[3].label, "SHORTCUTS");
+        assert!(rs
+            .iter()
+            .any(|r| matches!(&r.kind, Kind::Shortcut(id) if id == "toggle_drafts")));
 
         let (sink, _) = render(&app, 100, 32);
         let rendered = sink.lines.join("\n");
+        assert!(rendered.contains("THEMES"));
+        assert!(rendered.contains("SHORTCUTS"));
         assert!(!rendered.contains("Preview Start"));
         assert!(!rendered.contains("Preview End"));
         assert!(!rendered.contains("Add an LRU cache"));
@@ -12051,5 +13045,240 @@ mod tests {
         assert!(app.preferences.deferred_config.is_empty());
 
         d.engine.shutdown();
+    }
+
+    #[test]
+    fn sub_agent_models_inline_ui_maps_exact_rows_and_never_switches_main_model() {
+        let mut d = super::super::test_driver("sub-agent-ui");
+        let mut app = App::for_test();
+        app.panel = Panel::Settings;
+        app.providers = json!({
+            "providers": [
+                {
+                    "name": "9router",
+                    "models": [
+                        {"id": "ag/claude-opus-4-6-thinking"},
+                        {"id": "bzl/gpt-5.4"},
+                        {"id": "cbai/glm-5.3"}
+                    ]
+                }
+            ]
+        });
+        app.settings = json!({
+            "provider": "9router",
+            "model": "ag/claude-opus-4-6-thinking",
+            "configuration": {
+                "sub_agent": {
+                    "models": []
+                }
+            }
+        });
+        app.preferences.navigate(Page::SubAgentModels);
+        let rs = rows(&app);
+        assert!(rs.iter().any(|r| r.label == "ADDED MODELS"));
+        assert!(rs.iter().any(|r| r.label == "ALL MODELS"));
+        assert!(
+            !rs.iter().any(|r| matches!(r.kind, Kind::Model { .. })),
+            "SubAgentModels must never emit Kind::Model which switches the main AI"
+        );
+        assert_eq!(
+            hint(&app),
+            "↑↓ navigate · Enter open · Tab sections · Esc back"
+        );
+
+        let (sink, _) = render_interactive(&mut app, 100, 30);
+        let plain: Vec<String> = sink.lines.iter().map(|l| ansi::plain(l)).collect();
+        let all_line = plain.join("\n");
+        assert!(!all_line.contains("horizontal columns"));
+        assert!(!all_line.contains("Enter adds disabled"));
+
+        // First click focuses the 2nd model (`9router:bzl/gpt-5.4`) without adding yet;
+        // second click (while focused) adds it to ADDED MODELS (disabled by default).
+        let before_model = app.model().to_string();
+        let target_idx = rs
+            .iter()
+            .position(|r| r.label == "9router:bzl/gpt-5.4")
+            .unwrap();
+        let line_idx = plain
+            .iter()
+            .position(|l| l.contains("9router:bzl/gpt-5.4"))
+            .unwrap();
+        assert_eq!(sink.owner[line_idx], Hit::Settings(Target::Row(target_idx)));
+        click(&mut app, Target::Row(target_idx), 10, &mut d);
+        assert_eq!(app.preferences.location.row, target_idx);
+        assert_eq!(app.model(), before_model);
+        assert_eq!(
+            app.settings["configuration"]["sub_agent"]["models"],
+            json!([]),
+            "first click on an unfocused row must only move focus, never immediately add"
+        );
+        click(&mut app, Target::Row(target_idx), 10, &mut d);
+        assert_eq!(app.model(), before_model);
+        assert_eq!(
+            app.settings["configuration"]["sub_agent"]["models"],
+            json!([{"provider": "9router", "id": "bzl/gpt-5.4", "enabled": false}])
+        );
+
+        // Now ADDED MODELS contains `1. [ ] 9router:bzl/gpt-5.4` inline; 2-click toggles enabled.
+        let rs2 = rows(&app);
+        let toggle_idx = rs2
+            .iter()
+            .position(|r| matches!(r.kind, Kind::SubAgentToggle { .. }))
+            .unwrap();
+        click(&mut app, Target::Row(toggle_idx), 10, &mut d);
+        assert_eq!(
+            app.settings["configuration"]["sub_agent"]["models"],
+            json!([{"provider": "9router", "id": "bzl/gpt-5.4", "enabled": false}])
+        );
+        click(&mut app, Target::Row(toggle_idx), 10, &mut d);
+        assert_eq!(
+            app.settings["configuration"]["sub_agent"]["models"],
+            json!([{"provider": "9router", "id": "bzl/gpt-5.4", "enabled": true}])
+        );
+
+        // Active sub-agent guard: while a worker is running on `9router:bzl/gpt-5.4`,
+        // neither disabling in ADDED MODELS nor Enter-to-remove in ALL MODELS is allowed.
+        app.sub_agents.push(runeengine::proto::SubAgentSummary {
+            id: "sa_1".into(),
+            name: "auditor".into(),
+            model: "9router:bzl/gpt-5.4".into(),
+            mode: "read_only".into(),
+            path: None,
+            task: "audit".into(),
+            status: "running".into(),
+            step: 1,
+            step_warning: None,
+            tok_in: 0,
+            tok_out: 0,
+            cache_in: 0,
+            cost_micros: None,
+            files_modified: Vec::new(),
+            started_at: 1,
+            finished_at: None,
+            error: None,
+            summary: None,
+            tasks: Vec::new(),
+            pending_permission: None,
+            log_path: String::new(),
+        });
+        click(&mut app, Target::Row(toggle_idx), 10, &mut d);
+        assert_eq!(
+            app.settings["configuration"]["sub_agent"]["models"],
+            json!([{"provider": "9router", "id": "bzl/gpt-5.4", "enabled": true}]),
+            "active sub-agent model must not be disabled"
+        );
+        let all_target_idx = rows(&app)
+            .iter()
+            .position(|r| matches!(r.kind, Kind::SubAgentAdd { ref id, .. } if id == "bzl/gpt-5.4"))
+            .unwrap();
+        app.preferences.location.row = all_target_idx;
+        app.preferences.location.focus = ModelFocus::List;
+        key(&mut app, &Key::Enter, &mut d);
+        assert_eq!(
+            app.settings["configuration"]["sub_agent"]["models"],
+            json!([{"provider": "9router", "id": "bzl/gpt-5.4", "enabled": true}]),
+            "active sub-agent model must not be removed"
+        );
+
+        // Once worker finishes, pressing Enter again in ALL MODELS removes it from pool.
+        app.sub_agents[0].status = "done".into();
+        key(&mut app, &Key::Enter, &mut d);
+        assert_eq!(
+            app.settings["configuration"]["sub_agent"]["models"],
+            json!([]),
+            "Enter again in ALL MODELS must remove an already-added inactive model"
+        );
+
+        d.engine.shutdown();
+    }
+
+    #[test]
+    fn shortcut_capture_modal_is_centered_and_minimal() {
+        let mut app = App::for_test();
+        app.panel = Panel::Settings;
+        app.preferences.navigate(Page::Appearance);
+        app.preferences.shortcut_capture = Some(ShortcutCapture {
+            id: "toggle_sidebar".into(),
+            title: "Toggle side panel".into(),
+            default_chord: "Ctrl+O".into(),
+            detected: None,
+            error: None,
+        });
+        let (sink, _) = render(&app, 100, 34);
+        let plain_lines: Vec<String> = sink.lines.iter().map(|l| ansi::plain(l)).collect();
+        let full = plain_lines.join("\n");
+        assert!(!full.contains("REBIND ·"));
+        assert!(!full.contains("Current:"));
+        assert!(!full.contains("Enter your key"));
+        let waiting_idx = plain_lines
+            .iter()
+            .position(|l| l.contains("Waiting for key combination…"))
+            .unwrap();
+        let line = &plain_lines[waiting_idx];
+        let leading = line.chars().take_while(|c| *c == ' ').count();
+        assert!(
+            leading > 20,
+            "waiting badge must be horizontally centered: {line:?}"
+        );
+        assert!(
+            waiting_idx > 10 && waiting_idx < 24,
+            "waiting badge must be vertically centered: row {waiting_idx}"
+        );
+    }
+
+    #[test]
+    fn tools_page_omits_computer_use_section() {
+        let mut app = App::for_test();
+        app.preferences.navigate(Page::Tools);
+        let rs = rows(&app);
+        assert!(
+            !rs.iter()
+                .any(|r| r.label.contains("COMPUTER USE") || r.label.contains("computer_use")),
+            "Settings -> Tools must not include COMPUTER USE controls"
+        );
+    }
+
+    #[test]
+    fn custom_reasoning_add_new_flow_preserves_verbatim_tokens_and_reopens_checklist() {
+        let mut app = app();
+        let field = Field::ModelCustomReasoning {
+            provider: "alpha".into(),
+            model: "z-model".into(),
+        };
+        let row = Row::new(Kind::Edit(field.clone()), "Custom Reasoning", String::new());
+        open_editor(&mut app, field, &row);
+        let ed = app.preferences.editor.as_ref().unwrap();
+        assert!(ed.choices.contains(&"+ Add new...".to_string()));
+        assert_eq!(ed.choices.last().unwrap(), "+ Add new...");
+
+        // Save a new level through ModelCustomReasoningNew
+        let mut d = super::super::test_driver("custom-reasoning-add-new");
+        app.preferences.editor = Some(Editor {
+            id: 2,
+            field: Field::ModelCustomReasoningNew {
+                provider: "alpha".into(),
+                model: "z-model".into(),
+            },
+            title: "Add".into(),
+            help: String::new(),
+            text: "extreme".into(),
+            cursor: 7,
+            editing: super::super::editing::State::default(),
+            choices: Vec::new(),
+            clearable: true,
+            button: 0,
+            confirm_apply_at: None,
+        });
+        save_editor(&mut app, &mut d);
+
+        // It must have saved into cached model info and reopened ModelCustomReasoning
+        let info = app.lookup_model_info("alpha", "z-model").unwrap();
+        let list = info.custom_reasoning.as_ref().unwrap();
+        assert!(list.contains(&"extreme".to_string()));
+
+        let reopened = app.preferences.editor.as_ref().unwrap();
+        assert!(matches!(reopened.field, Field::ModelCustomReasoning { .. }));
+        assert!(reopened.choices.contains(&"extreme".to_string()));
+        assert!(reopened.choices.contains(&"+ Add new...".to_string()));
     }
 }

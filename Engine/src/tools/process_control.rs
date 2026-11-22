@@ -61,21 +61,21 @@ impl Tool for ProcessControl {
                     "process_id": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "One background task's id (e.g. bg_1a2b), as its launch notice, its notification or <status> names it."
+                        "description": "Exact task identifier (e.g. `bg_1a2b`) from the background launch notice, `<system_notification>`, or `<status>` running-tasks list. Never invent or guess an ID."
                     },
                     "do": {
                         "type": "string",
                         "enum": ["type", "stop"],
-                        "description": "type: send input to a task that waits. stop: end the task and every process it started."
+                        "description": "`type`: send keystrokes/line input to a background task currently waiting for stdin (e.g. a `[y/N]` prompt or password). `stop`: terminate the task and its entire child process tree."
                     },
                     "text": {
                         "type": "string",
-                        "description": "The text to type. Empty with submit: enter presses Enter alone. Not used by stop."
+                        "description": "Text to type into the waiting task's stdin when `do` is `type`. Pass `\"\"` with `submit: \"enter\"` to press Enter alone. Ignored when `do` is `stop`."
                     },
                     "submit": {
                         "type": "string",
                         "enum": ["auto", "enter", "none"],
-                        "description": "auto (the default when omitted or empty): Enter follows the text when the terminal reads a line at Enter, and not when it reads each key as pressed; enter: Enter always follows it (a full-screen program that confirms with Enter); none: the text only."
+                        "description": "Controls whether Enter follows `text` when `do` is `type`. `auto` (default): appends Enter when the PTY is in canonical line mode and omits it in raw single-key mode; `enter`: always presses Enter after `text` (useful for TUI prompts); `none`: sends `text` verbatim without Enter."
                     }
                 }),
                 &["process_id", "do"],

@@ -329,6 +329,48 @@ impl Checkpoints {
         Ok(wrote)
     }
 
+    /// Roll back every file touched in turns strictly greater than `target_turn`
+    /// to the exact state captured immediately before Turn `target_turn + 1`,
+    /// then drop manifests and ledger rows past `target_turn`.
+    pub fn rewind_to_turn(
+        &self,
+        session: i64,
+        target_turn: i64,
+        jail: &Jail,
+        memory: &crate::memory::Memory,
+    ) -> Result<Vec<String>> {
+        let later = panic::lock(&self.db).checkpoints_after(session, target_turn)?;
+        let mut earliest: std::collections::BTreeMap<String, crate::store::checkpoints::Snapshot> =
+            std::collections::BTreeMap::new();
+        for cp in later {
+            for snap in cp.files {
+                earliest.entry(snap.path.clone()).or_insert(snap);
+            }
+        }
+        let mut restored = Vec::new();
+        for (rel, snap) in earliest {
+            let Ok(abs) = jail.resolve(&rel) else {
+                continue;
+            };
+            let before = match &snap.blob {
+                None => None,
+                Some(hash) => Some(self.objects.get(hash)?),
+            };
+            let now = self.current(&abs)?;
+            if before != now {
+                self.put_back(&abs, before.as_deref(), snap.mode, memory)?;
+                restored.push(rel);
+            }
+        }
+        {
+            let db = panic::lock(&self.db);
+            db.delete_checkpoints_after(session, target_turn)?;
+        }
+        let mut tallies = panic::lock(&self.tallies);
+        tallies.retain(|(s, _), _| *s != session);
+        Ok(restored)
+    }
+
     /// What [`Checkpoints::redo_file`] would change: the file as it is now
     /// against the file as the last undo found it.
     pub fn redo_diff(&self, session: i64, path: &str, jail: &Jail) -> Result<FileDiff> {

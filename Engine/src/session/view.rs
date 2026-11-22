@@ -80,6 +80,7 @@ pub fn from_store(
         "turn_usage": db.turn_usage_before(session, first)?,
         "tasks": db.tasks(session)?,
         "background_tasks": st.background.snapshot().1,
+        "sub_agents": st.sub_agents.snapshot().1,
         "file_changes": standing.file_changes,
         "composer": db.jsonl.composer(session)?,
         "history": history,

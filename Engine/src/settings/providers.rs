@@ -31,6 +31,15 @@ use serde_json::Value;
 
 use crate::error::{Error, Result};
 
+/// A list that a stored row may spell `null`: another writer's row, or an older
+/// build's, must not make the whole catalogue unreadable. `null` is no entries.
+fn list_or_null<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 pub const FILE: &str = "providers.json";
 
 /// How a provider wants the key presented.
@@ -91,9 +100,17 @@ pub enum Thinking {
 pub struct ModelInfo {
     pub id: String,
     /// Which parsed fields the vendor actually supplied, including explicit false/empty.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "list_or_null",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub known: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "list_or_null",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub manual_fields: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetched_at: Option<i64>,
@@ -109,7 +126,11 @@ pub struct ModelInfo {
     pub input_limit: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "list_or_null",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub thinking_modes: Vec<String>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub metadata: Value,
@@ -143,14 +164,37 @@ pub struct ModelInfo {
     pub reasoning_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_options: Option<Vec<String>>,
+    /// User-defined Tier-1 custom reasoning override (Alt+C › Custom Reasoning).
+    /// `None` means the feature is disabled and provider-reported `Reasoning`
+    /// applies; `Some(list)` (non-empty) overrides provider reasoning with the
+    /// exact user choices (including arbitrary words like `ultra` or numeric
+    /// budgets), sent verbatim to the endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_reasoning: Option<Vec<String>>,
     /// Whether reasoning is mandatory for this model (cannot be turned off).
     #[serde(default)]
     pub thinking_required: bool,
     /// Specific effort choices supported by this model (from provider API metadata).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "list_or_null",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub efforts: Vec<String>,
+    /// The wire field this model's reasoning is asked for in, settled by the
+    /// person in Alt+C for a model whose vendor publishes nothing
+    /// ([`THINKING_FORMATS`]). `None` and `auto` mean what the adapter already
+    /// decides from the dialect and the capability row; a named format is the
+    /// person saying what their endpoint reads, and a request for this model
+    /// then uses exactly that field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_format: Option<String>,
     /// Request parameters explicitly supported by this model (e.g. from API supported_parameters).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "list_or_null",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub supported_parameters: Vec<String>,
     /// What a million tokens cost. Absent for a provider nobody has priced —
     /// a local Ollama, or one the user added by hand — and the screen then shows
@@ -164,7 +208,11 @@ pub struct ModelInfo {
     /// means text only. Unknown binary inputs are described: a file sent to a model that
     /// cannot take it is a rejected request, while one described in a line of
     /// text is a task the agent can still do with its own tools.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "list_or_null",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub modalities: Vec<String>,
 }
 
@@ -177,16 +225,43 @@ pub struct ModelInfo {
 pub const INPUT_MODALITIES: [&str; 5] = ["text", "image", "audio", "video", "file"];
 
 impl ModelInfo {
-    /// Capability and user selection are separate: selecting Off never erases
-    /// vendor support. A 9router model offers every level the router reads
-    /// ([`ROUTER_LEVELS`]), whatever its upstream's own API names (owner,
-    /// 2026-10-15): the router turns each into that upstream's control.
-    pub fn reasoning_choices(&self, api: &str) -> Vec<String> {
-        if self.reasoning_support() == Some(false) {
+    /// Whether the user enabled Tier-1 `Custom Reasoning` override for this
+    /// model (`None` or empty means the feature is disabled and provider
+    /// `Reasoning` applies).
+    pub fn has_custom_reasoning(&self) -> bool {
+        self.custom_reasoning
+            .as_ref()
+            .is_some_and(|opts| !opts.is_empty())
+    }
+
+    /// Whether the universal ladder ([`STANDARD_EFFORTS`]) is offered.
+    /// Provider `Reasoning` never invents levels that the provider API did not
+    /// report; users who want custom effort levels use `Custom Reasoning`.
+    pub fn offers_standard_efforts(&self, _api: &str) -> bool {
+        false
+    }
+
+    /// Whether this model's reasoning switch is a bare on/off rather than a
+    /// ladder: the person named a boolean field in `Custom Reasoning format`
+    /// ([`THINKING_FORMATS`]).
+    pub fn boolean_thinking_format(&self) -> bool {
+        matches!(
+            normalize_thinking_format(self.thinking_format.as_deref()),
+            Some("thinking_object" | "enable_thinking")
+        )
+    }
+
+    /// Strictly what the provider reported for `Reasoning` (without Custom
+    /// Reasoning override). Only `9router` may fall back to `ROUTER_LEVELS`
+    /// because it is a local translator that accepts those levels without error.
+    pub fn provider_reasoning_choices(&self, api: &str) -> Vec<String> {
+        let support = self.provider_reasoning_support();
+        if support == Some(false) {
             return Vec::new();
         }
-        // Support nobody published (an id added by hand) is the person's to
-        // settle in Alt+C: offered what the adapter reads (owner, 2026-10-15).
+        if support.is_none() && api != "9router" && self.efforts.is_empty() {
+            return Vec::new();
+        }
         let mut choices = if api == "9router" {
             self.router_levels()
         } else if !self.efforts.is_empty() {
@@ -194,20 +269,64 @@ impl ModelInfo {
         } else {
             vec!["on".into()]
         };
-        if !self.thinking_required {
+        if self.thinking_required {
+            choices.retain(|choice| choice != "off");
+        } else if !choices.iter().any(|choice| choice == "off") {
             choices.insert(0, "off".into());
         }
         choices
     }
 
-    /// Session choices keep the person's subset; route restrictions apply
-    /// before a frontend offers them or a request validates a retained level.
+    /// Effective reasoning choices: Tier-1 `Custom Reasoning` when enabled,
+    /// otherwise strictly provider-reported choices.
+    pub fn reasoning_choices(&self, api: &str) -> Vec<String> {
+        if let Some(custom) = self.custom_reasoning.as_ref().filter(|v| !v.is_empty()) {
+            return custom.clone();
+        }
+        self.provider_reasoning_choices(api)
+    }
+
+    /// Effective effort choices for `Alt+T` and session controls:
+    /// Tier-1 `Custom Reasoning` takes precedence when enabled; otherwise
+    /// strictly what the provider reported (filtered by `reasoning_options`).
     pub fn effort_choices(&self, api: &str) -> Vec<String> {
-        let mut levels = self
-            .reasoning_options
-            .as_ref()
-            .unwrap_or(&self.efforts)
-            .clone();
+        if let Some(custom) = self.custom_reasoning.as_ref().filter(|v| !v.is_empty()) {
+            if self.boolean_thinking_format()
+                && custom
+                    .iter()
+                    .all(|o| matches!(o.as_str(), "off" | "on" | "auto"))
+            {
+                return vec!["on".to_string()];
+            }
+            let mut levels: Vec<String> = custom
+                .iter()
+                .filter(|o| {
+                    !matches!(
+                        o.to_ascii_lowercase().as_str(),
+                        "off" | "on" | "auto" | "none" | "disabled"
+                    )
+                })
+                .cloned()
+                .collect();
+            sort_efforts_preserving_custom(&mut levels);
+            return levels;
+        }
+        if self.boolean_thinking_format() {
+            return vec!["on".to_string()];
+        }
+        let mut levels = if let Some(options) = self.reasoning_options.as_ref() {
+            options
+                .iter()
+                .filter(|option| !matches!(option.as_str(), "off" | "on" | "auto"))
+                .cloned()
+                .collect()
+        } else if api == "9router" && self.provider_reasoning_support() == Some(true) {
+            self.router_levels()
+        } else if !self.efforts.is_empty() {
+            self.efforts.clone()
+        } else {
+            Vec::new()
+        };
         if api == "9router" {
             levels.retain(|level| self.router_level_allowed(level));
         }
@@ -242,6 +361,15 @@ impl ModelInfo {
     /// level is shown; the Off request is Low or disabled by capability. One reading
     /// for a new session and a model switch alike.
     pub fn starts_thinking(&self, api: &str) -> bool {
+        if let Some(custom) = self.custom_reasoning.as_ref().filter(|v| !v.is_empty()) {
+            let has_off = custom.iter().any(|o| o.eq_ignore_ascii_case("off"));
+            if !has_off {
+                return true;
+            }
+            return self
+                .reasoning_enabled
+                .unwrap_or_else(|| custom.iter().any(|o| !o.eq_ignore_ascii_case("off")));
+        }
         if self.reasoning_support() == Some(false) {
             return false;
         }
@@ -266,6 +394,14 @@ impl ModelInfo {
     /// names (the catalogue's, or the person's), none where the route applies
     /// its own, else the least it offers.
     pub fn starting_effort(&self, api: &str) -> Option<String> {
+        if self.has_custom_reasoning() {
+            let custom_levels = self.effort_choices(api);
+            return self
+                .default_effort
+                .clone()
+                .filter(|level| custom_levels.iter().any(|v| v.eq_ignore_ascii_case(level)))
+                .or_else(|| custom_levels.into_iter().next());
+        }
         self.default_effort
             .clone()
             .filter(|level| {
@@ -282,19 +418,9 @@ impl ModelInfo {
     /// Settle a 9router model's thinking to what the router reads
     /// ([`ProviderConfig::settle_thinking`]).
     ///
-    /// Its levels are the router's ([`ROUTER_LEVELS`]), or the ones the person
-    /// configured for the model (`reasoning_options`): the router publishes no
-    /// level list per model, so whatever an earlier build stored here was
-    /// derived, never published, and is derived again.
-    ///
-    /// No level is a default unless the person set one: a level chosen here
-    /// was sent to every route, so `ag/gemini-3.8-flash-high` was asked for
-    /// `medium` and shown as "…-high medium" (owner, 2026-10-15).
-    ///
-    /// Thinking is mandatory only where the person made it so. Off stays a
-    /// choice, but its wire request follows the explicit cannot-disable fact
-    /// ([`Self::thinking_off_requests_low`]); a router/provider may change the
-    /// request, so no capability flag promises zero upstream thinking.
+    /// Prefer levels published by 9router's `/models` (`thinking_levels`) when
+    /// present; fall back to [`ROUTER_LEVELS`] only when the route published no
+    /// level list of its own.
     pub fn settle_router_thinking(&mut self) {
         let manual = |field: &str| self.manual_fields.iter().any(|f| f == field);
         let (efforts, default_effort, required) = (
@@ -305,7 +431,7 @@ impl ModelInfo {
         if !required {
             self.thinking_required = false;
         }
-        if self.reasoning_support() != Some(true) {
+        if self.provider_reasoning_support() != Some(true) {
             return;
         }
         if !efforts {
@@ -323,8 +449,6 @@ impl ModelInfo {
             };
             sort_efforts(&mut self.efforts);
         }
-        // Keep stored overrides as choices, but never offer their disallowed
-        // level on this route. Every reader uses this effective model view.
         self.efforts = self
             .efforts
             .iter()
@@ -380,6 +504,7 @@ impl ModelInfo {
                 }
                 "thinking_required" => model.thinking_required = false,
                 "efforts" => model.efforts.clear(),
+                "thinking_format" => model.thinking_format = None,
                 "default_effort" => model.default_effort = None,
                 "modalities" => model.modalities.clear(),
                 "supported_parameters" => model.supported_parameters.clear(),
@@ -460,7 +585,9 @@ impl ModelInfo {
             == Some("between_tools")
     }
 
-    pub fn reasoning_support(&self) -> Option<bool> {
+    /// Strictly what the provider reported about reasoning support (ignoring
+    /// user Tier-1 `custom_reasoning`).
+    pub fn provider_reasoning_support(&self) -> Option<bool> {
         if let Some(value) = self
             .metadata
             .pointer("/capabilities/reasoning")
@@ -477,11 +604,24 @@ impl ModelInfo {
         }
     }
 
+    pub fn reasoning_support(&self) -> Option<bool> {
+        if self.has_custom_reasoning() {
+            return Some(true);
+        }
+        self.provider_reasoning_support()
+    }
+
     /// Whether Off is known to stop this model's thinking: its catalogue says
     /// it can be disabled, or the person offered Off for it (Alt+C ›
-    /// Reasoning). Only then is Off sent; elsewhere the model keeps its own
-    /// default, since one that must think refuses being switched off.
+    /// Reasoning / Custom Reasoning). Only then is Off sent; elsewhere the
+    /// model keeps its own default, since one that must think refuses being
+    /// switched off.
     pub fn turns_off(&self) -> bool {
+        if let Some(custom) = self.custom_reasoning.as_ref().filter(|v| !v.is_empty()) {
+            return custom
+                .iter()
+                .any(|o| matches!(o.to_ascii_lowercase().as_str(), "off" | "none" | "disabled"));
+        }
         self.metadata
             .pointer("/reasoning/can_disable")
             .and_then(Value::as_bool)
@@ -528,8 +668,40 @@ pub fn effort_rank(s: &str) -> i32 {
         "high" => 4,
         "xhigh" => 5,
         "max" => 6,
+        "ultra" => 7,
         _ => 10,
     }
+}
+
+/// Presets offered in `Alt+C › Custom Reasoning` (user may also type arbitrary
+/// custom tokens or numeric token budgets, e.g. `ultra`, `very_high`, `16384`).
+pub const CUSTOM_REASONING_PRESETS: &[&str] = &[
+    "off", "on", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
+
+/// Sort user custom effort tokens while preserving any custom non-standard
+/// words or numeric budgets in order after known ranks.
+pub fn sort_efforts_preserving_custom(efforts: &mut Vec<String>) {
+    let mut seen = Vec::new();
+    for item in efforts.drain(..) {
+        let trimmed = item.trim();
+        if trimmed.is_empty()
+            || matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "off" | "on" | "auto" | "none" | "disabled"
+            )
+        {
+            continue;
+        }
+        if !seen
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            seen.push(trimmed.to_string());
+        }
+    }
+    seen.sort_by_key(|e| effort_rank(e));
+    *efforts = seen;
 }
 
 /// The thinking levels 9router reads in `reasoning_effort`, least first: its
@@ -563,27 +735,11 @@ pub fn router_budget(level: &str) -> u64 {
 /// says otherwise (owner, 2026-10-15). A format, never a model.
 const ROUTER_REFUSED: &[(&str, &str)] = &[("claude-budget", "minimal")];
 
-/// Thinking levels an adapter's API takes in `reasoning_effort` for every
-/// model, where its catalogue publishes none per model: Rune's second source
-/// of levels, like [`ROUTER_LEVELS`] for 9router, read from each API's own
-/// reference on 2026-10-22. A level a model does not take is the person's to
-/// remove (Settings › Models › Alt+C); a catalogue that lists a model's own
-/// levels always wins. `none` is how these APIs say Off, never a level.
-///
-/// - `zai`: chat completion reference, `reasoning_effort` enum.
-/// - `fireworks`: chat completions reference (`adaptive` is one model's).
-/// - `deepinfra`: reasoning guide, `reasoning_effort`.
-/// - `meta`: Chat Completions protocol (`none` is refused by Muse Spark).
-/// - `stepfun`: chat completion reference, three-tier models.
-/// - `tencent`: TokenHub OpenAI-compatible reference.
-const ADAPTER_LEVELS: &[(&str, &[&str])] = &[
-    ("zai", &["minimal", "low", "medium", "high", "xhigh", "max"]),
-    ("fireworks", &["low", "medium", "high", "xhigh", "max"]),
-    ("deepinfra", &["low", "medium", "high"]),
-    ("meta", &["minimal", "low", "medium", "high", "xhigh"]),
-    ("stepfun", &["low", "medium", "high"]),
-    ("tencent", &["low", "medium", "high"]),
-];
+/// Zero-hardcode policy (owner, 2026-11-20): no provider adapter invents
+/// per-model thinking effort levels that its `/models` API did not publish.
+/// `9router` is the single translator exception handled by `ROUTER_LEVELS`;
+/// for any other provider, users may enable `Alt+C › Custom Reasoning`.
+const ADAPTER_LEVELS: &[(&str, &[&str])] = &[];
 
 /// The levels an adapter offers every model whose catalogue lists none
 /// ([`ADAPTER_LEVELS`]).
@@ -598,6 +754,67 @@ pub fn adapter_levels(api: &str) -> Option<&'static [&'static str]> {
 /// ([`ModelInfo::route_default_level`]); a session holds it as thinking on
 /// with no effort.
 pub const ROUTE_DEFAULT: &str = "default";
+
+/// The effort ladder Rune offers where nobody published one: a custom
+/// endpoint added by hand, or a row whose catalogue said only "it reasons".
+///
+/// The whole point of a metadata-less model is that its vendor never told us
+/// what levels it takes, and a person pointing Rune at their own endpoint knows
+/// more about it than the catalogue does. Refusing them the vocabulary would
+/// leave the one control that matters on a reasoning model unusable, so the
+/// universal words are offered and the request carries the one chosen; a level
+/// the endpoint refuses is a 400 that names itself, which is a far better
+/// teacher than a screen that offers nothing at all (owner, 2026-11-16).
+///
+/// Least first, the order [`effort_rank`] already sorts by, and the same words
+/// 9router's table uses ([`ROUTER_LEVELS`]) because the ecosystem settled on
+/// them: `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
+pub const STANDARD_EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// The wire fields a model's reasoning may be asked for in, as Alt+C names
+/// them ([`ModelInfo::thinking_format`]).
+///
+/// `auto` is deliberately absent: it is not a field, it is the absence of a
+/// choice, and the adapter then decides from the dialect and the capability
+/// row exactly as it always has.
+pub const THINKING_FORMATS: [&str; 4] = [
+    "reasoning_effort",
+    "reasoning_object",
+    "thinking_object",
+    "enable_thinking",
+];
+
+/// A format word, normalised to the spelling every reader compares against.
+///
+/// `None` here is "no opinion": what an absent field means, and what `auto`
+/// means when the person types it after changing their mind. Case, spaces and
+/// hyphens are forgiven because a person types this, not a program.
+pub fn normalize_thinking_format(format: Option<&str>) -> Option<&'static str> {
+    let word = format?.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    THINKING_FORMATS
+        .iter()
+        .copied()
+        .find(|known| *known == word)
+}
+
+/// The format word a person typed, kept as written for the file: the
+/// normalised spelling when it names a field, `auto` when they want the
+/// adapter's own decision, and `None` when it names nothing Rune can send.
+pub fn canonical_thinking_format(format: &str) -> Option<Option<&'static str>> {
+    match normalize_thinking_format(Some(format)) {
+        Some(known) => Some(Some(known)),
+        None if format.trim().eq_ignore_ascii_case("auto") => Some(None),
+        None => None,
+    }
+}
+
+/// Whether `level` is one of the universal words ([`STANDARD_EFFORTS`]), a
+/// level a person may choose on a model that published no ladder.
+pub fn is_standard_effort(level: &str) -> bool {
+    STANDARD_EFFORTS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(level.trim()))
+}
 
 /// Sort effort choices in ascending order of intensity (lowest first, highest last).
 pub fn sort_efforts(efforts: &mut Vec<String>) {
@@ -1735,18 +1952,13 @@ fn merge_catalogue(configured: &mut Vec<ModelInfo>, fetched: &[ModelInfo]) {
                     }
                 }
             }
-            // A level list a fetch does not repeat is kept: a refresh must not
-            // clear one, whatever the row's `known` set claims. A provider whose
-            // catalogue carries an effort list (OpenRouter, Google) arrives with
-            // `model.efforts` populated, and the union below keeps both; a
-            // 9router model's levels are the router's, settled again after the
-            // merge (`ProviderConfig::settle_thinking`).
-            if !old.efforts.is_empty() {
-                let mut merged = model.efforts.clone();
-                merged.extend(old.efforts.iter().cloned());
-                merged.dedup();
-                sort_efforts(&mut merged);
-                existing.efforts = merged;
+            // Provider-reported efforts come from the freshly fetched catalogue.
+            // Old efforts are only preserved if the user explicitly pinned them
+            // via manual_fields; otherwise the API catalogue is the truth.
+            if old.manual_fields.iter().any(|k| k == "efforts") {
+                existing.efforts = old.efforts;
+            } else {
+                existing.efforts = model.efforts.clone();
             }
             if let Some(default) = old.default_effort.clone() {
                 if existing.default_effort.is_none() {
@@ -1760,6 +1972,12 @@ fn merge_catalogue(configured: &mut Vec<ModelInfo>, fetched: &[ModelInfo]) {
             }
             existing.reasoning_enabled = old.reasoning_enabled;
             existing.reasoning_options = old.reasoning_options;
+            existing.custom_reasoning = old.custom_reasoning;
+            // The wire field is the person's statement about an endpoint no
+            // catalogue describes, so a refresh that says nothing about it
+            // must not take it back: the model would stop reasoning for a
+            // reason nobody could see (owner, 2026-11-16).
+            existing.thinking_format = old.thinking_format.clone();
             existing.manual_fields = old.manual_fields;
         } else {
             configured.push(model.clone());
@@ -2013,6 +2231,27 @@ impl Providers {
                     "default_effort",
                     old.default_effort != model.default_effort
                         || model.manual_fields.contains(&"default_effort".to_string()),
+                ),
+                (
+                    "reasoning_enabled",
+                    old.reasoning_enabled != model.reasoning_enabled
+                        || model
+                            .manual_fields
+                            .contains(&"reasoning_enabled".to_string()),
+                ),
+                (
+                    "reasoning_options",
+                    old.reasoning_options != model.reasoning_options
+                        || model
+                            .manual_fields
+                            .contains(&"reasoning_options".to_string()),
+                ),
+                (
+                    "custom_reasoning",
+                    old.custom_reasoning != model.custom_reasoning
+                        || model
+                            .manual_fields
+                            .contains(&"custom_reasoning".to_string()),
                 ),
                 (
                     "modalities",
@@ -2289,6 +2528,19 @@ impl Providers {
 
 #[cfg(test)]
 mod tests {
+    /// A stored row whose list fields are `null` reads as empty lists, so one
+    /// such row cannot make the whole stored catalogue unreadable.
+    #[test]
+    fn a_null_list_in_a_stored_model_row_reads_as_empty() {
+        let info = r#"{"id":"m","known":null,"manual_fields":null,"efforts":null,
+            "thinking_modes":null,"supported_parameters":null,"modalities":null}"#;
+        let model: ModelInfo = serde_json::from_str(info).unwrap();
+        assert!(model.efforts.is_empty() && model.known.is_empty());
+        assert!(model.manual_fields.is_empty() && model.thinking_modes.is_empty());
+        assert!(model.supported_parameters.is_empty());
+        assert!(model.modalities.is_empty());
+    }
+
     use super::*;
 
     /// Owner, 2026-10-23: one 9router connection, one key. Claude Code's
@@ -3186,14 +3438,14 @@ mod tests {
         ];
         cfg.settle_thinking();
         let levels = |id: &str| cfg.model(id).unwrap().efforts.clone();
-        let table = ["minimal", "low", "medium", "high", "xhigh", "max"];
-        assert_eq!(levels("thinks"), table);
+        // Zero-hardcode policy: non-9router adapters never fabricate effort
+        // lists when the catalogue published none.
+        assert!(levels("thinks").is_empty());
         assert_eq!(levels("published"), ["low", "high"]);
         assert!(levels("plain").is_empty());
-        assert_eq!(levels("stale"), table);
+        assert_eq!(levels("stale"), ["minimal", "low"]);
         assert_eq!(levels("chosen"), ["high"]);
-        // A table level was never the model's: no level asks for the API's own.
-        assert!(cfg.model("thinks").unwrap().route_default_level("zai"));
+        assert!(!cfg.model("thinks").unwrap().route_default_level("zai"));
         assert_eq!(cfg.model("thinks").unwrap().starting_effort("zai"), None);
         assert!(!cfg.model("published").unwrap().route_default_level("zai"));
         // An adapter without a table keeps the catalogue's answer alone.

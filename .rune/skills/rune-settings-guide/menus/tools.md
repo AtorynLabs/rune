@@ -26,4 +26,4 @@ A returned-output limit affects how much the AI can read, not only the folded pr
 
 Tool limits do not grant file/network access. Permission mode and approved access are separate choices. Do not change those just to obtain more output.
 
-Other tools: [create_file](../tools/create-file.md), [patch_file](../tools/patch-file.md), [process_control](../tools/process-control.md), [call_mcp_tool](../tools/call-mcp-tool.md). Web tools have separate [search](../tools/web-search.md) and [fetch](../tools/web-fetch.md) guides.
+Other tools: [create_file](../tools/create-file.md), [patch_file](../tools/patch-file.md), [process_control](../tools/process-control.md), [call_mcp_tool](../tools/call-mcp-tool.md), [sub-agent tools](../tools/sub-agents.md), [computer_use](../tools/computer-use.md). Web tools have separate [search](../tools/web-search.md) and [fetch](../tools/web-fetch.md) guides.

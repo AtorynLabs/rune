@@ -60,7 +60,7 @@ impl Db {
                 let message_id = self.next_message_id()?;
                 let promotion = Promotion {
                     token: submission.clone(), generation,
-                    meta: SessionMeta { id, project: draft.project.clone(), title: Some(title), created_at: now, updated_at: now, mode: draft.composer.mode.clone(), active_seconds: 0, model: Some(draft.composer.settings.model.clone()), settings: Some(settings) },
+                    meta: SessionMeta { id, project: draft.project.clone(), title: Some(title), created_at: now, updated_at: now, mode: draft.composer.mode.clone(), active_seconds: 0, model: Some(draft.composer.settings.model.clone()), settings: Some(settings), active_branch: None },
                     message: Message { manual_shell, work: Some(super::sessions::Work { source: message_id, finished: false }), id: message_id, turn: 1, role: Role::User, content: draft.composer.text.clone(), tool_call_id: None, tool_name: None, tool_calls: None, reasoning: None, thinking_tokens: None, media, created_at: now, continuation: None, context: None },
                 };
                 self.conn().execute("INSERT INTO promotions(token,session_id,journal,complete) VALUES(?1,?2,?3,0)", params![promotion.token, id, serde_json::to_string(&promotion)?])?;

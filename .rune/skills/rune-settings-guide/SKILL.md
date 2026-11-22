@@ -26,10 +26,10 @@ References are relative to this skill's folder. Find that folder from the availa
 ## Settings menus
 - [Overview and navigation](menus/overview.md)
 - [Models](menus/models.md): [capabilities](models/capabilities.md), [reasoning](models/reasoning.md), [pricing](models/pricing.md)
-- [Generation](menus/generation.md): [sampling](generation/sampling.md), [sanitizer](auxiliary/sanitizer.md), [classifier](auxiliary/classifier.md), [compact](auxiliary/compact.md), [title](auxiliary/title.md), [shared auxiliary settings](auxiliary/budgets.md)
+- [Generation](menus/generation.md): [sampling](generation/sampling.md), [sanitizer](auxiliary/sanitizer.md), [classifier](auxiliary/classifier.md), [compact](auxiliary/compact.md), [sub-agents](auxiliary/sub-agent.md), [title](auxiliary/title.md), [shared auxiliary settings](auxiliary/budgets.md)
 - [Connections](menus/connections.md): [model providers](connections/model-providers.md), [web accounts](connections/web-accounts.md), [web provider selection](connections/web-providers.md), [API keys](permissions/credentials.md)
 - [Runtime](menus/runtime.md): [retry](runtime/retry.md), [network](runtime/network.md), [session idle lifetime](runtime/host.md)
-- [Tools](menus/tools.md): [terminal](tools/terminal-use.md), [inspect files](tools/inspect-file.md), [find files](tools/find-files.md), [search text](tools/search-text.md)
+- [Tools](menus/tools.md): [terminal](tools/terminal-use.md), [computer use](tools/computer-use.md), [sub-agent tools](tools/sub-agents.md), [inspect files](tools/inspect-file.md), [find files](tools/find-files.md), [search text](tools/search-text.md)
 - [Appearance](menus/appearance.md)
 - [Permission modes](permissions/modes.md) and [file access](permissions/path-access.md)
 

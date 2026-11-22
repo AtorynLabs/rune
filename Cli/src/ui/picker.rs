@@ -19,6 +19,27 @@ use crate::ui::input::Mouse;
 use crate::ui::input::{Click, Key};
 use crate::ui::term::{self, epoch_ymd_hm};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchItem {
+    pub branch_id: String,
+    pub label: String,
+    pub turns: i64,
+    pub created_at: i64,
+    pub active: bool,
+}
+
+impl BranchItem {
+    pub fn from_json(v: &serde_json::Value) -> Self {
+        Self {
+            branch_id: v["branch_id"].as_str().unwrap_or("main").to_string(),
+            label: v["label"].as_str().unwrap_or("primary session").to_string(),
+            turns: v["turns"].as_i64().unwrap_or(0),
+            created_at: v["created_at"].as_i64().unwrap_or(0),
+            active: v["active"].as_bool().unwrap_or(false),
+        }
+    }
+}
+
 /// Representation of a stored session row in the picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionItem {
@@ -30,6 +51,7 @@ pub struct SessionItem {
     pub active_seconds: i64,
     pub model: Option<String>,
     pub size_bytes: u64,
+    pub branches: Vec<BranchItem>,
 }
 
 pub fn format_session_size(bytes: u64) -> String {
@@ -44,6 +66,21 @@ pub fn format_session_size(bytes: u64) -> String {
 
 impl SessionItem {
     pub fn from_json(v: &serde_json::Value) -> Self {
+        let mut branches: Vec<BranchItem> = v["branches"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(BranchItem::from_json)
+            .collect();
+        if branches.is_empty() {
+            branches.push(BranchItem {
+                branch_id: "main".into(),
+                label: "primary session".into(),
+                turns: 0,
+                created_at: v["created_at"].as_i64().unwrap_or(0),
+                active: true,
+            });
+        }
         Self {
             id: v["id"].as_i64().unwrap_or(0),
             title: v["title"].as_str().unwrap_or("(untitled)").to_string(),
@@ -53,6 +90,7 @@ impl SessionItem {
             active_seconds: v["active_seconds"].as_i64().unwrap_or(0),
             model: v["model"].as_str().map(String::from),
             size_bytes: v["size_bytes"].as_u64().unwrap_or(0),
+            branches,
         }
     }
 }
@@ -65,6 +103,10 @@ pub struct SessionPicker {
     pub project: Option<String>,
     pub done: bool,
     pub selected_id: Option<i64>,
+    pub selected_branch: Option<String>,
+    /// When `Some`, shows only the highlighted session and its branch_ids (`Alt+S`).
+    pub branch_view: Option<i64>,
+    pub branch_selected: usize,
     pub query: String,
     pub renaming: Option<String>,
     query_cursor: usize,
@@ -100,6 +142,9 @@ impl SessionPicker {
             project,
             done: false,
             selected_id: None,
+            selected_branch: None,
+            branch_view: None,
+            branch_selected: 0,
             query: String::new(),
             renaming: None,
             query_cursor: 0,
@@ -341,8 +386,78 @@ impl SessionPicker {
             return;
         }
 
+        // Branch view mode (Alt+S)
+        if let Some(sid) = self.branch_view {
+            let branches_len = self
+                .sessions
+                .iter()
+                .find(|s| s.id == sid)
+                .map(|s| s.branches.len())
+                .unwrap_or(0);
+            match key {
+                Key::Alt('s') | Key::Esc => {
+                    self.branch_view = None;
+                    self.branch_selected = 0;
+                }
+                Key::Ctrl('c') => {
+                    self.selected_id = None;
+                    self.selected_branch = None;
+                    self.done = true;
+                }
+                Key::Up => {
+                    self.branch_selected = self.branch_selected.saturating_sub(1);
+                }
+                Key::Down if branches_len > 0 => {
+                    self.branch_selected = (self.branch_selected + 1).min(branches_len - 1);
+                }
+                Key::Enter => {
+                    if let Some(s) = self.sessions.iter().find(|s| s.id == sid) {
+                        if let Some(b) = s.branches.get(self.branch_selected) {
+                            self.selected_id = Some(s.id);
+                            self.selected_branch =
+                                (b.branch_id != "main").then(|| b.branch_id.clone());
+                            self.done = true;
+                        }
+                    }
+                }
+                Key::Mouse(m) if matches!(m.kind, Click::WheelUp | Click::WheelDown) => {
+                    if m.kind == Click::WheelUp {
+                        self.branch_selected = self.branch_selected.saturating_sub(1);
+                    } else if branches_len > 0 {
+                        self.branch_selected = (self.branch_selected + 1).min(branches_len - 1);
+                    }
+                }
+                Key::Mouse(m) if m.kind == Click::Release => {
+                    if let Some(Some(item)) = self.hit_rows.get(m.row.saturating_sub(1) as usize) {
+                        let item = *item;
+                        if item == self.branch_selected {
+                            if let Some(s) = self.sessions.iter().find(|s| s.id == sid) {
+                                if let Some(b) = s.branches.get(item) {
+                                    self.selected_id = Some(s.id);
+                                    self.selected_branch =
+                                        (b.branch_id != "main").then(|| b.branch_id.clone());
+                                    self.done = true;
+                                }
+                            }
+                        } else if item < branches_len {
+                            self.branch_selected = item;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
         // Normal browsing mode handling
         match key {
+            Key::Alt('s') => {
+                let filtered = self.filtered_indices();
+                if let Some(&idx) = filtered.get(self.selected) {
+                    self.branch_view = Some(self.sessions[idx].id);
+                    self.branch_selected = 0;
+                }
+            }
             Key::Ctrl('r') => {
                 let filtered = self.filtered_indices();
                 if let Some(&idx) = filtered.get(self.selected) {
@@ -571,8 +686,53 @@ impl SessionPicker {
         lines.push(format!("{indent}{MUTED}{ws_label}{RESET}"));
         lines.push(String::new());
 
-        // 6. Session cards list
-        if filtered.is_empty() {
+        if let Some(sid) = self.branch_view {
+            if let Some(s) = self.sessions.iter().find(|s| s.id == sid) {
+                lines.push(format!(
+                    "{indent}{ACCENT}{BOLD}Session #{}{RESET} {TEXT}{}{RESET}",
+                    s.id,
+                    truncate(&s.title, cols.saturating_sub(20))
+                ));
+                lines.push(String::new());
+                for (bi, b) in s.branches.iter().enumerate() {
+                    let is_sel = bi == self.branch_selected;
+                    let arrow = if is_sel {
+                        format!("{ACCENT}{BOLD}❯ {RESET}")
+                    } else {
+                        "  ".to_string()
+                    };
+                    let cmd_hint = if b.branch_id == "main" {
+                        format!("rune -resume {}", s.id)
+                    } else {
+                        format!("rune -resume {} -branch {}", s.id, b.branch_id)
+                    };
+                    let dt = if b.created_at > 0 {
+                        epoch_ymd_hm(b.created_at)
+                    } else {
+                        "-".into()
+                    };
+                    let active_tag = if b.active { " · active" } else { "" };
+                    self.hit_rows.resize(lines.len(), None);
+                    self.hit_rows.extend([Some(bi), Some(bi)]);
+                    let title_ink = if is_sel {
+                        format!("{TEXT}{BOLD}")
+                    } else {
+                        TEXT.to_string()
+                    };
+                    lines.push(format!(
+                        "{indent}{arrow}{title_ink}{}{RESET} {MUTED}({}){active_tag}{RESET}",
+                        b.branch_id, b.label
+                    ));
+                    lines.push(format!(
+                        "{indent}  {FAINT}{cmd_hint} · {} turn(s) · {dt}{RESET}",
+                        b.turns
+                    ));
+                    if spacing == 3 && bi + 1 < s.branches.len() {
+                        lines.push(String::new());
+                    }
+                }
+            }
+        } else if filtered.is_empty() {
             lines.push(format!("{indent}{MUTED}No matching sessions found.{RESET}"));
             if !self.query.is_empty() {
                 lines.push(format!(
@@ -631,8 +791,13 @@ impl SessionPicker {
                 };
                 let size_str = format_session_size(s.size_bytes);
 
+                let branch_note = if s.branches.len() > 1 {
+                    format!(" · {} branches", s.branches.len())
+                } else {
+                    String::new()
+                };
                 let meta_content = format!(
-                    "#{id} · {size} · {dt} · {model} · {act}",
+                    "#{id} · {size} · {dt} · {model} · {act}{branch_note}",
                     id = s.id,
                     size = size_str,
                     dt = dt,
@@ -662,9 +827,13 @@ impl SessionPicker {
             lines.push(format!(
                 "{indent}{MUTED}[Enter]{RESET} {FAINT}Save title{RESET}   {MUTED}[Esc]{RESET} {FAINT}Cancel rename{RESET}"
             ));
+        } else if self.branch_view.is_some() {
+            lines.push(format!(
+                "{indent}{MUTED}↑/↓{RESET} {FAINT}to navigate{RESET} · {MUTED}Enter{RESET} {FAINT}to resume branch{RESET} · {MUTED}Alt+S/Esc{RESET} {FAINT}back to sessions{RESET} · {MUTED}Ctrl+C{RESET} {FAINT}cancel{RESET}"
+            ));
         } else {
             lines.push(format!(
-                "{indent}{MUTED}↑/↓{RESET} {FAINT}to navigate{RESET} · {MUTED}Enter{RESET} {FAINT}to resume{RESET} · {MUTED}Ctrl+R{RESET} {FAINT}to rename{RESET} · {MUTED}Type{RESET} {FAINT}to search{RESET} · {MUTED}Esc{RESET} {FAINT}to cancel{RESET}"
+                "{indent}{MUTED}↑/↓{RESET} {FAINT}to navigate{RESET} · {MUTED}Enter{RESET} {FAINT}to resume{RESET} · {MUTED}Ctrl+R{RESET} {FAINT}to rename{RESET} · {MUTED}Alt+S{RESET} {FAINT}to show branch{RESET} · {MUTED}Type{RESET} {FAINT}to search{RESET} · {MUTED}Esc{RESET} {FAINT}to cancel{RESET}"
             ));
         }
 
@@ -728,8 +897,11 @@ impl SessionPicker {
     }
 }
 
-/// Runs the interactive terminal picker. Returns `Some(id)` if a session was chosen.
-pub fn pick(d: &mut Driver, project: Option<&str>) -> Result<Option<i64>, String> {
+/// Runs the interactive terminal picker. Returns `Some((id, branch))` if a session/branch was chosen.
+pub fn pick(
+    d: &mut Driver,
+    project: Option<&str>,
+) -> Result<Option<(i64, Option<String>)>, String> {
     let out = d.call(|id| Command::SessionList {
         id,
         project: project.map(String::from),
@@ -838,7 +1010,9 @@ pub fn pick(d: &mut Driver, project: Option<&str>) -> Result<Option<i64>, String
     // takes the reader only once its session is reached: kept for it.
     crate::ui::input::release(&rx);
     drop(term);
-    Ok(picker.selected_id)
+    Ok(picker
+        .selected_id
+        .map(|id| (id, picker.selected_branch.take())))
 }
 
 /// The build to activate, when a release installed another one where this one
@@ -902,6 +1076,13 @@ mod tests {
                 active_seconds: (i * 60) as i64,
                 model: Some("glm-5.3".to_string()),
                 size_bytes: (i * 1024) as u64,
+                branches: vec![BranchItem {
+                    branch_id: "main".into(),
+                    label: "primary session".into(),
+                    turns: 1,
+                    created_at: 1000,
+                    active: true,
+                }],
             })
             .collect()
     }
@@ -1327,5 +1508,33 @@ mod tests {
 
         // Reset to Violet
         theme::set_theme(ThemeMode::Violet);
+    }
+
+    #[test]
+    fn alt_s_toggles_single_session_branch_view_and_selects_branch() {
+        let mut sessions = dummy_sessions(3);
+        sessions[0].branches.push(BranchItem {
+            branch_id: "b1".into(),
+            label: "before rewind to turn 2".into(),
+            turns: 4,
+            created_at: 2000,
+            active: false,
+        });
+        let mut picker = SessionPicker::new(sessions, Some("/workspace".into()));
+        let hint_frame = picker.compose(24, 120).join("\n");
+        assert!(hint_frame.contains("Alt+S") && hint_frame.contains("show branch"));
+
+        picker.on_key(Key::Alt('s'), 24, 120);
+        assert_eq!(picker.branch_view, Some(1));
+        let branch_frame = picker.compose(24, 120).join("\n");
+        assert!(branch_frame.contains("Session #1"));
+        assert!(branch_frame.contains("b1"));
+        assert!(!branch_frame.contains("Session 2"));
+
+        picker.on_key(Key::Down, 24, 120);
+        picker.on_key(Key::Enter, 24, 120);
+        assert!(picker.done);
+        assert_eq!(picker.selected_id, Some(1));
+        assert_eq!(picker.selected_branch.as_deref(), Some("b1"));
     }
 }

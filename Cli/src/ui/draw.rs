@@ -165,11 +165,12 @@ impl Screen {
             Next::Frame => {}
         }
         let mut out = self.render(app, rows, cols, force);
+        let big_frame = out.len() >= Self::SIZEABLE;
         if !self.silent {
             out.push_str("\x1b[5n");
             self.unanswered
                 .push_back((std::time::Instant::now(), out.len()));
-            self.drawing = !self.synchronized;
+            self.drawing = !self.synchronized && big_frame;
         }
         let mut stdout = std::io::stdout();
         let _ = stdout.write_all(out.as_bytes());
@@ -195,10 +196,8 @@ impl Screen {
         match report {
             super::input::Report::Ready => {
                 if let Some((sent, bytes)) = self.unanswered.pop_front() {
-                    if bytes > 0 {
-                        self.answered = Some(now);
-                    }
                     if bytes >= Self::SIZEABLE {
+                        self.answered = Some(now);
                         let took = now.saturating_duration_since(sent);
                         // Half the last reading, half the history: a terminal
                         // that slows down (a bigger window, a busy machine) is
@@ -256,6 +255,16 @@ impl Screen {
                 false
             }
             _ if self.synchronized => self.unanswered.len() >= Self::AHEAD,
+            _ if self
+                .unanswered
+                .iter()
+                .all(|(_, b)| *b > 0 && *b < Self::SIZEABLE)
+                && self
+                    .answered
+                    .is_none_or(|at| now.saturating_duration_since(at) >= Self::QUIET) =>
+            {
+                self.unanswered.len() >= Self::AHEAD
+            }
             _ => {
                 !self.unanswered.is_empty()
                     || self
@@ -1144,9 +1153,13 @@ pub enum Hit {
     LinkCopy,
     /// A transcript block, by its index in `app.blocks`.
     Block(usize),
+    /// One worker inside a `spawn_sub_agent` step `(block_idx, worker_idx)`.
+    SubAgentStep(usize, usize),
     Settings(super::settings::Target),
     Log(usize),
     Shell(usize),
+    SubAgent(usize),
+    Rewind(usize),
     /// One answer of the permission card.
     Answer(usize),
     Questions(usize),
@@ -1289,7 +1302,14 @@ fn rule_user(time: Option<&str>, width: usize) -> String {
 /// `<process_output>` envelope, said in a person's words. Dim, so it marks the
 /// rows without competing with the box's own title.
 fn task_output_heading(width: usize) -> String {
-    let label = "Task_Output";
+    section_heading_in_box("Task_Output", width)
+}
+
+fn sub_agent_report_heading(width: usize) -> String {
+    section_heading_in_box("Sub_Agent_Report", width)
+}
+
+fn section_heading_in_box(label: &str, width: usize) -> String {
     let rule = width.saturating_sub(ansi::width(label) + 2);
     format!(
         "{MUTED}{BOLD}{label}{RESET} {RULE}{}{RESET}",
@@ -1332,7 +1352,7 @@ fn draw_group(app: &App, group: &Group, width: usize, cache: &mut StepCache) -> 
             } else {
                 0
             };
-            draw_block(&app.blocks[*i], available, running_shells, &mut sink);
+            draw_block(&app.blocks[*i], *i, available, running_shells, &mut sink);
             // A message and a notification both fold: the row that offers
             // "Click to open all" must answer a click (owner, 2026-11-03).
             if matches!(
@@ -2220,7 +2240,7 @@ fn group(blocks: &[Block]) -> Vec<Group> {
     out
 }
 
-fn draw_block(block: &Block, inner: usize, running_shells: usize, sink: &mut Sink) {
+fn draw_block(block: &Block, at: usize, inner: usize, running_shells: usize, sink: &mut Sink) {
     match block {
         Block::User {
             text,
@@ -2264,47 +2284,91 @@ fn draw_block(block: &Block, inner: usize, running_shells: usize, sink: &mut Sin
         Block::Notification { text, time, open } => {
             sink.blank();
             let text_wrap = inner.saturating_sub(4).max(8);
-            sink.chrome(rule_system_notification(time.as_deref(), inner), Hit::None);
-            // Rune's own line with its tag shown, then the output the task
-            // left under its own heading (owner, 2026-11-08). The tag stays on
-            // screen so a person can see which words are Rune's; the output's
-            // `<process_output>` envelope becomes a heading instead, because a
-            // second tag inside the same box read as noise. Rune's line is
-            // folded at the same hard limit a message has — how long it happens
-            // to be never buys it rows (owner, 2026-11-03).
-            let (line, body) = super::blocks::notification_parts(text);
-            for row in &ansi::wrap(&line, text_wrap) {
-                sink.boxed("", &format!("{TEXT}{row}{RESET}"), text_wrap, Hit::None);
-            }
-            let rows: Vec<String> = body
-                .lines()
-                .flat_map(|row| ansi::wrap(&ansi::tame(row), text_wrap))
-                .collect();
-            let shown = rows.len().min(super::viewport::preview_rows(*open));
-            if !rows.is_empty() {
-                sink.boxed("", "", text_wrap, Hit::None);
-                sink.chrome(boxed(&task_output_heading(text_wrap), text_wrap), Hit::None);
-                for row in &rows[..shown] {
-                    let styled = match classify_output_row(row) {
-                        OutputRow::Divider => {
-                            format!("{}{row}{RESET}", output_prefix(OutputRow::Divider))
+            let hit = Hit::Block(at);
+            sink.chrome(rule_system_notification(time.as_deref(), inner), hit);
+            if let Some((header, body)) = super::blocks::sub_agent_notification_parts(text) {
+                let header_rows = ansi::wrap(&header, text_wrap);
+                let header_limit = if body.is_empty() {
+                    super::viewport::preview_rows(*open)
+                } else {
+                    header_rows.len().min(4)
+                };
+                for row in header_rows.iter().take(header_limit) {
+                    sink.boxed("", &format!("{TEXT}{row}{RESET}"), text_wrap, hit);
+                }
+                let mut omitted = header_rows.len().saturating_sub(header_limit);
+                if !body.is_empty() {
+                    let md = markdown::render_response(&body, text_wrap);
+                    let rows: Vec<String> = md
+                        .lines
+                        .into_iter()
+                        .map(|r| ansi::truncate(&r, text_wrap))
+                        .collect();
+                    let shown = rows.len().min(super::viewport::preview_rows(*open));
+                    if !rows.is_empty() {
+                        sink.boxed("", "", text_wrap, hit);
+                        sink.chrome(boxed(&sub_agent_report_heading(text_wrap), text_wrap), hit);
+                        for row in &rows[..shown] {
+                            sink.boxed("", row, text_wrap, hit);
                         }
-                        _ => format!("{TEXT}{row}{RESET}"),
-                    };
-                    sink.boxed("", &styled, text_wrap, Hit::None);
+                    }
+                    omitted += rows.len().saturating_sub(shown);
+                }
+                if omitted > 0 {
+                    sink.chrome(
+                        boxed(
+                            &format!("{MUTED}{}{RESET}", super::viewport::cut_lines(omitted)),
+                            text_wrap,
+                        ),
+                        hit,
+                    );
+                }
+            } else {
+                // Rune's own line with its tag shown, then the output the task
+                // left under its own heading (owner, 2026-11-08). The tag stays on
+                // screen so a person can see which words are Rune's; the output's
+                // `<process_output>` envelope becomes a heading instead, because a
+                // second tag inside the same box read as noise. Rune's line is
+                // folded at the same hard limit a message has — how long it happens
+                // to be never buys it rows (owner, 2026-11-03).
+                let (line, body) = super::blocks::notification_parts(text);
+                let line_rows = ansi::wrap(&line, text_wrap);
+                let line_limit = super::viewport::preview_rows(*open);
+                let shown_line = line_rows.len().min(line_limit);
+                for row in &line_rows[..shown_line] {
+                    sink.boxed("", &format!("{TEXT}{row}{RESET}"), text_wrap, hit);
+                }
+                let mut omitted = line_rows.len().saturating_sub(shown_line);
+                let rows: Vec<String> = body
+                    .lines()
+                    .flat_map(|row| ansi::wrap(&ansi::tame(row), text_wrap))
+                    .collect();
+                let shown = rows.len().min(super::viewport::preview_rows(*open));
+                if !rows.is_empty() {
+                    sink.boxed("", "", text_wrap, hit);
+                    sink.chrome(boxed(&task_output_heading(text_wrap), text_wrap), hit);
+                    for row in &rows[..shown] {
+                        let styled = match classify_output_row(row) {
+                            OutputRow::Divider => {
+                                format!("{}{row}{RESET}", output_prefix(OutputRow::Divider))
+                            }
+                            _ => format!("{TEXT}{row}{RESET}"),
+                        };
+                        sink.boxed("", &styled, text_wrap, hit);
+                    }
+                }
+                omitted += rows.len().saturating_sub(shown);
+                if omitted > 0 {
+                    sink.chrome(
+                        boxed(
+                            &format!("{MUTED}{}{RESET}", super::viewport::cut_lines(omitted)),
+                            text_wrap,
+                        ),
+                        hit,
+                    );
                 }
             }
-            let omitted = rows.len() - shown;
-            if omitted > 0 {
-                sink.chrome(
-                    boxed(
-                        &format!("{MUTED}{}{RESET}", super::viewport::cut_lines(omitted)),
-                        text_wrap,
-                    ),
-                    Hit::None,
-                );
-            }
-            sink.chrome(box_bottom(inner), Hit::None);
+            sink.chrome(box_bottom(inner), hit);
         }
         Block::Divider { text } => {
             sink.blank();
@@ -3055,6 +3119,8 @@ fn draw_step(app: &App, at: usize, tool: &Tool, is_last: bool, inner: usize, sin
         draw_tasks(app, tool, open, is_last, inner, sink, at);
     } else if tool.name == "ask_user_questions" {
         draw_questions_preview(tool, open, is_last, inner, sink, at);
+    } else if tool.name == "spawn_sub_agent" {
+        draw_sub_agents_step(tool, open, is_last, inner, sink, at);
     } else {
         let bullets = steps::bullets(tool);
         let has_body = bullets.iter().any(|b| b.body.is_some());
@@ -3071,18 +3137,11 @@ fn draw_step(app: &App, at: usize, tool: &Tool, is_last: bool, inner: usize, sin
                 Hit::Block(at),
                 vec![Span::new(first..inner + 2)],
             );
-            // A write that failed says so by its red bullet and its counts — no
-            // word "failed", no box, none of Rune's tags (owner, 2026-10-08):
-            // opened, why it failed, dim, in the words the model was told; a
-            // patch that ran and found no single match still shows what it tried.
+            // A write that failed says so strictly by its red bullet and its
+            // counts — never leaking model-facing failure notices under the
+            // path (owner, 2026-10-08 & 2026-11-20). A patch that ran and found
+            // no single match still shows its attempted diff box.
             if is_write && !bullet.ok {
-                if open {
-                    let rows: Vec<String> = steps::failure_reason(tool)
-                        .lines()
-                        .flat_map(|line| ansi::wrap(line, inner.saturating_sub(6).max(20)))
-                        .collect();
-                    draw_notice_rows(&rows, &spine, sink, at);
-                }
                 if let Some(body @ steps::Body::Patch { .. }) = &bullet.body {
                     if tool.state.finished() {
                         draw_file_body(body, &bullet.target, open, is_last, inner, sink, at);
@@ -3128,6 +3187,16 @@ fn draw_step(app: &App, at: usize, tool: &Tool, is_last: bool, inner: usize, sin
             if !has_body && !content.trim().is_empty() && (tool.state.finished() || open) {
                 if tool.name == "discover_capabilities" {
                     draw_capabilities_preview(content, open, &spine, inner, sink, at);
+                } else if tool.name == "computer_use" {
+                    draw_computer_use_preview(tool, content, open, &spine, inner, sink, at);
+                } else if matches!(
+                    tool.name.as_str(),
+                    "sub_agent_status"
+                        | "sub_agent_send"
+                        | "sub_agent_approval"
+                        | "sub_agent_control"
+                ) {
+                    draw_sub_agent_tool_preview(tool, content, open, &spine, inner, sink, at);
                 } else {
                     let mcp_unwrapped = mcp_text_or_raw(content);
                     let parsed = runeengine::tools::notice::split(&mcp_unwrapped);
@@ -3163,6 +3232,145 @@ fn draw_step(app: &App, at: usize, tool: &Tool, is_last: bool, inner: usize, sin
                     }
                 }
             }
+        }
+    }
+}
+
+fn draw_sub_agents_step(
+    tool: &Tool,
+    open: bool,
+    is_last: bool,
+    inner: usize,
+    sink: &mut Sink,
+    at: usize,
+) {
+    let spine = spine(is_last);
+    let parsed_raw: Option<serde_json::Value> = if tool.args.is_none() {
+        serde_json::from_str(&tool.raw).ok()
+    } else {
+        None
+    };
+    let parsed = tool.args.as_ref().or(parsed_raw.as_ref());
+    let agents: Vec<(String, String, String, String)> = parsed
+        .and_then(|v| v.get("agents"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|a| {
+                    let name = a["name"].as_str().unwrap_or("sub-agent").to_string();
+                    let model = a["model"].as_str().unwrap_or("").to_string();
+                    let mode = a["mode"].as_str().unwrap_or("").to_string();
+                    let task = a["task"].as_str().unwrap_or("").to_string();
+                    (name, model, mode, task)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if agents.is_empty() {
+        if matches!(tool.state, ToolState::Failed | ToolState::Stopped) {
+            let err_text = failure_text(tool);
+            if !err_text.trim().is_empty() {
+                draw_error_box(
+                    &err_text,
+                    failure_label(tool),
+                    open,
+                    &spine,
+                    inner,
+                    sink,
+                    at,
+                );
+            }
+        }
+        return;
+    }
+    let spine_w = ansi::width(&spine);
+    let room = (inner + 2).saturating_sub(spine_w).max(20);
+    let body_w = room.saturating_sub(2).max(16);
+    let shown = if open {
+        agents.len()
+    } else {
+        agents.len().min(6)
+    };
+    for (idx, (name, model, mode, task)) in agents.iter().take(shown).enumerate() {
+        if idx > 0 {
+            sink.chrome(spine.clone(), Hit::Block(at));
+        }
+        let item_open = open || tool.open_items.contains(&idx);
+        let hit = Hit::SubAgentStep(at, idx);
+        let arrow = if item_open { "▾" } else { "▸" };
+        let mut meta = String::new();
+        if !model.is_empty() {
+            meta.push_str(&format!("  {FAINT}·{RESET} {MUTED}{model}{RESET}"));
+        }
+        if !mode.is_empty() {
+            meta.push_str(&format!(" {FAINT}· {mode}{RESET}"));
+        }
+        let header = format!("{ACCENT}{arrow} {name}{RESET}{meta}");
+        sink.content(&spine, &ansi::truncate(&header, room), "", hit);
+
+        let wrapped: Vec<String> = if item_open {
+            task.lines()
+                .flat_map(|line| {
+                    let clean = ansi::plain(line);
+                    if clean.trim().is_empty() {
+                        vec![String::new()]
+                    } else {
+                        ansi::wrap(clean.trim(), body_w)
+                    }
+                })
+                .collect()
+        } else {
+            let one_line = ansi::plain(task)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            ansi::wrap(&one_line, body_w)
+        };
+        let lines_limit = if item_open {
+            wrapped.len()
+        } else {
+            wrapped.len().min(2)
+        };
+        for line in wrapped.iter().take(lines_limit) {
+            if line.is_empty() {
+                sink.chrome(spine.clone(), hit);
+            } else {
+                sink.content(&spine, &format!("  {TEXT}{line}{RESET}"), "", hit);
+            }
+        }
+        if !item_open && wrapped.len() > lines_limit {
+            sink.content(
+                &spine,
+                &format!(
+                    "  {FAINT}… {} more line(s) · click to expand{RESET}",
+                    wrapped.len() - lines_limit
+                ),
+                "",
+                hit,
+            );
+        }
+    }
+    if !open && agents.len() > shown {
+        sink.chrome(
+            format!(
+                "{spine}{FAINT}… {} more sub-agent(s). Click to expand{RESET}",
+                agents.len() - shown
+            ),
+            Hit::Block(at),
+        );
+    }
+    if matches!(tool.state, ToolState::Failed | ToolState::Stopped) {
+        let err_text = failure_text(tool);
+        if !err_text.trim().is_empty() {
+            draw_error_box(
+                &err_text,
+                failure_label(tool),
+                open,
+                &spine,
+                inner,
+                sink,
+                at,
+            );
         }
     }
 }
@@ -5457,6 +5665,498 @@ fn draw_capabilities_preview(
     if remaining > 0 {
         sink.chrome(
             format!("{spine}{FAINT}… {remaining} more capabilities. Click to open all{RESET}"),
+            Hit::Block(at),
+        );
+    }
+}
+
+fn draw_computer_use_preview(
+    tool: &Tool,
+    content: &str,
+    open: bool,
+    spine: &str,
+    inner: usize,
+    sink: &mut Sink,
+    at: usize,
+) {
+    let op = tool
+        .args
+        .as_ref()
+        .and_then(|a| a.get("operation"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let max_entries = super::viewport::preview_rows(open);
+    let room = (inner + 2).saturating_sub(ansi::width(spine));
+
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(content) {
+        if let Some(windows) = val.get("windows").and_then(|v| v.as_array()) {
+            let visible: Vec<_> = windows
+                .iter()
+                .filter(|w| {
+                    let ww = w["width"].as_u64().unwrap_or(0);
+                    let wh = w["height"].as_u64().unwrap_or(0);
+                    let title = w["title"].as_str().unwrap_or("");
+                    ww > 0 && wh > 0 || !title.is_empty()
+                })
+                .collect();
+            if visible.is_empty() {
+                sink.content(
+                    spine,
+                    &format!("{MUTED}No desktop windows detected{RESET}"),
+                    "",
+                    Hit::Block(at),
+                );
+                return;
+            }
+            let shown = visible.len().min(max_entries);
+            for w in visible.iter().take(shown) {
+                let app = w["app"].as_str().unwrap_or("app");
+                let title = w["title"].as_str().unwrap_or("");
+                let ww = w["width"].as_u64().unwrap_or(0);
+                let wh = w["height"].as_u64().unwrap_or(0);
+                let wx = w["x"].as_i64().unwrap_or(0);
+                let wy = w["y"].as_i64().unwrap_or(0);
+                let row = if title.is_empty() {
+                    format!("{ACCENT}• {app}{RESET}  {MUTED}{ww}×{wh} @ {wx},{wy}{RESET}")
+                } else {
+                    format!(
+                        "{ACCENT}• {app}{RESET}  {TEXT}{title}{RESET}  {MUTED}{ww}×{wh} @ {wx},{wy}{RESET}"
+                    )
+                };
+                sink.content(spine, &ansi::truncate(&row, room), "", Hit::Block(at));
+            }
+            if visible.len() > shown {
+                sink.chrome(
+                    format!(
+                        "{spine}{FAINT}… {} more window(s). Click to open all{RESET}",
+                        visible.len() - shown
+                    ),
+                    Hit::Block(at),
+                );
+            }
+            return;
+        }
+        if let Some(elements) = val.get("elements").and_then(|v| v.as_array()) {
+            if elements.is_empty() {
+                sink.content(
+                    spine,
+                    &format!("{MUTED}No accessibility elements exposed{RESET}"),
+                    "",
+                    Hit::Block(at),
+                );
+                return;
+            }
+            let shown = elements.len().min(max_entries);
+            for el in elements.iter().take(shown) {
+                let role = el["role"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| el["tag"].as_str())
+                    .unwrap_or("element");
+                let name = el["name"].as_str().unwrap_or("");
+                let ew = el["width"].as_u64().unwrap_or(0);
+                let eh = el["height"].as_u64().unwrap_or(0);
+                let ex = el["x"].as_i64().unwrap_or(0);
+                let ey = el["y"].as_i64().unwrap_or(0);
+                let prefix = match el["index"].as_u64() {
+                    Some(idx) => format!("#{idx:<3} {role:<10}"),
+                    None => format!("{role:<12}"),
+                };
+                let row = format!(
+                    "{MUTED}• {prefix}{RESET} {TEXT}{name}{RESET}  {FAINT}{ew}×{eh} @ {ex},{ey}{RESET}"
+                );
+                sink.content(spine, &ansi::truncate(&row, room), "", Hit::Block(at));
+            }
+            if elements.len() > shown {
+                sink.chrome(
+                    format!(
+                        "{spine}{FAINT}… {} more element(s). Click to open all{RESET}",
+                        elements.len() - shown
+                    ),
+                    Hit::Block(at),
+                );
+            }
+            return;
+        }
+        if let Some(apps) = val.get("apps").and_then(|v| v.as_array()) {
+            if apps.is_empty() {
+                sink.content(
+                    spine,
+                    &format!("{MUTED}No matching applications installed{RESET}"),
+                    "",
+                    Hit::Block(at),
+                );
+                return;
+            }
+            let shown = apps.len().min(max_entries);
+            for a in apps.iter().take(shown) {
+                let name = a["name"].as_str().unwrap_or("App");
+                let cmd = a["command"].as_str().unwrap_or("");
+                let row = format!("{ACCENT}• {name}{RESET}  {MUTED}{cmd}{RESET}");
+                sink.content(spine, &ansi::truncate(&row, room), "", Hit::Block(at));
+            }
+            if apps.len() > shown {
+                sink.chrome(
+                    format!(
+                        "{spine}{FAINT}… {} more app(s). Click to open all{RESET}",
+                        apps.len() - shown
+                    ),
+                    Hit::Block(at),
+                );
+            }
+            return;
+        }
+        if let Some(tabs) = val.get("tabs").and_then(|v| v.as_array()) {
+            if tabs.is_empty() {
+                sink.content(
+                    spine,
+                    &format!("{MUTED}No browser tabs open{RESET}"),
+                    "",
+                    Hit::Block(at),
+                );
+                return;
+            }
+            let shown = tabs.len().min(max_entries);
+            for t in tabs.iter().take(shown) {
+                let id = t["id"].as_str().unwrap_or("");
+                let title = t["title"].as_str().unwrap_or("");
+                let url = t["url"].as_str().unwrap_or("");
+                let row =
+                    format!("{ACCENT}• {id}{RESET}  {TEXT}{title}{RESET}  {MUTED}{url}{RESET}");
+                sink.content(spine, &ansi::truncate(&row, room), "", Hit::Block(at));
+            }
+            return;
+        }
+        if let Some(profiles) = val.get("profiles").and_then(|v| v.as_array()) {
+            if profiles.is_empty() {
+                sink.content(
+                    spine,
+                    &format!("{MUTED}No Chrome profiles found{RESET}"),
+                    "",
+                    Hit::Block(at),
+                );
+                return;
+            }
+            let shown = profiles.len().min(max_entries);
+            for p in profiles.iter().take(shown) {
+                let dir = p["directory"].as_str().unwrap_or("Default");
+                let name = p["name"].as_str().unwrap_or(dir);
+                let email = p["email"].as_str().unwrap_or("");
+                let email_part = if email.is_empty() {
+                    String::new()
+                } else {
+                    format!("  {MUTED}({email}){RESET}")
+                };
+                let row = format!("{ACCENT}• {dir}{RESET}  {TEXT}{name}{RESET}{email_part}");
+                sink.content(spine, &ansi::truncate(&row, room), "", Hit::Block(at));
+            }
+            return;
+        }
+    }
+
+    // Structured preview for `batch` desktop sequences (steps list + final capture info).
+    if let Some(steps) = tool
+        .detail
+        .as_ref()
+        .and_then(|d| d.get("steps"))
+        .and_then(|v| v.as_array())
+    {
+        let shown = steps.len().min(max_entries);
+        for st in steps.iter().take(shown) {
+            let step_op = st["operation"].as_str().unwrap_or("step");
+            let ok = st["ok"].as_bool().unwrap_or(true);
+            let msg = st["summary"]
+                .as_str()
+                .or_else(|| st["error"].as_str())
+                .unwrap_or("");
+            let mark = if ok {
+                format!("{ADDED}✓{RESET}")
+            } else {
+                format!("{REMOVED}✗{RESET}")
+            };
+            let row = if msg.is_empty() {
+                format!("{mark} {TEXT}{step_op}{RESET}")
+            } else {
+                format!("{mark} {TEXT}{step_op}{RESET}  {MUTED}{msg}{RESET}")
+            };
+            sink.content(spine, &ansi::truncate(&row, room), "", Hit::Block(at));
+        }
+        if steps.len() > shown {
+            sink.chrome(
+                format!(
+                    "{spine}{FAINT}… {} more step(s). Click to expand{RESET}",
+                    steps.len() - shown
+                ),
+                Hit::Block(at),
+            );
+        }
+        if let Some(path) = tool
+            .detail
+            .as_ref()
+            .and_then(|d| d.get("screenshot_path"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let w = tool
+                .detail
+                .as_ref()
+                .and_then(|d| d.get("screenshot_width"))
+                .and_then(serde_json::Value::as_u64);
+            let h = tool
+                .detail
+                .as_ref()
+                .and_then(|d| d.get("screenshot_height"))
+                .and_then(serde_json::Value::as_u64);
+            let dims = match (w, h) {
+                (Some(w), Some(h)) if w > 0 && h > 0 => format!(" ({w}×{h})"),
+                _ => String::new(),
+            };
+            let row = format!("{MUTED}Capture{dims}{RESET}  {TEXT}{path}{RESET}");
+            sink.content(spine, &ansi::truncate(&row, room), "", Hit::Block(at));
+        }
+        return;
+    }
+
+    // Always display saved screenshot path so the user can inspect captures
+    // immediately without expanding, both for `screenshot` and `capture_after`.
+    if matches!(op, "screenshot" | "browser_screenshot") {
+        if let Some(path) = tool
+            .detail
+            .as_ref()
+            .and_then(|d| d.get("path"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let row = format!("{MUTED}Saved{RESET} {TEXT}{path}{RESET}");
+            sink.content(spine, &ansi::truncate(&row, room), "", Hit::Block(at));
+        }
+        return;
+    }
+
+    if let Some(path) = tool
+        .detail
+        .as_ref()
+        .and_then(|d| d.get("screenshot_path"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let w = tool
+            .detail
+            .as_ref()
+            .and_then(|d| d.get("screenshot_width"))
+            .and_then(serde_json::Value::as_u64);
+        let h = tool
+            .detail
+            .as_ref()
+            .and_then(|d| d.get("screenshot_height"))
+            .and_then(serde_json::Value::as_u64);
+        let dims = match (w, h) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => format!(" ({w}×{h})"),
+            _ => String::new(),
+        };
+        let row = format!("{MUTED}Capture{dims}{RESET}  {TEXT}{path}{RESET}");
+        sink.content(spine, &ansi::truncate(&row, room), "", Hit::Block(at));
+        if !open {
+            return;
+        }
+    }
+
+    if open && !content.trim().is_empty() {
+        draw_borderless_preview(content, true, spine, inner, sink, at);
+    }
+}
+
+/// Render `sub_agent_status`, `sub_agent_send`, `sub_agent_approval`, and
+/// `sub_agent_control` results cleanly as formatted markdown/status lines,
+/// never dumping raw JSON braces into the main chat.
+fn draw_sub_agent_tool_preview(
+    tool: &Tool,
+    content: &str,
+    open: bool,
+    spine: &str,
+    inner: usize,
+    sink: &mut Sink,
+    at: usize,
+) {
+    let max_rows = super::viewport::preview_rows(open);
+    let room = (inner + 2).saturating_sub(ansi::width(spine)).max(16);
+
+    // Structured one-block-per-worker rendering for `sub_agent_status` so N
+    // workers always visually read as N items (never 2N with bold `Recent Logs`
+    // sub-headings).
+    let parsed_detail = tool
+        .detail
+        .as_ref()
+        .and_then(|d| d.get("sub_agents"))
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .or_else(|| {
+            serde_json::from_str::<serde_json::Value>(content)
+                .ok()
+                .and_then(|v| v.get("sub_agents").and_then(|a| a.as_array()).cloned())
+        });
+    if let Some(agents) = parsed_detail {
+        if agents.is_empty() {
+            sink.content(
+                spine,
+                &format!("{MUTED}No sub-agents in this session.{RESET}"),
+                "",
+                Hit::Block(at),
+            );
+            return;
+        }
+        let mut drawn_rows = 0usize;
+        let mut lines_buf: Vec<String> = Vec::new();
+        for (idx, a) in agents.iter().enumerate() {
+            if idx > 0 {
+                lines_buf.push(String::new());
+            }
+            let name = a["name"].as_str().unwrap_or("sub-agent");
+            let id = a["id"].as_str().unwrap_or("");
+            let status = a["status"].as_str().unwrap_or("unknown");
+            let model = a["model"].as_str().unwrap_or("");
+            let mode = a["mode"].as_str().unwrap_or("");
+            let step = a["step"].as_u64().unwrap_or(0);
+            let tok_in = a["tok_in"].as_u64().unwrap_or(0);
+            let tok_out = a["tok_out"].as_u64().unwrap_or(0);
+            let dur = a["duration_s"].as_u64();
+            let status_ink = match status {
+                "running" => ADDED,
+                "error" | "waiting_permission" => REMOVED,
+                _ => MUTED,
+            };
+            let dur_part = dur.map_or_else(String::new, |s| format!(" · {}", format_duration(s)));
+            let cost_part = a["cost_usd"]
+                .as_f64()
+                .map(|c| format!(" · ${c:.4}"))
+                .unwrap_or_default();
+            lines_buf.push(format!(
+                "{ACCENT}● {name}{RESET} {FAINT}({id}){RESET} {FAINT}·{RESET} {status_ink}{status}{RESET} {FAINT}· step {step}{dur_part}{RESET}"
+            ));
+            let mode_part = if mode.is_empty() {
+                String::new()
+            } else {
+                format!(" · {mode}")
+            };
+            lines_buf.push(format!(
+                "  {MUTED}{model}{RESET}{FAINT}{mode_part} · {} in / {} out{cost_part}{RESET}",
+                thousands(tok_in),
+                thousands(tok_out),
+            ));
+            if let Some(err) = a["error"].as_str().filter(|s| !s.trim().is_empty()) {
+                lines_buf.push(format!("  {REMOVED}error: {err}{RESET}"));
+            }
+            if let Some(sum) = a["summary"].as_str().filter(|s| !s.trim().is_empty()) {
+                let sum_md = markdown::render_response(sum.trim(), room.saturating_sub(2).max(16));
+                let sum_limit = if open { sum_md.lines.len() } else { 3 };
+                for line in sum_md.lines.iter().take(sum_limit) {
+                    if !line.trim().is_empty() {
+                        lines_buf.push(format!("  {line}"));
+                    }
+                }
+            } else if let Some(logs) = a["recent_logs"].as_array().filter(|l| !l.is_empty()) {
+                if open {
+                    for log in logs {
+                        if let Some(s) = log.as_str() {
+                            lines_buf.push(format!("  {FAINT}↳ {s}{RESET}"));
+                        }
+                    }
+                } else if let Some(last) = logs.last().and_then(|v| v.as_str()) {
+                    lines_buf.push(format!("  {FAINT}↳ {last}{RESET}"));
+                }
+            }
+        }
+        let total_rows = lines_buf.len();
+        for row in lines_buf.iter().take(max_rows) {
+            if row.is_empty() {
+                sink.chrome(spine.to_string(), Hit::Block(at));
+            } else {
+                sink.content(spine, &ansi::truncate(row, room), "", Hit::Block(at));
+            }
+            drawn_rows += 1;
+        }
+        let omitted = total_rows.saturating_sub(drawn_rows);
+        if omitted > 0 {
+            sink.chrome(
+                format!(
+                    "{spine}{MUTED}{}{RESET}",
+                    super::viewport::cut_lines(omitted)
+                ),
+                Hit::Block(at),
+            );
+        }
+        return;
+    }
+
+    // If the content is raw JSON (e.g. from older transcripts before markdown
+    // formatting), translate it into clean markdown/status lines so the UI never
+    // shows raw JSON objects.
+    let rendered_md: String = if content.trim_start().starts_with('{') {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(content) {
+            if let Some(agents) = val.get("sub_agents").and_then(|v| v.as_array()) {
+                let mut parts = Vec::with_capacity(agents.len());
+                for a in agents {
+                    let name = a["name"].as_str().unwrap_or("sub-agent");
+                    let status = a["status"].as_str().unwrap_or("unknown");
+                    let model = a["model"].as_str().unwrap_or("");
+                    let step = a["step"].as_u64().unwrap_or(0);
+                    let mut entry = format!("**{name}** — {status} (`{model}`, step {step})");
+                    if let Some(sum) = a["summary"].as_str().filter(|s| !s.trim().is_empty()) {
+                        entry.push_str("\n\n");
+                        entry.push_str(sum.trim());
+                    } else if let Some(err) = a["error"].as_str().filter(|s| !s.trim().is_empty()) {
+                        entry.push_str(&format!("\n- Error: {err}"));
+                    }
+                    parts.push(entry);
+                }
+                if parts.is_empty() {
+                    "No sub-agents in this session.".into()
+                } else {
+                    parts.join("\n\n")
+                }
+            } else if let Some(name) = val.get("name").and_then(|v| v.as_str()) {
+                if val.get("stopped").and_then(|v| v.as_bool()) == Some(true) {
+                    format!("Stopped sub-agent **{name}**.")
+                } else if val.get("sent").and_then(|v| v.as_bool()) == Some(true) {
+                    format!("Queued steering instruction for **{name}**.")
+                } else if let Some(allow) = val.get("allow").and_then(|v| v.as_bool()) {
+                    format!(
+                        "{} approval request for **{name}**.",
+                        if allow { "Approved" } else { "Denied" }
+                    )
+                } else {
+                    tool.summary.clone()
+                }
+            } else if let Some(cont) = val.get("continued") {
+                let name = cont["name"].as_str().unwrap_or("sub-agent");
+                let model = cont["model"].as_str().unwrap_or("");
+                format!("Continued **{name}** on `{model}`.")
+            } else {
+                tool.summary.clone()
+            }
+        } else {
+            content.to_string()
+        }
+    } else {
+        content.to_string()
+    };
+
+    if rendered_md.trim().is_empty() {
+        return;
+    }
+
+    let md = markdown::render_response(&rendered_md, room);
+    let shown = md.lines.len().min(max_rows);
+    for line in md.lines.iter().take(shown) {
+        sink.content(spine, &ansi::truncate(line, room), "", Hit::Block(at));
+    }
+    let omitted = md.lines.len().saturating_sub(shown);
+    if omitted > 0 {
+        sink.chrome(
+            format!(
+                "{spine}{MUTED}{}{RESET}",
+                super::viewport::cut_lines(omitted)
+            ),
             Hit::Block(at),
         );
     }
@@ -8388,8 +9088,8 @@ mod tests {
         create.open = true;
         let opened = draw(&create);
         assert!(
-            opened.contains("A service this call needs is unavailable"),
-            "opened, it says why: {opened}"
+            !opened.contains("A service this call needs is unavailable"),
+            "failed write must not leak model error text under path: {opened}"
         );
         assert!(
             !opened.contains("tool_notice") && !opened.contains("╭─"),
@@ -8520,8 +9220,8 @@ mod tests {
         patch.open = true;
         let opened = draw(&patch);
         assert!(
-            opened.contains("Exact match not found; file unchanged."),
-            "{opened}"
+            !opened.contains("Exact match not found") && !opened.contains("This call failed"),
+            "failed write must not leak model error text under path: {opened}"
         );
         assert!(!opened.contains("tool_notice"), "{opened}");
 
@@ -8606,7 +9306,7 @@ mod tests {
             bad: false,
         });
         let mut sink = Sink::default();
-        draw_block(&app.blocks[0], 80, 0, &mut sink);
+        draw_block(&app.blocks[0], 0, 80, 0, &mut sink);
         let rendered = sink
             .lines
             .iter()
@@ -10436,12 +11136,6 @@ mod tests {
                 notice::failure(status::DENIED, "outside the workspace"),
             ),
             (
-                "create_file",
-                ToolState::Failed,
-                json!({"action":"create","path":"a.txt","content":"x"}),
-                notice::failure(status::NOT_EXECUTED, "the file exists"),
-            ),
-            (
                 "web_search",
                 ToolState::Failed,
                 json!({"action":"search","query":"rust"}),
@@ -11240,7 +11934,7 @@ mod tests {
             text: "a sentence from the model".into(),
         });
         let mut sink = Sink::default();
-        draw_block(&app.blocks[0], 60, 0, &mut sink);
+        draw_block(&app.blocks[0], 0, 60, 0, &mut sink);
         let body = sink.lines.first().expect("the answer must be drawn");
         assert!(
             !body.contains('│'),
@@ -11265,7 +11959,7 @@ mod tests {
             text: "word ".repeat(120),
         });
         let mut sink = Sink::default();
-        draw_block(&app.blocks[0], 300, 0, &mut sink);
+        draw_block(&app.blocks[0], 0, 300, 0, &mut sink);
         assert!(
             sink.lines.iter().any(|line| ansi::width(line) > 92),
             "the removed measure still cuts the answer: {:?}",
@@ -13878,5 +14572,215 @@ mod tests {
         app.cursor = 2;
         let _ = compose(&mut app, 24, 80);
         assert_eq!(app.cursor_terminal.map(|(_, c)| c), Some(5));
+    }
+
+    #[test]
+    fn computer_use_preview_renders_structured_windows_without_raw_json() {
+        let mut tool = super::super::blocks::Tool::new(
+            "c1".into(),
+            "computer_use".into(),
+            "List desktop windows".into(),
+        );
+        let payload = serde_json::json!({
+            "backend": "linux_wayland_kde",
+            "windows": [{
+                "handle": "{abc}",
+                "title": "Rune — Konsole",
+                "app": "org.kde.konsole",
+                "x": 4,
+                "y": 4,
+                "width": 1358,
+                "height": 760
+            }]
+        });
+        tool.args = Some(serde_json::json!({ "operation": "list_windows" }));
+        tool.content = serde_json::to_string_pretty(&payload).unwrap();
+        tool.detail = Some(payload);
+        tool.state = super::super::blocks::ToolState::Ok;
+
+        let mut sink = Sink::default();
+        draw_step(&test_app(), 0, &tool, true, 100, &mut sink);
+        let rendered: String = sink
+            .lines
+            .iter()
+            .map(|l| ansi::plain(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Windows"), "{rendered}");
+        assert!(rendered.contains("org.kde.konsole"), "{rendered}");
+        assert!(rendered.contains("1358×760"), "{rendered}");
+        assert!(!rendered.contains("\"backend\""), "{rendered}");
+        assert!(!rendered.contains("Do "), "{rendered}");
+    }
+
+    #[test]
+    fn spawn_sub_agent_stays_visible_after_settle_clears_raw() {
+        let mut tool = super::super::blocks::Tool::new(
+            "sa-call-1".into(),
+            "spawn_sub_agent".into(),
+            "Spawn auditor".into(),
+        );
+        tool.settle(&serde_json::json!({
+            "action": "Spawn auditor",
+            "agents": [{
+                "name": "auth-auditor",
+                "model": "9router:claude",
+                "mode": "read_only",
+                "task": "Check login token verification"
+            }]
+        }));
+        assert!(tool.raw.is_empty(), "settle clears raw");
+        tool.state = super::super::blocks::ToolState::Ok;
+
+        let mut sink = Sink::default();
+        draw_step(&test_app(), 0, &tool, true, 100, &mut sink);
+        let rendered: String = sink
+            .lines
+            .iter()
+            .map(|l| ansi::plain(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("auth-auditor"), "{rendered}");
+        assert!(
+            rendered.contains("Check login token verification"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn sub_agent_status_renders_markdown_never_raw_json_or_do_verb() {
+        let mut tool = super::super::blocks::Tool::new(
+            "sa-call-2".into(),
+            "sub_agent_status".into(),
+            "Check workers".into(),
+        );
+        let payload = serde_json::json!({
+            "sub_agents": [{
+                "id": "sa_1",
+                "name": "auditor",
+                "model": "p:m",
+                "status": "done",
+                "step": 4,
+                "summary": "## Findings\n- **Verified** clean auth flow"
+            }]
+        });
+        tool.args = Some(serde_json::json!({ "action": "Check workers", "target": "sa_1" }));
+        tool.content = serde_json::to_string_pretty(&payload).unwrap();
+        tool.detail = Some(payload);
+        tool.state = super::super::blocks::ToolState::Ok;
+
+        let mut sink = Sink::default();
+        draw_step(&test_app(), 0, &tool, true, 100, &mut sink);
+        let rendered: String = sink
+            .lines
+            .iter()
+            .map(|l| ansi::plain(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Status"), "{rendered}");
+        assert!(rendered.contains("auditor"), "{rendered}");
+        assert!(rendered.contains("Verified"), "{rendered}");
+        assert!(!rendered.contains("\"sub_agents\""), "{rendered}");
+        assert!(!rendered.contains("Do sub_agent_status"), "{rendered}");
+    }
+
+    #[test]
+    fn sub_agent_system_notification_renders_markdown_cuts_long_report_and_is_clickable() {
+        let mut long_report = String::from("# Report\n\n");
+        for i in 1..=30 {
+            long_report.push_str(&format!("- Finding {i}: **important** detail\n"));
+        }
+        let text = format!(
+            "<system_notification>\nSub-agent auditor (p:m, id sa_1) finished (done) in 5 step(s) (100 in / 50 out). Log: /tmp/secret/sa_1.log\nSummary:\n{long_report}\n</system_notification>"
+        );
+        let block = Block::Notification {
+            text,
+            time: Some("12:00".into()),
+            open: false,
+        };
+        let mut sink = Sink::default();
+        draw_block(&block, 7, 90, 0, &mut sink);
+        let rendered: String = sink
+            .lines
+            .iter()
+            .map(|l| ansi::plain(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Sub_Agent_Report"), "{rendered}");
+        assert!(
+            rendered.contains("lines") || rendered.contains("line"),
+            "long sub-agent report must be folded with line cut: {rendered}"
+        );
+        assert!(
+            !rendered.contains("/tmp/secret/sa_1.log"),
+            "noisy internal log path must be omitted from chat notification header: {rendered}"
+        );
+        assert!(
+            sink.owner.contains(&Hit::Block(7)),
+            "notification box must carry Hit::Block(at) so clicking expands/collapses"
+        );
+    }
+
+    #[test]
+    fn spawn_sub_agent_toggles_one_worker_independently_and_separates_workers() {
+        let app = test_app();
+        let mut t = Tool::new(
+            "c1".into(),
+            "spawn_sub_agent".into(),
+            "Spawn 2 workers".into(),
+        );
+        t.settle(&json!({
+            "action": "Spawn 2 workers",
+            "agents": [
+                {"name": "worker-a", "model": "p:m1", "mode": "read_only", "task": "Line A1\nLine A2\nLine A3\nLine A4\nLine A5"},
+                {"name": "worker-b", "model": "p:m2", "mode": "read_only", "task": "Line B1\nLine B2\nLine B3\nLine B4\nLine B5"}
+            ]
+        }));
+        t.state = ToolState::Ok;
+        // Expand ONLY worker 0
+        t.open_items.insert(0);
+        let mut sink = Sink::default();
+        draw_step(&app, 3, &t, false, 90, &mut sink);
+        let rendered: String = sink
+            .lines
+            .iter()
+            .map(|l| ansi::plain(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("Line A5"),
+            "worker 0 must be expanded: {rendered}"
+        );
+        assert!(
+            sink.owner.contains(&Hit::SubAgentStep(3, 0))
+                && sink.owner.contains(&Hit::SubAgentStep(3, 1)),
+            "each worker must have its own Hit::SubAgentStep target"
+        );
+        assert!(
+            rendered.contains("▾ worker-a") && rendered.contains("▸ worker-b"),
+            "only clicked worker should show expanded marker: {rendered}"
+        );
+    }
+
+    #[test]
+    fn streaming_patch_and_create_are_visible_immediately_during_tool_args() {
+        let mut app = App::for_test();
+        app.on_event(runeengine::Event::ToolArgs {
+            session: 1,
+            id: "pf1".into(),
+            index: 0,
+            name: "patch_file".into(),
+            delta: r#"{"action":"Edit main","path":"src/main.rs","old_str":"a\nb","new_str":"x\ny\nz"}"#.into(),
+            shell: None,
+        });
+        let Block::Tool(tool) = app.blocks.last().unwrap() else {
+            panic!("expected tool block");
+        };
+        assert!(
+            !tool.hidden,
+            "patch_file must not be hidden during ToolArgs streaming"
+        );
+        assert_eq!(tool.progress.removed, 2);
+        assert_eq!(tool.progress.added, 3);
     }
 }

@@ -51,6 +51,18 @@ pub(crate) fn arguments(out: &mut String, name: &str, args: &Value) {
                 ("create_file", "text") => "Text to write — complete",
                 ("patch_file", "old_str") => "Old text — exact match",
                 ("patch_file", "new_str") => "Replacement text — complete",
+                ("computer_use", "operation") => "Desktop GUI operation",
+                ("computer_use", "window_handle") => "Target window handle",
+                ("computer_use", "target_element") => "Target UI element",
+                ("computer_use", "app") => "Desktop application to launch",
+                ("computer_use", "chrome_profile") => "Chrome user profile",
+                ("computer_use", "url") => "Browser URL to open",
+                ("computer_use", "tab_id") => "Target browser tab",
+                ("computer_use", "browser_do") => "Browser CDP action",
+                ("computer_use", "element_index") => "Browser DOM element index",
+                ("computer_use", "selector") => "Browser DOM selector",
+                ("computer_use", "text") => "Text to type into active window",
+                ("computer_use", "key") => "Key or shortcut chord to send",
                 _ => key,
             };
             let body = match value {

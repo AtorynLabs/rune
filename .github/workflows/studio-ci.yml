@@ -16,6 +16,101 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  computer-use-e2e:
+    name: Real GUI & Browser computer_use E2E (${{ matrix.label }})
+    if: ${{ !contains(github.event.head_commit.message, '[ci probe]') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: Linux X11 + Wayland Sway, runner: ubuntu-24.04, kind: linux }
+          - { label: Windows WinForms + UIA + CDP, runner: windows-2025, kind: windows }
+          - { label: macOS CoreGraphics FFI + CDP, runner: macos-15, kind: macos }
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+      RUST_BACKTRACE: '1'
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+
+      - name: Install Rust tooling
+        run: |
+          py="python3"
+          command -v python3 >/dev/null 2>&1 || py="python"
+          toolchain="$($py -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
+          rustup toolchain install "$toolchain" --profile minimal
+
+      - name: Prepare isolated test directories
+        run: |
+          mkdir -p target/test-tmp
+          if [ "${{ matrix.kind }}" = "windows" ]; then
+            mkdir -p "$(cygpath -u "$RUNNER_TEMP")/rune-cu-home"
+            echo "RUNE_HOME=$RUNNER_TEMP\\rune-cu-home" >> "$GITHUB_ENV"
+            echo "TMP=$(cygpath -w "$PWD/target/test-tmp")" >> "$GITHUB_ENV"
+            echo "TEMP=$(cygpath -w "$PWD/target/test-tmp")" >> "$GITHUB_ENV"
+          else
+            mkdir -p "$RUNNER_TEMP/rune-cu-home"
+            echo "RUNE_HOME=$RUNNER_TEMP/rune-cu-home" >> "$GITHUB_ENV"
+          fi
+
+      - name: Run real GUI & Browser E2E on Linux (X11 Openbox + Wayland Sway + GTK3 + AT-SPI2 + Chrome CDP)
+        if: matrix.kind == 'linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            xvfb openbox xdotool wmctrl x11-utils imagemagick \
+            sway grim wtype xwayland \
+            dbus-x11 at-spi2-core python3-gi python3-dbus \
+            gir1.2-gtk-3.0 gir1.2-atspi-2.0 gir1.2-gdkpixbuf-2.0
+          cargo test -p runeengine --test computer_use_gui_e2e --locked --no-run
+          echo "=== [1/2] Linux X11 + Openbox + GTK3 + AT-SPI2 + xdotool + Chrome CDP ==="
+          dbus-run-session -- bash -ec '
+            Xvfb :99 -screen 0 1280x800x24 -ac >/dev/null 2>&1 &
+            export DISPLAY=:99
+            export XDG_SESSION_TYPE=x11
+            sleep 1
+            openbox >/dev/null 2>&1 &
+            /usr/libexec/at-spi-bus-launcher --launch-immediately >/dev/null 2>&1 &
+            sleep 1
+            cargo test -p runeengine --test computer_use_gui_e2e --locked -- --ignored --nocapture
+          '
+          echo "=== [2/2] Linux Wayland Sway + grim + wtype + GTK3 + AT-SPI2 + Chrome CDP ==="
+          dbus-run-session -- bash -ec '
+            mkdir -p "$RUNNER_TEMP/xdg-wayland"
+            chmod 0700 "$RUNNER_TEMP/xdg-wayland"
+            export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg-wayland"
+            export WLR_BACKENDS=headless
+            export WLR_LIBINPUT_NO_DEVICES=1
+            export WLR_RENDERER=pixman
+            export XDG_SESSION_TYPE=wayland
+            export XDG_CURRENT_DESKTOP=sway
+            /usr/libexec/at-spi-bus-launcher --launch-immediately >/dev/null 2>&1 &
+            sway >"$RUNNER_TEMP/sway.log" 2>&1 &
+            for _ in $(seq 40); do
+              if ls "$XDG_RUNTIME_DIR"/wayland-* >/dev/null 2>&1; then break; fi
+              sleep 0.1
+            done
+            export WAYLAND_DISPLAY=$(basename $(ls "$XDG_RUNTIME_DIR"/wayland-* | grep -v lock | head -1))
+            export SWAYSOCK=$(ls "$XDG_RUNTIME_DIR"/sway-ipc.* | head -1)
+            cargo test -p runeengine --test computer_use_gui_e2e --locked -- --ignored --nocapture
+          '
+
+      - name: Run real GUI & Browser E2E on Windows (WinForms + UIA + PrintWindow + Chrome/Edge CDP)
+        if: matrix.kind == 'windows'
+        run: cargo test -p runeengine --test computer_use_gui_e2e --locked -- --ignored --nocapture
+
+      - name: Run real GUI & Browser E2E on macOS (CoreGraphics FFI + TCC Truth + Chrome CDP)
+        if: matrix.kind == 'macos'
+        run: cargo test -p runeengine --test computer_use_gui_e2e --locked -- --ignored --nocapture
+
   quality:
     name: Rust quality gate (Linux)
     runs-on: ubuntu-24.04
