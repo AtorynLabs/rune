@@ -238,8 +238,10 @@ $out = @()
 for ($i = 0; $i -lt [Math]::Min($els.Count, 140); $i++) {{
     $el = $els.Item($i)
     $r = $el.Current.BoundingRectangle
-    if ($r.Width -gt 0 -and $r.Height -gt 0) {{
-        $name = "$($el.Current.Name)".Trim()
+    if (-not [double]::IsInfinity($r.X) -and -not [double]::IsNaN($r.X) -and $r.Width -gt 0 -and $r.Height -gt 0) {{
+        $rawName = "$($el.Current.Name)".Trim()
+        $autoId = "$($el.Current.AutomationId)".Trim()
+        $name = if ($rawName.Length -gt 0) {{ $rawName }} else {{ $autoId }}
         $role = "$($el.Current.ControlType.ProgrammaticName)".Replace("ControlType.", "")
         $acts = @()
         $ed = $false
@@ -268,7 +270,7 @@ for ($i = 0; $i -lt [Math]::Min($els.Count, 140); $i++) {{
         }}
     }}
 }}
-$out | ConvertTo-Json -Compress
+$out | ConvertTo-Json -Depth 5 -Compress
 "#
     );
     let raw = run_cmd("powershell", &["-NoProfile", "-Command", &script])?;
@@ -325,41 +327,47 @@ $found = $null
 for ($i = 0; $i -lt [Math]::Min($els.Count, 250); $i++) {{
     $el = $els.Item($i)
     $n = "$($el.Current.Name)".Trim()
-    if ($n.ToLower() -eq $q) {{ $found = $el; break }}
-    if (-not $found -and $n.Length -gt 0 -and $n.ToLower().Contains($q)) {{ $found = $el }}
+    $aid = "$($el.Current.AutomationId)".Trim()
+    if ($n.ToLower() -eq $q -or $aid.ToLower() -eq $q) {{ $found = $el; break }}
+    if (-not $found -and (($n.Length -gt 0 -and $n.ToLower().Contains($q)) -or ($aid.Length -gt 0 -and $aid.ToLower().Contains($q)))) {{ $found = $el }}
 }}
 if (-not $found) {{
-    @{{ status = "not_found" }} | ConvertTo-Json -Compress
+    @{{ status = "not_found" }} | ConvertTo-Json -Depth 5 -Compress
     exit 0
 }}
 $r = $found.Current.BoundingRectangle
+$rx = if ([double]::IsInfinity($r.X) -or [double]::IsNaN($r.X)) {{ 0 }} else {{ [int]$r.X }}
+$ry = if ([double]::IsInfinity($r.Y) -or [double]::IsNaN($r.Y)) {{ 0 }} else {{ [int]$r.Y }}
+$rw = if ([double]::IsInfinity($r.Width) -or [double]::IsNaN($r.Width)) {{ 0 }} else {{ [int][Math]::Max(0, $r.Width) }}
+$rh = if ([double]::IsInfinity($r.Height) -or [double]::IsNaN($r.Height)) {{ 0 }} else {{ [int][Math]::Max(0, $r.Height) }}
+$label = if ("$($found.Current.Name)".Trim().Length -gt 0) {{ "$($found.Current.Name)".Trim() }} else {{ "$($found.Current.AutomationId)".Trim() }}
 $elObj = @{{
     role = "$($found.Current.ControlType.ProgrammaticName)".Replace("ControlType.", "")
-    name = "$($found.Current.Name)".Trim()
-    x = [int]$r.X
-    y = [int]$r.Y
-    width = [int][Math]::Max(0, $r.Width)
-    height = [int][Math]::Max(0, $r.Height)
+    name = $label
+    x = $rx
+    y = $ry
+    width = $rw
+    height = $rh
     actions = @()
     editable = $false
 }}
 $p = $null
 if ($found.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$p)) {{
     $p.Invoke()
-    @{{ status = "confirmed"; action = "InvokePattern.Invoke"; element = $elObj }} | ConvertTo-Json -Compress
+    @{{ status = "confirmed"; action = "InvokePattern.Invoke"; element = $elObj }} | ConvertTo-Json -Depth 5 -Compress
     exit 0
 }}
 if ($found.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$p)) {{
     $p.Toggle()
-    @{{ status = "confirmed"; action = "TogglePattern.Toggle"; element = $elObj }} | ConvertTo-Json -Compress
+    @{{ status = "confirmed"; action = "TogglePattern.Toggle"; element = $elObj }} | ConvertTo-Json -Depth 5 -Compress
     exit 0
 }}
 if ($found.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$p)) {{
     $p.Select()
-    @{{ status = "confirmed"; action = "SelectionItemPattern.Select"; element = $elObj }} | ConvertTo-Json -Compress
+    @{{ status = "confirmed"; action = "SelectionItemPattern.Select"; element = $elObj }} | ConvertTo-Json -Depth 5 -Compress
     exit 0
 }}
-@{{ status = "fallback"; reason = "element does not expose Invoke/Toggle/Select UIA pattern"; element = $elObj }} | ConvertTo-Json -Compress
+@{{ status = "fallback"; reason = "element does not expose Invoke/Toggle/Select UIA pattern"; element = $elObj }} | ConvertTo-Json -Depth 5 -Compress
 "#
     );
     let raw = run_cmd("powershell", &["-NoProfile", "-Command", &script])?;
@@ -413,33 +421,40 @@ for ($i = 0; $i -lt [Math]::Min($els.Count, 250); $i++) {{
     if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$p)) {{
         if (-not $p.Current.IsReadOnly) {{
             $n = "$($el.Current.Name)".Trim().ToLower()
-            if ($q.Length -eq 0 -or $n -eq $q -or $n.Contains($q)) {{
+            $aid = "$($el.Current.AutomationId)".Trim().ToLower()
+            $role = "$($el.Current.ControlType.ProgrammaticName)".Replace("ControlType.", "").ToLower()
+            if ($q.Length -eq 0 -or $n -eq $q -or $aid -eq $q -or $n.Contains($q) -or $aid.Contains($q) -or $role.Contains($q)) {{
                 $found = $el
                 $vp = $p
-                if ($n -eq $q) {{ break }}
+                if ($n -eq $q -or $aid -eq $q) {{ break }}
             }}
         }}
     }}
 }}
 if (-not $found -or -not $vp) {{
-    @{{ status = "not_found" }} | ConvertTo-Json -Compress
+    @{{ status = "not_found" }} | ConvertTo-Json -Depth 5 -Compress
     exit 0
 }}
 $vp.SetValue('{escaped_text}')
 $rb = "$($vp.Current.Value)"
 $r = $found.Current.BoundingRectangle
+$rx = if ([double]::IsInfinity($r.X) -or [double]::IsNaN($r.X)) {{ 0 }} else {{ [int]$r.X }}
+$ry = if ([double]::IsInfinity($r.Y) -or [double]::IsNaN($r.Y)) {{ 0 }} else {{ [int]$r.Y }}
+$rw = if ([double]::IsInfinity($r.Width) -or [double]::IsNaN($r.Width)) {{ 0 }} else {{ [int][Math]::Max(0, $r.Width) }}
+$rh = if ([double]::IsInfinity($r.Height) -or [double]::IsNaN($r.Height)) {{ 0 }} else {{ [int][Math]::Max(0, $r.Height) }}
+$label = if ("$($found.Current.Name)".Trim().Length -gt 0) {{ "$($found.Current.Name)".Trim() }} else {{ "$($found.Current.AutomationId)".Trim() }}
 $elObj = @{{
     role = "$($found.Current.ControlType.ProgrammaticName)".Replace("ControlType.", "")
-    name = "$($found.Current.Name)".Trim()
-    x = [int]$r.X
-    y = [int]$r.Y
-    width = [int][Math]::Max(0, $r.Width)
-    height = [int][Math]::Max(0, $r.Height)
+    name = $label
+    x = $rx
+    y = $ry
+    width = $rw
+    height = $rh
     actions = @("ValuePattern.SetValue")
     editable = $true
     value = $rb
 }}
-@{{ status = "confirmed"; verified = ($rb -eq '{escaped_text}'); element = $elObj }} | ConvertTo-Json -Compress
+@{{ status = "confirmed"; verified = ($rb -eq '{escaped_text}'); element = $elObj }} | ConvertTo-Json -Depth 5 -Compress
 "#
     );
     let raw = run_cmd("powershell", &["-NoProfile", "-Command", &script])?;

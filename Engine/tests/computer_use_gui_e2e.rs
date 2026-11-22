@@ -1000,11 +1000,68 @@ fn run_macos_native_gui_e2e(h: &mut CuHarness) {
             ok_tree,
             "macOS inspect_tree with AXIsProcessTrusted=true failed: {content_tree}"
         );
-        let elems = tree_det["elements"]
-            .as_array()
-            .map(|a| a.len())
-            .unwrap_or(0);
-        println!("macOS AX inspect_tree on Calculator returned {elems} element(s)");
+        let elems = tree_det["elements"].as_array().cloned().unwrap_or_default();
+        println!(
+            "macOS native AXUIElement inspect_tree on Calculator returned {} element(s)",
+            elems.len()
+        );
+        // If Calculator exposes its buttons via AX, press 7 * 6 = in 100% background via AXPress!
+        let has_seven = elems.iter().any(|e| {
+            let n = e["name"].as_str().unwrap_or("");
+            n.eq_ignore_ascii_case("7") || n.eq_ignore_ascii_case("Seven")
+        });
+        if has_seven {
+            let find_btn = |names: &[&str]| -> Option<String> {
+                for &cand in names {
+                    if let Some(el) = elems.iter().find(|e| {
+                        let n = e["name"].as_str().unwrap_or("");
+                        n.eq_ignore_ascii_case(cand)
+                            || n.to_ascii_lowercase().contains(&cand.to_ascii_lowercase())
+                    }) {
+                        return Some(el["name"].as_str().unwrap().to_string());
+                    }
+                }
+                None
+            };
+            if let (Some(b7), Some(bm), Some(b6), Some(be)) = (
+                find_btn(&["7", "Seven"]),
+                find_btn(&["multiply", "×", "*"]),
+                find_btn(&["6", "Six"]),
+                find_btn(&["equals", "="]),
+            ) {
+                for btn in [b7, bm, b6, be] {
+                    let (ok_c, sum_c, _, det_c) = h.invoke(json!({
+                        "operation": "click",
+                        "window_handle": "Calculator",
+                        "target_element": btn
+                    }));
+                    assert!(ok_c, "macOS AXPress on Calculator `{btn}` failed: {sum_c}");
+                    assert_eq!(det_c["delivery"], json!("accessibility_background"));
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                let (_, _, _, after_tree) = h.invoke(json!({
+                    "operation": "inspect_tree",
+                    "window_handle": "Calculator"
+                }));
+                let vals: Vec<String> = after_tree["elements"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| {
+                        e["value"]
+                            .as_str()
+                            .or_else(|| e["name"].as_str())
+                            .map(str::to_string)
+                    })
+                    .filter(|s| s.contains("42"))
+                    .collect();
+                println!("macOS Calculator background AXPress 7*6= values containing 42: {vals:?}");
+                assert!(
+                    !vals.is_empty(),
+                    "macOS Calculator display must show 42 after background AXPress 7 * 6 ="
+                );
+            }
+        }
     } else {
         assert!(
             !ok_tree,

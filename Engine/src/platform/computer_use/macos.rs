@@ -6,8 +6,6 @@
 use std::path::Path;
 use std::time::Duration;
 
-use serde_json::Value;
-
 use super::{
     bezier_path, find_matching_window, png_dimensions, run_cmd, A11yActionResult,
     CapabilitiesStatus, DisplayBackend, KeyChord, UiElement, WindowInfo, MOVE_SLEEP_MS, MOVE_STEPS,
@@ -25,9 +23,18 @@ mod ffi {
         pub y: f64,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct CGSize {
+        pub width: f64,
+        pub height: f64,
+    }
+
     pub const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     pub const K_CF_NUMBER_SINT64_TYPE: isize = 4;
     pub const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
+    pub const K_AX_VALUE_CGPOINT_TYPE: u32 = 1;
+    pub const K_AX_VALUE_CGSIZE_TYPE: u32 = 2;
 
     pub const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
     pub const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
@@ -53,6 +60,9 @@ mod ffi {
 
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
+        pub fn CFGetTypeID(cf: *const c_void) -> usize;
+        pub fn CFStringGetTypeID() -> usize;
+        pub fn CFArrayGetTypeID() -> usize;
         pub fn CFArrayGetCount(the_array: *const c_void) -> isize;
         pub fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
         pub fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
@@ -73,6 +83,7 @@ mod ffi {
             the_type: isize,
             value_ptr: *mut c_void,
         ) -> bool;
+        pub fn CFRetain(cf: *const c_void) -> *const c_void;
         pub fn CFRelease(cf: *const c_void);
     }
 
@@ -99,6 +110,118 @@ mod ffi {
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
         pub fn AXIsProcessTrusted() -> bool;
+        pub fn AXUIElementCreateApplication(pid: i32) -> *const c_void;
+        pub fn AXUIElementCreateSystemWide() -> *const c_void;
+        pub fn AXUIElementCopyAttributeValue(
+            element: *const c_void,
+            attribute: *const c_void,
+            value: *mut *const c_void,
+        ) -> i32;
+        pub fn AXUIElementSetAttributeValue(
+            element: *const c_void,
+            attribute: *const c_void,
+            value: *const c_void,
+        ) -> i32;
+        pub fn AXUIElementCopyActionNames(element: *const c_void, names: *mut *const c_void)
+            -> i32;
+        pub fn AXUIElementPerformAction(element: *const c_void, action: *const c_void) -> i32;
+        pub fn AXValueGetValue(value: *const c_void, the_type: u32, value_ptr: *mut c_void)
+            -> bool;
+    }
+
+    pub unsafe fn cf_string_to_rust(val: *const c_void) -> Option<String> {
+        if val.is_null() || CFGetTypeID(val) != CFStringGetTypeID() {
+            return None;
+        }
+        let len = CFStringGetLength(val);
+        let cap = (len * 4 + 4).max(64) as usize;
+        let mut buf = vec![0 as c_char; cap];
+        if CFStringGetCString(
+            val,
+            buf.as_mut_ptr(),
+            cap as isize,
+            K_CF_STRING_ENCODING_UTF8,
+        ) {
+            Some(CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned())
+        } else {
+            None
+        }
+    }
+
+    pub unsafe fn ax_copy_attr(el: *const c_void, attr: &str) -> *const c_void {
+        let k = cf_str(attr);
+        if k.is_null() {
+            return std::ptr::null();
+        }
+        let mut out: *const c_void = std::ptr::null();
+        let err = AXUIElementCopyAttributeValue(el, k, &mut out);
+        CFRelease(k);
+        if err == 0 {
+            out
+        } else {
+            std::ptr::null()
+        }
+    }
+
+    pub unsafe fn ax_string_attr(el: *const c_void, attr: &str) -> Option<String> {
+        let val = ax_copy_attr(el, attr);
+        if val.is_null() {
+            return None;
+        }
+        let res = cf_string_to_rust(val);
+        CFRelease(val);
+        res
+    }
+
+    pub unsafe fn ax_rect(el: *const c_void) -> (i32, i32, u32, u32) {
+        let mut pt = CGPoint { x: 0.0, y: 0.0 };
+        let mut sz = CGSize {
+            width: 0.0,
+            height: 0.0,
+        };
+        let pos_val = ax_copy_attr(el, "AXPosition");
+        if !pos_val.is_null() {
+            AXValueGetValue(
+                pos_val,
+                K_AX_VALUE_CGPOINT_TYPE,
+                (&mut pt as *mut CGPoint).cast::<c_void>(),
+            );
+            CFRelease(pos_val);
+        }
+        let sz_val = ax_copy_attr(el, "AXSize");
+        if !sz_val.is_null() {
+            AXValueGetValue(
+                sz_val,
+                K_AX_VALUE_CGSIZE_TYPE,
+                (&mut sz as *mut CGSize).cast::<c_void>(),
+            );
+            CFRelease(sz_val);
+        }
+        (
+            pt.x.round() as i32,
+            pt.y.round() as i32,
+            sz.width.round().max(0.0) as u32,
+            sz.height.round().max(0.0) as u32,
+        )
+    }
+
+    pub unsafe fn ax_actions(el: *const c_void) -> Vec<String> {
+        let mut arr: *const c_void = std::ptr::null();
+        if AXUIElementCopyActionNames(el, &mut arr) != 0 || arr.is_null() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if CFGetTypeID(arr) == CFArrayGetTypeID() {
+            let n = CFArrayGetCount(arr);
+            for i in 0..n {
+                let item = CFArrayGetValueAtIndex(arr, i);
+                if let Some(s) = cf_string_to_rust(item) {
+                    out.push(s);
+                }
+            }
+        }
+        CFRelease(arr);
+        out
     }
 
     pub unsafe fn cf_str(s: &str) -> *const c_void {
@@ -332,6 +455,104 @@ end tell
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+unsafe fn ax_root_for_handle(handle: Option<&str>) -> *const std::ffi::c_void {
+    if let Some(win) = handle
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .and_then(|h| find_matching_window(Some(h)))
+    {
+        if let Some(pid) = win.pid {
+            let app = ffi::AXUIElementCreateApplication(pid as i32);
+            if !app.is_null() {
+                return app;
+            }
+        }
+    }
+    // Fallback to focused application on system-wide element
+    let sys = ffi::AXUIElementCreateSystemWide();
+    if !sys.is_null() {
+        let focused = ffi::ax_copy_attr(sys, "AXFocusedApplication");
+        ffi::CFRelease(sys);
+        if !focused.is_null() {
+            return focused;
+        }
+    }
+    if let Ok(wins) = list_windows() {
+        if let Some(pid) = wins.first().and_then(|w| w.pid) {
+            let app = ffi::AXUIElementCreateApplication(pid as i32);
+            if !app.is_null() {
+                return app;
+            }
+        }
+    }
+    std::ptr::null()
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn ax_walk_elements(
+    node: *const std::ffi::c_void,
+    depth: usize,
+    out: &mut Vec<(UiElement, *const std::ffi::c_void)>,
+    limit: usize,
+) {
+    if node.is_null() || depth > 12 || out.len() >= limit {
+        return;
+    }
+    let role = ffi::ax_string_attr(node, "AXRole").unwrap_or_default();
+    let name = ffi::ax_string_attr(node, "AXTitle")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| ffi::ax_string_attr(node, "AXDescription").filter(|s| !s.trim().is_empty()))
+        .or_else(|| ffi::ax_string_attr(node, "AXIdentifier").filter(|s| !s.trim().is_empty()))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let actions = ffi::ax_actions(node);
+    let editable = matches!(
+        role.as_str(),
+        "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
+    );
+    let value = if editable || matches!(role.as_str(), "AXStaticText" | "AXValueIndicator") {
+        ffi::ax_string_attr(node, "AXValue").filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let (x, y, width, height) = ffi::ax_rect(node);
+    let keep = (!name.is_empty() || editable || value.is_some())
+        && (width > 0 && height > 0 || !actions.is_empty() || value.is_some());
+    if keep && role != "AXApplication" && role != "AXWindow" && role != "AXGroup" {
+        ffi::CFRetain(node);
+        out.push((
+            UiElement {
+                role,
+                name,
+                x,
+                y,
+                width,
+                height,
+                actions,
+                editable,
+                value,
+            },
+            node,
+        ));
+    }
+    let children = ffi::ax_copy_attr(node, "AXChildren");
+    if !children.is_null() {
+        if ffi::CFGetTypeID(children) == ffi::CFArrayGetTypeID() {
+            let n = ffi::CFArrayGetCount(children).min(120);
+            for i in 0..n {
+                if out.len() >= limit {
+                    break;
+                }
+                let child = ffi::CFArrayGetValueAtIndex(children, i);
+                ax_walk_elements(child, depth + 1, out, limit);
+            }
+        }
+        ffi::CFRelease(children);
+    }
+}
+
 pub fn inspect_tree(handle: Option<&str>) -> Result<Vec<UiElement>> {
     if !has_accessibility_permission() {
         return Err(Error::Denied(
@@ -339,65 +560,27 @@ pub fn inspect_tree(handle: Option<&str>) -> Result<Vec<UiElement>> {
                 .into(),
         ));
     }
-    let app_name = handle
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-        .and_then(|h| find_matching_window(Some(h)))
-        .map(|w| w.app)
-        .unwrap_or_default();
-    let jxa = format!(
-        r#"
-const se = Application("System Events");
-const wanted = {target};
-const procs = se.applicationProcesses();
-let front = null;
-if (wanted) {{
-    const wl = wanted.toLowerCase();
-    for (let i = 0; i < procs.length; i++) {{
-        try {{
-            if (String(procs[i].name() || "").toLowerCase() === wl) {{ front = procs[i]; break; }}
-        }} catch (e) {{}}
-    }}
-}}
-if (!front) front = se.applicationProcesses.whose({{ frontmost: true }})[0];
-const out = [];
-try {{
-    const elems = front.entireContents();
-    for (let i = 0; i < elems.length && out.length < 120; i++) {{
-        try {{
-            const el = elems[i];
-            const name = String(el.name() || el.description() || "");
-            const role = String(el.role() || "");
-            if (!name && role !== "AXTextField" && role !== "AXTextArea") continue;
-            const pos = el.position();
-            const sz = el.size();
-            if (sz[0] > 0 && sz[1] > 0) {{
-                const ed = (role === "AXTextField" || role === "AXTextArea" || role === "AXComboBox");
-                let val = null;
-                if (ed) {{
-                    try {{ val = String(el.value() ?? ""); }} catch (e) {{}}
-                }}
-                out.push({{
-                    role: role,
-                    name: name,
-                    x: Math.round(pos[0]),
-                    y: Math.round(pos[1]),
-                    width: Math.round(sz[0]),
-                    height: Math.round(sz[1]),
-                    actions: ["AXPress"],
-                    editable: ed,
-                    value: val
-                }});
-            }}
-        }} catch (e) {{}}
-    }}
-}} catch (e) {{}}
-JSON.stringify(out);
-"#,
-        target = serde_json::to_string(&app_name).unwrap_or_else(|_| "\"\"".into())
-    );
-    let raw = run_cmd("osascript", &["-l", "JavaScript", "-e", &jxa])?;
-    Ok(serde_json::from_str(raw.trim()).unwrap_or_default())
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let root = ax_root_for_handle(handle);
+        if root.is_null() {
+            return Ok(Vec::new());
+        }
+        let mut nodes = Vec::new();
+        ax_walk_elements(root, 0, &mut nodes, 160);
+        ffi::CFRelease(root);
+        let mut elems = Vec::with_capacity(nodes.len());
+        for (el, ptr) in nodes {
+            ffi::CFRelease(ptr);
+            elems.push(el);
+        }
+        Ok(elems)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = handle;
+        Ok(Vec::new())
+    }
 }
 
 pub fn a11y_click(handle: &str, target_element: &str) -> Result<A11yActionResult> {
@@ -407,82 +590,83 @@ pub fn a11y_click(handle: &str, target_element: &str) -> Result<A11yActionResult
             reason: "macOS Accessibility permission not granted".into(),
         });
     }
-    let app_name = find_matching_window(Some(handle))
-        .map(|w| w.app)
-        .unwrap_or_else(|| handle.to_string());
-    let jxa = format!(
-        r#"
-const se = Application("System Events");
-const appName = {app_lit};
-const wanted = {target_lit}.trim().toLowerCase();
-const procs = se.applicationProcesses();
-let proc = null;
-for (let i = 0; i < procs.length; i++) {{
-    try {{
-        if (String(procs[i].name() || "").toLowerCase() === appName.toLowerCase()) {{ proc = procs[i]; break; }}
-    }} catch (e) {{}}
-}}
-if (!proc) proc = se.applicationProcesses.whose({{ frontmost: true }})[0];
-let found = null;
-try {{
-    const elems = proc.entireContents();
-    for (let i = 0; i < elems.length && i < 250; i++) {{
-        try {{
-            const el = elems[i];
-            const n = String(el.name() || el.description() || "").trim();
-            if (!n) continue;
-            if (n.toLowerCase() === wanted) {{ found = el; break; }}
-            if (!found && n.toLowerCase().includes(wanted)) {{ found = el; }}
-        }} catch (e) {{}}
-    }}
-}} catch (e) {{}}
-if (!found) {{
-    JSON.stringify({{ status: "not_found" }});
-}} else {{
-    const pos = found.position();
-    const sz = found.size();
-    const elObj = {{
-        role: String(found.role() || ""),
-        name: String(found.name() || found.description() || ""),
-        x: Math.round(pos[0]),
-        y: Math.round(pos[1]),
-        width: Math.round(sz[0]),
-        height: Math.round(sz[1]),
-        actions: ["AXPress"],
-        editable: false
-    }};
-    try {{
-        found.click();
-        JSON.stringify({{ status: "confirmed", action: "AXPress", element: elObj }});
-    }} catch (e) {{
-        JSON.stringify({{ status: "fallback", reason: String(e), element: elObj }});
-    }}
-}}
-"#,
-        app_lit = serde_json::to_string(&app_name).unwrap_or_else(|_| "\"\"".into()),
-        target_lit = serde_json::to_string(target_element).unwrap_or_else(|_| "\"\"".into())
-    );
-    let raw = run_cmd("osascript", &["-l", "JavaScript", "-e", &jxa])?;
-    let val: Value = serde_json::from_str(raw.trim()).unwrap_or_default();
-    match val["status"].as_str().unwrap_or("") {
-        "confirmed" => {
-            let element: UiElement = serde_json::from_value(val["element"].clone())
-                .map_err(|e| Error::tool(format!("invalid AX element payload: {e}")))?;
-            Ok(A11yActionResult::Confirmed {
-                element,
-                action: "AXPress".into(),
-                verified: true,
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let root = ax_root_for_handle(Some(handle));
+        if root.is_null() {
+            return Ok(A11yActionResult::FallbackNeeded {
+                element: None,
+                reason: format!("no AX application resolved for `{handle}`"),
+            });
+        }
+        let mut nodes = Vec::new();
+        ax_walk_elements(root, 0, &mut nodes, 240);
+        ffi::CFRelease(root);
+        let q = target_element.trim().to_ascii_lowercase();
+        let chosen_idx = nodes
+            .iter()
+            .position(|(el, _)| {
+                el.name.to_ascii_lowercase() == q && el.actions.iter().any(|a| a == "AXPress")
             })
+            .or_else(|| {
+                nodes
+                    .iter()
+                    .position(|(el, _)| el.name.to_ascii_lowercase() == q)
+            })
+            .or_else(|| {
+                nodes.iter().position(|(el, _)| {
+                    el.name.to_ascii_lowercase().contains(&q)
+                        && el.actions.iter().any(|a| a == "AXPress")
+                })
+            })
+            .or_else(|| {
+                nodes
+                    .iter()
+                    .position(|(el, _)| el.name.to_ascii_lowercase().contains(&q))
+            });
+
+        let result = if let Some(idx) = chosen_idx {
+            let (ref el, ptr) = nodes[idx];
+            let action_name = el
+                .actions
+                .iter()
+                .find(|a| a.as_str() == "AXPress")
+                .or_else(|| el.actions.first())
+                .cloned()
+                .unwrap_or_else(|| "AXPress".to_string());
+            let act_cf = ffi::cf_str(&action_name);
+            let err = ffi::AXUIElementPerformAction(ptr, act_cf);
+            ffi::CFRelease(act_cf);
+            if err == 0 {
+                A11yActionResult::Confirmed {
+                    element: el.clone(),
+                    action: action_name,
+                    verified: true,
+                }
+            } else {
+                A11yActionResult::FallbackNeeded {
+                    element: Some(el.clone()),
+                    reason: format!("AXUIElementPerformAction({action_name}) returned error {err}"),
+                }
+            }
+        } else {
+            A11yActionResult::FallbackNeeded {
+                element: None,
+                reason: format!("element `{target_element}` not found in macOS AX tree"),
+            }
+        };
+        for (_, ptr) in nodes {
+            ffi::CFRelease(ptr);
         }
-        "fallback" => {
-            let element: Option<UiElement> = serde_json::from_value(val["element"].clone()).ok();
-            let reason = val["reason"].as_str().unwrap_or("AXPress failed").into();
-            Ok(A11yActionResult::FallbackNeeded { element, reason })
-        }
-        _ => Ok(A11yActionResult::FallbackNeeded {
+        Ok(result)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (handle, target_element);
+        Ok(A11yActionResult::FallbackNeeded {
             element: None,
-            reason: format!("element `{target_element}` not found in macOS AX tree"),
-        }),
+            reason: "not on macOS".into(),
+        })
     }
 }
 
@@ -493,85 +677,68 @@ pub fn a11y_set_text(handle: &str, target_element: &str, text: &str) -> Result<A
             reason: "macOS Accessibility permission not granted".into(),
         });
     }
-    let app_name = find_matching_window(Some(handle))
-        .map(|w| w.app)
-        .unwrap_or_else(|| handle.to_string());
-    let jxa = format!(
-        r#"
-const se = Application("System Events");
-const appName = {app_lit};
-const wanted = {target_lit}.trim().toLowerCase();
-const newText = {text_lit};
-const procs = se.applicationProcesses();
-let proc = null;
-for (let i = 0; i < procs.length; i++) {{
-    try {{
-        if (String(procs[i].name() || "").toLowerCase() === appName.toLowerCase()) {{ proc = procs[i]; break; }}
-    }} catch (e) {{}}
-}}
-if (!proc) proc = se.applicationProcesses.whose({{ frontmost: true }})[0];
-let found = null;
-try {{
-    const elems = proc.entireContents();
-    for (let i = 0; i < elems.length && i < 250; i++) {{
-        try {{
-            const el = elems[i];
-            const r = String(el.role() || "");
-            if (r !== "AXTextField" && r !== "AXTextArea" && r !== "AXComboBox") continue;
-            const n = String(el.name() || el.description() || "").trim().toLowerCase();
-            if (!wanted || n === wanted || n.includes(wanted)) {{
-                found = el;
-                if (n === wanted) break;
-            }}
-        }} catch (e) {{}}
-    }}
-}} catch (e) {{}}
-if (!found) {{
-    JSON.stringify({{ status: "not_found" }});
-}} else {{
-    const pos = found.position();
-    const sz = found.size();
-    try {{
-        found.value = newText;
-        const rb = String(found.value() ?? "");
-        const elObj = {{
-            role: String(found.role() || ""),
-            name: String(found.name() || found.description() || ""),
-            x: Math.round(pos[0]),
-            y: Math.round(pos[1]),
-            width: Math.round(sz[0]),
-            height: Math.round(sz[1]),
-            actions: ["AXValue"],
-            editable: true,
-            value: rb
-        }};
-        JSON.stringify({{ status: "confirmed", verified: rb === newText, element: elObj }});
-    }} catch (e) {{
-        JSON.stringify({{ status: "fallback", reason: String(e) }});
-    }}
-}}
-"#,
-        app_lit = serde_json::to_string(&app_name).unwrap_or_else(|_| "\"\"".into()),
-        target_lit = serde_json::to_string(target_element).unwrap_or_else(|_| "\"\"".into()),
-        text_lit = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into()),
-    );
-    let raw = run_cmd("osascript", &["-l", "JavaScript", "-e", &jxa])?;
-    let val: Value = serde_json::from_str(raw.trim()).unwrap_or_default();
-    match val["status"].as_str().unwrap_or("") {
-        "confirmed" => {
-            let element: UiElement = serde_json::from_value(val["element"].clone())
-                .map_err(|e| Error::tool(format!("invalid AX element payload: {e}")))?;
-            let verified = val["verified"].as_bool().unwrap_or(false);
-            Ok(A11yActionResult::Confirmed {
-                element,
-                action: "AXValue".into(),
-                verified,
-            })
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let root = ax_root_for_handle(Some(handle));
+        if root.is_null() {
+            return Ok(A11yActionResult::FallbackNeeded {
+                element: None,
+                reason: format!("no AX application resolved for `{handle}`"),
+            });
         }
-        _ => Ok(A11yActionResult::FallbackNeeded {
+        let mut nodes = Vec::new();
+        ax_walk_elements(root, 0, &mut nodes, 240);
+        ffi::CFRelease(root);
+        let q = target_element.trim().to_ascii_lowercase();
+        let chosen_idx = nodes
+            .iter()
+            .position(|(el, _)| el.editable && (q.is_empty() || el.name.to_ascii_lowercase() == q))
+            .or_else(|| {
+                nodes
+                    .iter()
+                    .position(|(el, _)| el.editable && el.name.to_ascii_lowercase().contains(&q))
+            });
+
+        let result = if let Some(idx) = chosen_idx {
+            let (mut el, ptr) = (nodes[idx].0.clone(), nodes[idx].1);
+            let k = ffi::cf_str("AXValue");
+            let v = ffi::cf_str(text);
+            let err = ffi::AXUIElementSetAttributeValue(ptr, k, v);
+            ffi::CFRelease(k);
+            ffi::CFRelease(v);
+            if err == 0 {
+                let rb = ffi::ax_string_attr(ptr, "AXValue");
+                let verified = rb.as_deref() == Some(text);
+                el.value = rb;
+                A11yActionResult::Confirmed {
+                    element: el,
+                    action: "AXValue".into(),
+                    verified,
+                }
+            } else {
+                A11yActionResult::FallbackNeeded {
+                    element: Some(el),
+                    reason: format!("AXUIElementSetAttributeValue(AXValue) returned error {err}"),
+                }
+            }
+        } else {
+            A11yActionResult::FallbackNeeded {
+                element: None,
+                reason: format!("editable AX element `{target_element}` not found"),
+            }
+        };
+        for (_, ptr) in nodes {
+            ffi::CFRelease(ptr);
+        }
+        Ok(result)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (handle, target_element, text);
+        Ok(A11yActionResult::FallbackNeeded {
             element: None,
-            reason: format!("editable AX element `{target_element}` not found"),
-        }),
+            reason: "not on macOS".into(),
+        })
     }
 }
 
