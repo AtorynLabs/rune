@@ -655,8 +655,14 @@ fn a_manual_submission_waits_behind_an_active_turn_and_preserves_later_prompt_or
         submission: "fixture-manual-token-502".into(),
     });
     // Manual `!` must run immediately while the AI turn is still held/streaming.
+    // Wait for the content to flush as well: on Windows, shell redirection creates
+    // the file before `echo` finishes writing and closing the handle.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while !marker.exists() && std::time::Instant::now() < deadline {
+    while std::fs::read_to_string(&marker)
+        .map(|s| s.trim() != "concurrent")
+        .unwrap_or(true)
+        && std::time::Instant::now() < deadline
+    {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(
