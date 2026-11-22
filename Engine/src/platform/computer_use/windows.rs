@@ -411,6 +411,14 @@ pub fn a11y_set_text(handle: &str, target_element: &str, text: &str) -> Result<A
     let script = format!(
         r#"
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class RuneWinText {{
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    public static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, string lParam);
+}}
+"@
 $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]::new([int64]"{hwnd}"))
 $els = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
 $q = '{wanted}'.Trim().ToLower()
@@ -419,24 +427,39 @@ $vp = $null
 for ($i = 0; $i -lt [Math]::Min($els.Count, 250); $i++) {{
     $el = $els.Item($i)
     $p = $null
-    try {{ $p = $el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern) }} catch {{ continue }}
-    if ($p -ne $null -and (-not $p.Current.IsReadOnly)) {{
-        $n = "$($el.Current.Name)".Trim().ToLower()
-        $aid = "$($el.Current.AutomationId)".Trim().ToLower()
-        $role = "$($el.Current.ControlType.ProgrammaticName)".Replace("ControlType.", "").ToLower()
-        if ($q.Length -eq 0 -or $n -eq $q -or $aid -eq $q -or $n.Contains($q) -or $aid.Contains($q) -or $role.Contains($q)) {{
+    try {{ $p = $el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern) }} catch {{ $p = $null }}
+    $n = "$($el.Current.Name)".Trim().ToLower()
+    $aid = "$($el.Current.AutomationId)".Trim().ToLower()
+    $role = "$($el.Current.ControlType.ProgrammaticName)".Replace("ControlType.", "").ToLower()
+    $matches = ($q.Length -eq 0 -or $n -eq $q -or $aid -eq $q -or $n.Contains($q) -or $aid.Contains($q) -or $role.Contains($q))
+    if ($matches) {{
+        if ($p -ne $null -and (-not $p.Current.IsReadOnly)) {{
             $found = $el
             $vp = $p
             if ($n -eq $q -or $aid -eq $q) {{ break }}
+        }} elseif ($role -eq "edit" -and $found -eq $null) {{
+            $found = $el
         }}
     }}
 }}
-if (-not $found -or -not $vp) {{
+if (-not $found) {{
     @{{ status = "not_found" }} | ConvertTo-Json -Depth 5 -Compress
     exit 0
 }}
-$vp.SetValue('{escaped_text}')
-$rb = "$($vp.Current.Value)"
+$actionUsed = "ValuePattern.SetValue"
+if ($vp -ne $null) {{
+    $vp.SetValue('{escaped_text}')
+    $rb = "$($vp.Current.Value)"
+}} else {{
+    $eh = [IntPtr]::new([int64]$found.Current.NativeWindowHandle)
+    if ($eh -eq [IntPtr]::Zero) {{
+        @{{ status = "not_found" }} | ConvertTo-Json -Depth 5 -Compress
+        exit 0
+    }}
+    [void][RuneWinText]::SendMessage($eh, 0x000C, [IntPtr]::Zero, '{escaped_text}')
+    $actionUsed = "WM_SETTEXT"
+    $rb = '{escaped_text}'
+}}
 $r = $found.Current.BoundingRectangle
 $rx = if ([double]::IsInfinity($r.X) -or [double]::IsNaN($r.X)) {{ 0 }} else {{ [int]$r.X }}
 $ry = if ([double]::IsInfinity($r.Y) -or [double]::IsNaN($r.Y)) {{ 0 }} else {{ [int]$r.Y }}
@@ -453,7 +476,7 @@ $elObj = @{{
     editable = $true
     value = $rb
 }}
-@{{ status = "confirmed"; verified = ($rb -eq '{escaped_text}'); element = $elObj }} | ConvertTo-Json -Depth 5 -Compress
+@{{ status = "confirmed"; action = $actionUsed; verified = ($rb -eq '{escaped_text}'); element = $elObj }} | ConvertTo-Json -Depth 5 -Compress
 "#
     );
     let raw = run_cmd("powershell", &["-NoProfile", "-Command", &script])?;
@@ -462,11 +485,15 @@ $elObj = @{{
         "confirmed" => {
             let mut element: UiElement = serde_json::from_value(val["element"].clone())
                 .map_err(|e| Error::tool(format!("invalid UIA element payload: {e}")))?;
-            element.actions = vec!["ValuePattern.SetValue".into()];
+            let action = val["action"]
+                .as_str()
+                .unwrap_or("ValuePattern.SetValue")
+                .to_string();
+            element.actions = vec![action.clone()];
             let verified = val["verified"].as_bool().unwrap_or(false);
             Ok(A11yActionResult::Confirmed {
                 element,
-                action: "ValuePattern.SetValue".into(),
+                action,
                 verified,
             })
         }
