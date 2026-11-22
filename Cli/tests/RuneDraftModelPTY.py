@@ -161,11 +161,11 @@ def main():
 
         window.type("/thinking on")
         window.send(b"\r")
-        live.until(lambda: "Route default — /thinking low|medium|high|xhigh|max" in window.screen.text(),
-                   "the route default and the router's levels said", window, 10)
+        live.until(lambda: "Specify an effort level" in window.screen.text() and f"{ROUTE} low" in header(window),
+                   "the effort levels said and low selected", window, 10)
         calls = live.ask(window, provider, "on question", live.text("Answer on."), expect="Answer on.")
-        assert "reasoning_effort" not in calls[-1]["body"], calls[-1]["body"]
-        passed.append("/thinking on is the route default: the router's levels named, none sent")
+        assert calls[-1]["body"].get("reasoning_effort") == "low", calls[-1]["body"]
+        passed.append("/thinking on selects first effort level and names available levels")
 
         window.type("/thinking max")
         window.send(b"\r")
@@ -180,12 +180,12 @@ def main():
         calls = live.ask(window, provider, "second question", live.text("Answer two."), expect="Answer two.")
         assert calls[-1]["body"].get("reasoning_effort") == "low", calls[-1]["body"]
 
-        window.type("/thinking default")
+        window.type("/thinking off")
         window.send(b"\r")
         live.until(lambda: f"{ROUTE} low" not in header(window), "the level gone", window, 10)
         calls = live.ask(window, provider, "third question", live.text("Answer three."), expect="Answer three.")
         assert "reasoning_effort" not in calls[-1]["body"], calls[-1]["body"]
-        passed.append("/thinking low sends low; /thinking default sends none again")
+        passed.append("/thinking low sends low; /thinking off sends none again")
     finally:
         window.close()
         for line in passed:

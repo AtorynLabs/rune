@@ -43,6 +43,13 @@ def open_generation(window):
     window.send(b"\x07")
     live.until(lambda: window.shows("01 / MODELS"), "Settings", window)
     click_text(window, "Generation")
+    live.until(lambda: window.shows("Overview / Generation"), "Generation page", window)
+    for _ in range(40):
+        if window.shows(KEY):
+            return
+        window.send(b"\x1b[B")
+        time.sleep(0.05)
+        window.drain()
     live.until(lambda: window.shows(KEY), "Generation page", window)
 
 
@@ -65,6 +72,10 @@ def expect(window, value, what):
 def save_in_settings(window, value):
     """Through the window's own Settings: a sensitive field asks twice."""
     click_text(window, KEY)
+    time.sleep(0.05)
+    window.drain()
+    if not window.shows("Apply"):
+        click_text(window, KEY)
     live.until(lambda: window.shows("Apply"), "field editor", window)
     window.send(b"\x15")
     window.type(value)

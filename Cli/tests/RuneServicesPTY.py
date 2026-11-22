@@ -161,11 +161,38 @@ def providers_page(a, heading):
         a.drain()
     assert row is not None, a.screen.text()
     live.click(a, row + 1, live.column_of(a, row, "Provider") + 1)
+    live.until(
+        lambda: a.shows("PROVIDERS")
+        or any("❯" in line and "Provider" in line for line in a.screen.text().split("\n")),
+        "Provider row focused",
+        a,
+        5,
+    )
+    if not a.shows("PROVIDERS"):
+        lines = a.screen.text().split("\n")
+        group = live.row_with(a, heading)
+        row = next((i for i in range(group + 1, len(lines)) if "Provider" in lines[i]), None)
+        assert row is not None, a.screen.text()
+        live.click(a, row + 1, live.column_of(a, row, "Provider") + 1)
     live.until(lambda: a.shows("PROVIDERS") and a.shows("Add provider"), "provider manager", a)
 
 
+def activate_row(a, text):
+    click_text(a, text)
+    live.until(
+        lambda: live.row_with(a, text) is None
+        or "❯" in a.screen.text().splitlines()[live.row_with(a, text)],
+        f"{text} focused",
+        a,
+        5,
+    )
+    row = live.row_with(a, text)
+    if row is not None and "❯" in a.screen.text().splitlines()[row]:
+        click_text(a, text)
+
+
 def add_from_account(a, name):
-    click_text(a, "Add provider")
+    activate_row(a, "Add provider")
     live.until(lambda: a.shows("CONNECTED ACCOUNTS"), "connected accounts", a)
     select(a, name)
     a.send(b"\r")
@@ -174,7 +201,7 @@ def add_from_account(a, name):
 def gateway(a, router):
     click_text(a, "Connections")
     live.until(lambda: a.shows("CONNECTIONS") and a.shows("Add connection"), "Connections", a)
-    click_text(a, "Add connection")
+    activate_row(a, "Add connection")
     live.until(lambda: a.shows("MODEL PROVIDERS"), "vendors", a)
     scroll_to(a, "9router · Search · Fetch")
     select(a, "9router · Search · Fetch")
@@ -190,10 +217,15 @@ def gateway(a, router):
     a.send(b"\x15")
     a.type(router)
     a.send(b"\r")
+    live.until(lambda: a.shows("NOT SAVED YET") and a.shows("Save account"), "back on form after URL", a)
+    select(a, "Key name")
+    a.send(b"\r")
     live.until(lambda: a.shows("Key name / 9router"), "key label", a)
+    a.send(b"\x15")
     a.type("Main")
     a.send(b"\r")
-    live.until(lambda: a.shows("API key / 9router"), "optional key", a)
+    live.until(lambda: a.shows("NOT SAVED YET") and a.shows("Save account"), "back on form after key name", a)
+    select(a, "Save account")
     a.send(b"\r")
     live.until(lambda: a.shows("9router account saved"), "account saved", a)
     assert not NineRouter.asked, NineRouter.asked
@@ -279,15 +311,18 @@ def main():
         live.until(lambda: a.shows("01 / MODELS"), "Settings", a)
         click_text(a, "Connections")
         live.until(lambda: a.shows("CONNECTIONS") and a.shows("Add connection"), "Connections", a)
-        click_text(a, "Add connection")
+        activate_row(a, "Add connection")
         live.until(lambda: a.shows("MODEL PROVIDERS"), "vendors listed", a)
         scroll_to(a, "SearXNG · Search")
         SearXNG.json_enabled = False
-        click_text(a, "SearXNG · Search")
+        activate_row(a, "SearXNG · Search")
         live.until(lambda: a.shows("NOT SAVED YET"), "SearXNG form, on its address", a)
         a.send(b"\r")
         live.until(lambda: a.shows("Base URL / searxng"), "address", a)
         a.type(searxng)
+        a.send(b"\r")
+        live.until(lambda: a.shows("NOT SAVED YET") and a.shows("Save account"), "back on SearXNG form", a)
+        select(a, "Save account")
         a.send(b"\r")
         live.until(lambda: a.shows("searxng account saved"), "saved access without request", a)
         assert not SearXNG.asked, SearXNG.asked

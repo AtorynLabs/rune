@@ -394,14 +394,21 @@ impl PasteBurst {
             .filter(|&&b| b >= 0x20 || b == b'\t' || b == b'\r' || b == b'\n')
             .count();
         if has_esc {
-            if chunk.starts_with(b"\x1b[200~") {
-                self.active_until = Some(now + PASTE_HOLD);
-            }
+            // Bracketed paste (`ESC[200~…ESC[201~`) already delimits its own
+            // payload inside `decode_csi`, so it must NEVER arm unbracketed
+            // paste-burst mode — otherwise a `\r` immediately following
+            // `ESC[201~` (or within 120ms after a paste) is misdecoded as
+            // `Key::NewLine` instead of submitting `Key::Enter`.
+            self.active_until = None;
             self.fast_bytes = 0;
             return;
         }
         let printable = chunk.iter().filter(|&&b| b >= 0x20 || b == b'\t').count();
         let break_count = chunk.iter().filter(|&&b| b == b'\r' || b == b'\n').count();
+        let has_text_before_break = chunk
+            .iter()
+            .position(|&b| b == b'\r' || b == b'\n')
+            .is_some_and(|idx| chunk[..idx].iter().any(|&b| b >= 0x20 || b == b'\t'));
         let has_text_after_break = chunk
             .iter()
             .position(|&b| b == b'\r' || b == b'\n')
@@ -417,12 +424,14 @@ impl PasteBurst {
             self.fast_bytes = text_bytes;
         }
         // Only arm paste-burst mode directly when the chunk itself proves multi-line
-        // paste (2+ line breaks or printable text following a break) or rapid
-        // continuation while already inside an active burst. A single-line chunk
-        // ending in one `\r` (e.g. `"/mode full\r"`) relies on the 25ms CR dwell
-        // check: if another chunk arrives within 25ms it arms burst (NewLine),
-        // otherwise it submits normally (Enter).
-        if break_count >= 2 || has_text_after_break || (gap_fast && self.is_active(now)) {
+        // paste (2+ line breaks or printable text BOTH before and after a break) or
+        // rapid continuation while already inside an active burst. A leading `\r`
+        // followed by typing (e.g. pressing Enter to pick a session, then typing
+        // immediately while it opens) must decode `\r` as Key::Enter, not NewLine.
+        if break_count >= 2
+            || (has_text_before_break && has_text_after_break)
+            || (gap_fast && self.is_active(now))
+        {
             self.active_until = Some(now + PASTE_HOLD);
         }
     }
@@ -486,6 +495,7 @@ pub fn spawn(tx: Sender<Key>) {
                     }
                     if !waiting(CR_DWELL_MS) {
                         pending.clear();
+                        burst.fast_bytes = 0;
                         send(Key::Enter);
                         continue;
                     }
@@ -504,15 +514,14 @@ pub fn spawn(tx: Sender<Key>) {
                         let chunk = &buf[..n];
                         let had_held_cr = pending == *b"\r";
                         burst.observe_chunk(chunk, now);
-                        // If a held `\r` is immediately followed by non-escape
-                        // text or another line break (multi-chunk Termux paste),
-                        // arm paste-burst mode; if followed by an escape reply
-                        // (e.g. `ESC[0n`), leave burst unarmed so `\r` submits.
+                        // If a held `\r` is immediately followed by printable
+                        // continuation text (multi-chunk unbracketed paste),
+                        // arm paste-burst mode. A bare `\r` (double-Enter
+                        // confirmation like `/undo` or `/rewind`) or an escape
+                        // reply (`ESC[0n`) must NEVER arm burst.
                         if had_held_cr
                             && !chunk.starts_with(b"\x1b")
-                            && chunk
-                                .iter()
-                                .any(|&b| b >= 0x20 || b == b'\t' || b == b'\r' || b == b'\n')
+                            && chunk.iter().any(|&b| b >= 0x20 || b == b'\t')
                         {
                             burst.arm(now);
                         }

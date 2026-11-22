@@ -177,6 +177,8 @@ def main():
         click_text(window, "Tools")
         live.until(lambda: window.shows("Command timeout"), "Tools Settings", window)
         click_text(window, "Command timeout")
+        if not window.shows("Apply"):
+            click_text(window, "Command timeout")
         live.until(lambda: window.shows("Cancel") and window.shows("Apply"), "Settings editor", window)
         clear(window)
         paste(window, "123456s")
@@ -191,7 +193,7 @@ def main():
         # Read-only slash-command panel beside the same sidebar.
         window.type("/help")
         window.send(b"\r")
-        live.until(lambda: window.shows("COMMANDS"), "help panel", window)
+        live.until(lambda: window.shows("/set key=value") and window.shows("THIS MACHINE"), "help panel", window)
         first = locate(window, "/new")
         last = locate(window, "/set key=value")
         start_text = window.screen.text().splitlines()[first[0] - 1].split("│")[0]

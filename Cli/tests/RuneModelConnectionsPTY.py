@@ -36,8 +36,22 @@ def select(window, text):
     raise AssertionError((text, window.screen.text()))
 
 
+def activate_text(window, text):
+    click_text(window, text)
+    live.until(
+        lambda: live.row_with(window, text) is None
+        or "❯" in window.screen.text().splitlines()[live.row_with(window, text)],
+        f"{text} focused",
+        window,
+        5,
+    )
+    row = live.row_with(window, text)
+    if row is not None and "❯" in window.screen.text().splitlines()[row]:
+        click_text(window, text)
+
+
 def edit(window, label, text, title):
-    click_text(window, label)
+    activate_text(window, label)
     live.until(lambda: window.shows(title) and window.shows("Apply"), title, window)
     window.send(b"\x15")
     window.type(text)
@@ -61,7 +75,7 @@ def main():
         live.until(lambda: window.shows("01 / MODELS"), "Settings", window)
         click_text(window, "Connections")
         live.until(lambda: window.shows("Add connection"), "Connections", window)
-        click_text(window, "Add connection")
+        activate_text(window, "Add connection")
         live.until(lambda: window.shows("MODEL PROVIDERS"), "model providers", window)
         select(window, "moonshot")
         window.send(b"\r")
@@ -82,16 +96,23 @@ def main():
         edit(window, "Connection name", "local-moonshot", "Connection name")
         # A test points the preset at the loopback stand-in; giving the
         # address leads straight on to the key, whose Enter connects.
-        click_text(window, "API base URL")
+        activate_text(window, "API base URL")
         live.until(lambda: window.shows("Base URL / moonshot") and window.shows("Apply"), "address editor", window)
         window.send(b"\x15")
         window.type(f"http://127.0.0.1:{provider.port}/v1")
         window.send(b"\r")
-        live.until(lambda: window.shows("API key / moonshot"), "key asked after the address", window)
+        live.until(lambda: window.shows("NOT CONNECTED YET") and window.shows("Connect →"), "back on form after URL", window)
+        select(window, "API key")
+        window.send(b"\r")
+        live.until(lambda: window.shows("API key / moonshot"), "key editor", window)
         window.type("fixture-key-not-for-a-vendor")
         assert not provider.calls, "field editing must never run inference"
         window.send(b"\r")
-        live.until(lambda: "local-moonshot" in (live.HOME / "rune.toml").read_text(), "saved on the key's Enter", window)
+        live.until(lambda: window.shows("NOT CONNECTED YET") and window.shows("Connect →"), "focused on Connect after key", window)
+        assert not provider.calls, "key save must wait for explicit Connect"
+        select(window, "Connect →")
+        window.send(b"\r")
+        live.until(lambda: "local-moonshot" in (live.HOME / "rune.toml").read_text(), "saved on explicit Connect", window)
         saved = (live.HOME / "rune.toml").read_text()
         account = next(p for p in tomllib.loads(saved)["providers"]["list"] if p["name"] == "local-moonshot")
         assert account["api"] == "moonshot"
@@ -104,7 +125,7 @@ def main():
         live.until(lambda: window.shows("connected and saved"), "connected", window)
         window.send(b"\x1b")
         live.until(lambda: window.shows("Add connection"), "Connections again", window)
-        click_text(window, "Add connection")
+        activate_text(window, "Add connection")
         live.until(lambda: window.shows("MODEL PROVIDERS"), "model providers again", window)
         select(window, "Custom provider")
         window.send(b"\r")
@@ -114,7 +135,8 @@ def main():
         live.until(lambda: window.shows("Base URL / compatible"), "address asked first", window)
         window.type(f"http://127.0.0.1:{provider.port}/v1")
         window.send(b"\r")
-        live.until(lambda: window.shows("API key / compatible"), "key after the address", window)
+        live.until(lambda: window.shows("NOT CONNECTED YET") and window.shows("Connect →"), "back on custom form after URL", window)
+        select(window, "Connect →")
         window.send(b"\r")
         live.until(lambda: "\"compatible\"" in (live.HOME / "rune.toml").read_text(), "custom saved", window)
         custom = next(p for p in tomllib.loads((live.HOME / "rune.toml").read_text())["providers"]["list"]

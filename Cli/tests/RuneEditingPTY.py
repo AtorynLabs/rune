@@ -239,6 +239,7 @@ def run():
         click_text(window, "Generation")
         live.until(lambda: window.shows("Stop sequences"), "Generation", window)
         click_text(window, "Stop sequences")
+        click_text(window, "Stop sequences")
         live.until(lambda: window.shows("Apply") and window.shows("Cancel"), "Settings text editor", window)
         for case in CASES:
             name, expected = case_keys(window, case)
@@ -253,7 +254,9 @@ def run():
         click_text(window,"Connections")
         live.until(lambda:window.shows("fake") and window.shows("Provider"),"fixture connection",window)
         click_text(window,"fake")
+        click_text(window,"fake")
         live.until(lambda:window.shows("Add API key"),"fixture account page",window)
+        click_text(window,"Add API key")
         click_text(window,"Add API key")
         live.until(lambda:window.shows("Apply") and window.shows("Cancel"),"key name editor",window)
         paste(window,"Editing fixture")

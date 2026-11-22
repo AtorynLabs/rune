@@ -737,7 +737,11 @@ def set_stall_limit(window, value):
     click(window, row + 1, column_of(window, row, "Runtime") + 1)
     until(lambda: window.shows("Overview / Runtime") and window.shows("Stall limit"), "Runtime settings", window, 10)
     row = row_with(window, "Stall limit")
-    click(window, row + 1, column_of(window, row, "Stall limit") + 1)
+    col = column_of(window, row, "Stall limit") + 1
+    click(window, row + 1, col)
+    until(lambda: row_with(window, "❯", "Stall limit") is not None or window.shows("Overview / Runtime / Stall limit"), "Stall limit focused", window, 5)
+    if not window.shows("Overview / Runtime / Stall limit"):
+        click(window, row + 1, col)
     until(lambda: window.shows("Overview / Runtime / Stall limit"), "the stall editor", window, 10)
     window.send(b"\x15")
     window.type(value)
@@ -842,16 +846,17 @@ def main():
         told = "\n".join(messages_of(calls[-1]))
         assert "<tool_notice>" in told and "Exact match not found" in told, told
         assert (PROJECT / "notes.txt").read_text() == "one\n"
-        # Red is the only sign of the failure; the reason waits for the step
-        # to be opened, and comes without tags.
+        # Red is the only sign of the failure; a patch that ran and found no
+        # single match shows its attempted diff box without leaking model-facing
+        # failure notices (owner, 2026-10-08 & 2026-11-20).
         failed = row_with(window, "notes.txt", "−1 +1")
         assert reddish(bullet_ink(window, failed)), inks_of(window, failed - 1)
         assert "Exact match not found" not in shown, "the reason shown on a closed step"
         window.send(b"\x12")  # ctrl+r: open every step
-        until(lambda: window.shows("Exact match not found"), "the reason in the opened step", window, 10)
+        until(lambda: window.shows("-zero") and window.shows("+two"), "the attempted diff in the opened step", window, 10)
         assert "tool_notice" not in window.screen.text()
         window.send(b"\x12")
-        until(lambda: not window.shows("Exact match not found"), "the step closed again", window, 10)
+        settled(window)
         # A create that never ran: +0, red, no word, no tag.
         ask(window, provider, "create it wrong",
             tool("create_file", {"action": "write it", "path": "bad.txt"}),
@@ -1112,12 +1117,12 @@ def main():
         reading = line_rows(window)
         window.type("/help")
         window.send(b"\r")
-        until(lambda: window.shows("COMMANDS"), "help open", window, 5)
+        until(lambda: window.shows("THIS MACHINE"), "help open", window, 5)
         for _ in range(4):
             wheel(window, True, *over)
             time.sleep(0.15)
         window.send(b"\x1b")
-        until(lambda: not window.shows("COMMANDS"), "help closed", window, 5)
+        until(lambda: not window.shows("THIS MACHINE"), "help closed", window, 5)
         time.sleep(0.3)
         window.drain()
         assert line_rows(window) == reading, (reading, line_rows(window))
