@@ -991,8 +991,21 @@ fn run_macos_native_gui_e2e(h: &mut CuHarness) {
         println!("Verified honest macOS Screen Recording TCC refusal: {content_shot}");
     }
 
-    let (ok_tree, _sum_tree, content_tree, _) = h.invoke(json!({ "operation": "inspect_tree" }));
-    if !ax_tcc {
+    let (ok_tree, _sum_tree, content_tree, tree_det) = h.invoke(json!({
+        "operation": "inspect_tree",
+        "window_handle": "Calculator"
+    }));
+    if ax_tcc {
+        assert!(
+            ok_tree,
+            "macOS inspect_tree with AXIsProcessTrusted=true failed: {content_tree}"
+        );
+        let elems = tree_det["elements"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0);
+        println!("macOS AX inspect_tree on Calculator returned {elems} element(s)");
+    } else {
         assert!(
             !ok_tree,
             "macOS without Accessibility TCC must not fake inspect_tree success"

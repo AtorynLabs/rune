@@ -491,6 +491,80 @@ fn find_new_window(
     None
 }
 
+fn app_not_found_error(trimmed: &str) -> Error {
+    let suggestions: Vec<String> = list_installed_apps(None)
+        .into_iter()
+        .take(15)
+        .map(|a| format!("`{}` ({})", a.command, a.name))
+        .collect();
+    let hint = if suggestions.is_empty() {
+        "Call `list_apps` to inspect installed applications.".to_string()
+    } else {
+        format!(
+            "Installed applications include: {}. Call `computer_use` with `operation: \"list_apps\"` to search all installed software.",
+            suggestions.join(", ")
+        )
+    };
+    Error::NotFound(format!(
+        "application `{trimmed}` is not installed on this machine. {hint}"
+    ))
+}
+
+fn resolve_macos_app(app: &str) -> Option<(String, bool)> {
+    let p = Path::new(app);
+    if p.exists() {
+        let is_bundle = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("app"));
+        return Some((app.to_string(), is_bundle));
+    }
+    let trimmed = app.trim_end_matches(".app");
+    let lower = trimmed.to_ascii_lowercase();
+    let installed = list_apps_macos();
+    if let Some(found) = installed
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(trimmed))
+        .or_else(|| {
+            installed
+                .iter()
+                .find(|a| a.name.to_ascii_lowercase().contains(&lower))
+        })
+    {
+        return Some((found.name.clone(), true));
+    }
+    if executable_exists(app) {
+        return Some((app.to_string(), false));
+    }
+    None
+}
+
+fn resolve_windows_app(app: &str) -> Option<(String, bool)> {
+    if executable_exists(app) {
+        return Some((app.to_string(), false));
+    }
+    let p = Path::new(app);
+    if p.is_file() {
+        let is_lnk = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+        return Some((app.to_string(), is_lnk));
+    }
+    let lower = app.to_ascii_lowercase();
+    let installed = list_apps_windows();
+    if let Some(found) = installed
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(app) || a.command.eq_ignore_ascii_case(app))
+        .or_else(|| {
+            installed.iter().find(|a| {
+                a.name.to_ascii_lowercase().contains(&lower)
+                    || a.command.to_ascii_lowercase().contains(&lower)
+            })
+        })
+    {
+        let is_lnk = Path::new(&found.command)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+        return Some((found.command.clone(), is_lnk));
+    }
+    None
+}
+
 /// Launch a desktop application on the active screen, wait for its window to
 /// appear, and return its `window_handle` and `window_title`.
 pub fn launch_app(app: &str, extra_args: &[String]) -> Result<LaunchReport> {
@@ -524,66 +598,75 @@ pub fn launch_app(app: &str, extra_args: &[String]) -> Result<LaunchReport> {
     }
     combined_extra.extend(extra_args.iter().cloned());
 
-    let (program, mut args, resolved) = if cfg!(target_os = "macos") {
-        let mut a = vec!["-a".to_string(), parsed_prog.clone()];
-        if !combined_extra.is_empty() {
-            a.push("--args".to_string());
-            a.extend(combined_extra.iter().cloned());
-        }
-        ("open".to_string(), a, parsed_prog.clone())
-    } else if cfg!(target_os = "windows") {
-        if executable_exists(&parsed_prog) {
-            (
-                parsed_prog.clone(),
-                combined_extra.clone(),
-                parsed_prog.clone(),
-            )
+    let (program, args, resolved, sync_launcher) = if cfg!(target_os = "macos") {
+        let Some((target, is_bundle)) =
+            resolve_macos_app(trimmed).or_else(|| resolve_macos_app(&parsed_prog))
+        else {
+            return Err(app_not_found_error(trimmed));
+        };
+        if is_bundle {
+            let mut a = vec!["-a".to_string(), target.clone()];
+            if !combined_extra.is_empty() {
+                a.push("--args".to_string());
+                a.extend(combined_extra.iter().cloned());
+            }
+            ("open".to_string(), a, target, true)
         } else {
+            (target.clone(), combined_extra.clone(), target, false)
+        }
+    } else if cfg!(target_os = "windows") {
+        let Some((target, is_lnk)) =
+            resolve_windows_app(&parsed_prog).or_else(|| resolve_windows_app(trimmed))
+        else {
+            return Err(app_not_found_error(trimmed));
+        };
+        if is_lnk {
             let mut a = vec![
                 "/C".to_string(),
                 "start".to_string(),
                 String::new(),
-                parsed_prog.clone(),
+                target.clone(),
             ];
             a.extend(combined_extra.iter().cloned());
-            ("cmd".to_string(), a, parsed_prog.clone())
+            ("cmd".to_string(), a, target, false)
+        } else {
+            (target.clone(), combined_extra.clone(), target, false)
         }
     } else if let Some((program, mut desktop_args, resolved)) =
         resolve_linux_desktop_app(&parsed_prog).or_else(|| resolve_linux_desktop_app(trimmed))
     {
         desktop_args.extend(combined_extra.iter().cloned());
-        (program, desktop_args, resolved)
+        (program, desktop_args, resolved, false)
     } else {
-        // Honest failure with installed suggestions so the AI never guesses blindly!
-        let suggestions: Vec<String> = list_installed_apps(None)
-            .into_iter()
-            .take(15)
-            .map(|a| format!("`{}` ({})", a.command, a.name))
-            .collect();
-        let hint = if suggestions.is_empty() {
-            "Call `list_apps` to inspect installed applications.".to_string()
-        } else {
-            format!(
-                "Installed applications include: {}. Call `computer_use` with `operation: \"list_apps\"` to search all installed software.",
-                suggestions.join(", ")
-            )
-        };
-        return Err(Error::NotFound(format!(
-            "application `{trimmed}` is not installed on this machine. {hint}"
-        )));
+        return Err(app_not_found_error(trimmed));
     };
 
-    // Guard against redundant non-macos/windows arg pushes
-    let _ = &mut args;
-
     let before = list_windows().unwrap_or_default();
-    let pid = spawn_detached_silent(&program, &args)
-        .map_err(|e| Error::tool(format!("could not launch `{trimmed}`: {e}")))?;
+    let pid = if sync_launcher {
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        super::run_cmd(&program, &refs)
+            .map_err(|e| Error::tool(format!("could not launch `{trimmed}`: {e}")))?;
+        None
+    } else {
+        Some(
+            spawn_detached_silent(&program, &args)
+                .map_err(|e| Error::tool(format!("could not launch `{trimmed}`: {e}")))?,
+        )
+    };
     invalidate_window_cache();
 
-    let win = find_new_window(&before, pid, &parsed_prog, Duration::from_millis(3500));
+    let win = find_new_window(
+        &before,
+        pid.unwrap_or(0),
+        &parsed_prog,
+        Duration::from_millis(3500),
+    );
 
-    let mut message = format!("Launched `{trimmed}` (PID {pid}).");
+    let effective_pid = win.as_ref().and_then(|w| w.pid).or(pid);
+    let mut message = match effective_pid {
+        Some(p) => format!("Launched `{trimmed}` (PID {p})."),
+        None => format!("Launched `{trimmed}`."),
+    };
     if resolved != trimmed {
         message.push_str(&format!(" Resolved to `{resolved}`."));
     }
@@ -595,7 +678,7 @@ pub fn launch_app(app: &str, extra_args: &[String]) -> Result<LaunchReport> {
     }
     Ok(LaunchReport {
         message,
-        pid: Some(pid),
+        pid: effective_pid,
         resolved,
         window_handle: win.as_ref().map(|w| w.handle.clone()),
         window_title: win.as_ref().map(|w| w.title.clone()),

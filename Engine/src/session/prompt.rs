@@ -71,7 +71,7 @@ pub const SYSTEM: &str = r##"<instruction>
 
   <desktop_automation>
   - For desktop GUI applications and browsers, use `computer_use` rather than launching GUI software or probing display environment variables through `terminal_use`.
-  - Follow the action ladder: for browser work, use `launch_chrome` + `browser_snapshot` / `browser_action` / `browser_navigate` / `browser_screenshot` (runs in the background over CDP without touching the user's cursor or focus); before `launch_app`, check installed applications with `list_apps` instead of guessing binary names; for desktop windows, pass `window_handle` with `target_element` first so accessibility actions run in the background, and use `batch` with `capture_after: true` for multi-step sequences.
+  - Follow the action ladder: for browser work, use `launch_chrome` + `browser_snapshot` / `browser_action` / `browser_navigate` / `browser_screenshot` (runs in the background over CDP without touching the user's cursor or focus); before `launch_app`, check installed applications with `list_apps` instead of guessing binary names; for desktop applications, pass `window_handle` with `target_element` first so accessibility actions run in the background, and use `batch` with `capture_after: true` for multi-step sequences.
   </desktop_automation>
  </working_method>
 
