@@ -579,7 +579,7 @@ for (var i = 0; i < wins.length; i++) {{
         y: Math.round(g.y),
         width: width,
         height: height,
-        active: workspace.activeWindow === w
+        active: workspace.activeWindow === w && (w.onAllDesktops || !w.desktops || w.desktops.length === 0 || w.desktops.indexOf(workspace.currentDesktop) !== -1)
     }});
 }}
 callDBus("{svc}", "/Receiver", "org.rune.KWinHelper", "Report", JSON.stringify(out));
@@ -1068,6 +1068,9 @@ for (var i = 0; i < wins.length; i++) {{
     var cap = String(w.caption || "");
     if (id === target || cap.toLowerCase().indexOf(lower) >= 0) {{
         if (typeof w.minimized !== "undefined") w.minimized = false;
+        if (!w.onAllDesktops && w.desktops && w.desktops.length > 0 && w.desktops.indexOf(workspace.currentDesktop) === -1) {{
+            workspace.currentDesktop = w.desktops[0];
+        }}
         workspace.activeWindow = w;
         done = (workspace.activeWindow && String(workspace.activeWindow.internalId) === id) ? "focused" : "raised only";
         break;
@@ -1586,6 +1589,96 @@ sys.exit(1)
         .ok_or_else(|| Error::tool("XDG Desktop Portal Screenshot returned empty PNG"))
 }
 
+fn kde_current_desktop_id() -> Option<String> {
+    let py = r#"
+import dbus
+bus = dbus.SessionBus()
+p = dbus.Interface(bus.get_object("org.kde.KWin", "/VirtualDesktopManager"), "org.freedesktop.DBus.Properties")
+print(str(p.Get("org.kde.KWin.VirtualDesktopManager", "current")))
+"#;
+    run_cmd("python3", &["-c", py])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn kde_restore_desktop_and_window(desktop_id: Option<&str>, prev_handle: Option<&str>) {
+    let desk_lit =
+        serde_json::to_string(desktop_id.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
+    let win_lit =
+        serde_json::to_string(prev_handle.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
+    let seq = KWIN_SCRIPT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let svc = format!("org.rune.KWinRest_{}_{}", std::process::id(), seq);
+    let js = format!(
+        r#"
+var deskId = {desk_lit};
+var winId = {win_lit};
+var desktops = workspace.desktops || [];
+if (deskId) {{
+    for (var d = 0; d < desktops.length; d++) {{
+        if (String(desktops[d].id) === deskId) {{
+            workspace.currentDesktop = desktops[d];
+            break;
+        }}
+    }}
+}}
+if (winId) {{
+    var wins = workspace.windowList();
+    for (var i = 0; i < wins.length; i++) {{
+        if (String(wins[i].internalId) === winId) {{
+            workspace.activeWindow = wins[i];
+            break;
+        }}
+    }}
+}}
+callDBus("{svc}", "/Receiver", "org.rune.KWinRest", "Report", "ok");
+"#
+    );
+    let py = r#"
+import sys, os, tempfile
+import dbus, dbus.service, dbus.mainloop.glib
+from gi.repository import GLib
+
+js_code = sys.stdin.read()
+svc = sys.argv[1]
+dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+bus = dbus.SessionBus()
+loop = GLib.MainLoop()
+
+class Receiver(dbus.service.Object):
+    @dbus.service.method("org.rune.KWinRest", in_signature="s", out_signature="")
+    def Report(self, payload):
+        loop.quit()
+
+bus_name = dbus.service.BusName(svc, bus=bus)
+recv = Receiver(bus, "/Receiver")
+
+fd, path = tempfile.mkstemp(prefix="rune-rest-", suffix=".js")
+os.write(fd, js_code.encode("utf-8"))
+os.close(fd)
+try:
+    kwin = bus.get_object("org.kde.KWin", "/Scripting")
+    scripting = dbus.Interface(kwin, "org.kde.kwin.Scripting")
+    plugin = "rune_rest_" + str(os.getpid()) + "_" + svc.rsplit("_", 1)[-1]
+    sid = scripting.loadScript(path, plugin, signature="ss")
+    sobj = bus.get_object("org.kde.KWin", "/Scripting/Script" + str(sid))
+    dbus.Interface(sobj, "org.kde.kwin.Script").run()
+    GLib.timeout_add(1000, lambda: (loop.quit(), False)[1])
+    loop.run()
+    try:
+        scripting.unloadScript(plugin)
+    except Exception:
+        pass
+finally:
+    try:
+        os.unlink(path)
+    except Exception:
+        pass
+"#;
+    let _ = run_cmd_with_stdin("python3", &["-c", py, &svc], &js);
+    super::invalidate_window_cache();
+}
+
 pub fn capture_png(
     backend: DisplayBackend,
     win: Option<&WindowInfo>,
@@ -1628,12 +1721,14 @@ pub fn capture_png(
         }
         DisplayBackend::LinuxWaylandKde => {
             if let Some(w) = win {
-                let prev_active = if !w.active {
-                    list_windows(backend).ok().and_then(|wins| {
+                let (prev_desk, prev_active) = if !w.active {
+                    let desk = kde_current_desktop_id();
+                    let active = list_windows(backend).ok().and_then(|wins| {
                         wins.into_iter().find(|x| x.active && x.handle != w.handle)
-                    })
+                    });
+                    (desk, active)
                 } else {
-                    None
+                    (None, None)
                 };
                 let mut focused = false;
                 if !w.active {
@@ -1644,9 +1739,11 @@ pub fn capture_png(
                 // `-S` (`--no-shadow`) excludes KWin's window drop shadow so image
                 // coordinates map 1:1 to `w.x, w.y, w.width, w.height`.
                 let cap_ok = run_cmd("spectacle", &["-a", "-b", "-n", "-S", "-o", out_str]).is_ok();
-                if let Some(ref prev) = prev_active {
-                    let _ = focus_window(backend, prev);
-                    super::invalidate_window_cache();
+                if focused && (prev_desk.is_some() || prev_active.is_some()) {
+                    kde_restore_desktop_and_window(
+                        prev_desk.as_deref(),
+                        prev_active.as_ref().map(|p| p.handle.as_str()),
+                    );
                 }
                 if cap_ok {
                     if let Some(dims) =
@@ -1654,7 +1751,7 @@ pub fn capture_png(
                     {
                         return Ok((
                             dims,
-                            focused && prev_active.is_none(),
+                            focused && prev_desk.is_none() && prev_active.is_none(),
                             "kde_spectacle_window",
                         ));
                     }

@@ -5854,15 +5854,16 @@ fn draw_computer_use_preview(
         }
     }
 
-    // Structured preview for `batch` desktop sequences (steps list + final capture info).
+    // Structured preview for `batch` sequences (steps + optional final capture
+    // unified into one foldable list so the fold notice is ALWAYS the last row).
     if let Some(steps) = tool
         .detail
         .as_ref()
         .and_then(|d| d.get("steps"))
         .and_then(|v| v.as_array())
     {
-        let shown = steps.len().min(max_entries);
-        for st in steps.iter().take(shown) {
+        let mut rows: Vec<String> = Vec::with_capacity(steps.len() + 1);
+        for st in steps {
             let step_op = st["operation"].as_str().unwrap_or("step");
             let ok = st["ok"].as_bool().unwrap_or(true);
             let msg = st["summary"]
@@ -5879,16 +5880,7 @@ fn draw_computer_use_preview(
             } else {
                 format!("{mark} {TEXT}{step_op}{RESET}  {MUTED}{msg}{RESET}")
             };
-            sink.content(spine, &ansi::truncate(&row, room), "", Hit::Block(at));
-        }
-        if steps.len() > shown {
-            sink.chrome(
-                format!(
-                    "{spine}{FAINT}… {} more step(s). Click to expand{RESET}",
-                    steps.len() - shown
-                ),
-                Hit::Block(at),
-            );
+            rows.push(row);
         }
         if let Some(path) = tool
             .detail
@@ -5911,8 +5903,20 @@ fn draw_computer_use_preview(
                 (Some(w), Some(h)) if w > 0 && h > 0 => format!(" ({w}×{h})"),
                 _ => String::new(),
             };
-            let row = format!("{MUTED}Capture{dims}{RESET}  {TEXT}{path}{RESET}");
-            sink.content(spine, &ansi::truncate(&row, room), "", Hit::Block(at));
+            rows.push(format!("{MUTED}Capture{dims}{RESET}  {TEXT}{path}{RESET}"));
+        }
+        let shown = rows.len().min(max_entries);
+        for row in rows.iter().take(shown) {
+            sink.content(spine, &ansi::truncate(row, room), "", Hit::Block(at));
+        }
+        if rows.len() > shown {
+            sink.chrome(
+                format!(
+                    "{spine}{FAINT}… {} more line(s). Click to expand{RESET}",
+                    rows.len() - shown
+                ),
+                Hit::Block(at),
+            );
         }
         return;
     }
@@ -5988,6 +5992,29 @@ fn draw_computer_use_preview(
                     if let Some(row) = line {
                         let flat = row.replace(['\n', '\r'], " ");
                         sink.content(spine, &ansi::truncate(&flat, room), "", Hit::Block(at));
+                        return;
+                    }
+                }
+                "launch_app" => {
+                    let mut parts = Vec::new();
+                    if let Some(ws) = detail
+                        .get("workspace")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        parts.push(format!("workspace {ws}"));
+                    }
+                    if let Some(wh) = detail
+                        .get("window_handle")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        parts.push(format!("handle {wh}"));
+                    }
+                    if !parts.is_empty() {
+                        let row =
+                            format!("{MUTED}Ready{RESET}  {TEXT}{}{RESET}", parts.join(" · "));
+                        sink.content(spine, &ansi::truncate(&row, room), "", Hit::Block(at));
                         return;
                     }
                 }
@@ -14720,6 +14747,69 @@ mod tests {
         assert!(rendered2.contains("main_canvas.width"), "{rendered2}");
         assert!(rendered2.contains("683"), "{rendered2}");
         assert!(!rendered2.contains("eval page"), "{rendered2}");
+
+        // Batch with 7 steps + final Capture: when collapsed, fold notice MUST be the final line
+        // (nothing like Capture may ever appear underneath the `… N more` fold line).
+        let mut batch_tool = super::super::blocks::Tool::new(
+            "c3".into(),
+            "computer_use".into(),
+            "Draw ocean layer".into(),
+        );
+        batch_tool.args = Some(serde_json::json!({
+            "operation": "batch",
+            "capture_after": true,
+            "actions": (0..7).map(|i| serde_json::json!({
+                "operation": "browser_action",
+                "browser_do": "click",
+                "x": 100 + i * 10,
+                "y": 200
+            })).collect::<Vec<_>>()
+        }));
+        batch_tool.content = "Completed 7 action(s)".into();
+        batch_tool.detail = Some(serde_json::json!({
+            "operation": "batch",
+            "completed": 7,
+            "steps": (0..7).map(|i| serde_json::json!({
+                "operation": "browser_action",
+                "ok": true,
+                "summary": format!("click ({},200)", 100 + i * 10)
+            })).collect::<Vec<_>>(),
+            "screenshot_path": "/tmp/shot_test.png",
+            "screenshot_width": 1280,
+            "screenshot_height": 638
+        }));
+        batch_tool.state = super::super::blocks::ToolState::Ok;
+
+        for width in [44usize, 80, 120, 180] {
+            batch_tool.open = false;
+            let mut sink_c = Sink::default();
+            draw_step(&test_app(), 0, &batch_tool, false, width, &mut sink_c);
+            let lines_c: Vec<String> = sink_c.lines.iter().map(|l| ansi::plain(l)).collect();
+            let last_line = lines_c.last().cloned().unwrap_or_default();
+            assert!(
+                last_line.contains("more line(s)"),
+                "collapsed batch at width {width} must end with fold line, got:\n{}",
+                lines_c.join("\n")
+            );
+            assert!(
+                lines_c.iter().any(|l| l.contains("browser sequence")),
+                "browser-only batch must label target `browser sequence`, got:\n{}",
+                lines_c.join("\n")
+            );
+
+            // Expanded shows all 7 steps AND Capture with no fold line.
+            batch_tool.open = true;
+            let mut sink_o = Sink::default();
+            draw_step(&test_app(), 0, &batch_tool, true, width, &mut sink_o);
+            let joined_o = sink_o
+                .lines
+                .iter()
+                .map(|l| ansi::plain(l))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(joined_o.contains("Capture (1280×638)"), "{joined_o}");
+            assert!(!joined_o.contains("more line(s)"), "{joined_o}");
+        }
     }
 
     #[test]

@@ -846,16 +846,30 @@ fn computer_use_bullet(tool: &Tool, args: Option<&Value>) -> Bullet {
             Bullet::new("Wait", format!("{ms} ms"))
         }
         "batch" => {
-            let count = args
+            let actions = args
                 .and_then(|a| a.get("actions"))
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
+                .and_then(Value::as_array);
+            let count = actions.map_or(0, Vec::len);
+            let all_browser = actions.is_some_and(|arr| {
+                !arr.is_empty()
+                    && arr.iter().all(|st| {
+                        st.get("operation")
+                            .and_then(Value::as_str)
+                            .is_some_and(|op| op.starts_with("browser_") || op == "wait")
+                    })
+            });
             let note = detail
                 .and_then(|d| d.get("completed"))
                 .and_then(Value::as_u64)
                 .map(|c| format!("{c}/{count} done"))
                 .unwrap_or_else(|| format!("{count} action(s)"));
-            let target = str_of("window_handle").unwrap_or_else(|| "desktop sequence".into());
+            let target = str_of("window_handle").unwrap_or_else(|| {
+                if all_browser {
+                    "browser sequence".into()
+                } else {
+                    "desktop sequence".into()
+                }
+            });
             Bullet::new("Batch", target).with_note(note)
         }
         "scroll" => {
@@ -881,22 +895,32 @@ fn computer_use_bullet(tool: &Tool, args: Option<&Value>) -> Bullet {
             Bullet::new("Key", str_of("key").unwrap_or_default()).with_note(note)
         }
         "launch_app" => {
-            let win = detail
+            let mut notes = Vec::new();
+            if let Some(w) = detail
                 .and_then(|d| d.get("window_title"))
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty());
+                .filter(|s| !s.is_empty())
+            {
+                notes.push(w.to_string());
+            }
+            if let Some(ws) = detail
+                .and_then(|d| d.get("workspace"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                notes.push(ws.to_string());
+            }
             let pid = detail
                 .and_then(|d| d.get("pid"))
                 .and_then(Value::as_u64)
                 .map(|p| format!("PID {p}"))
                 .unwrap_or_else(pid_note);
-            let note = match (win, pid.is_empty()) {
-                (Some(w), false) => format!("{w} · {pid}"),
-                (Some(w), true) => w.to_string(),
-                (None, _) => pid,
-            };
-            Bullet::new("Launch", str_of("app").unwrap_or_default()).with_note(note)
+            if !pid.is_empty() {
+                notes.push(pid);
+            }
+            Bullet::new("Launch", str_of("app").unwrap_or_default()).with_note(notes.join(" · "))
         }
         "list_chrome_profiles" => {
             let count = detail
@@ -1637,5 +1661,19 @@ mod tests {
         let cb = bullets(&ch);
         assert!(cb[0].note.contains("Desktop 3"), "{}", cb[0].note);
         assert!(cb[0].note.contains("CDP :37347"), "{}", cb[0].note);
+
+        let mut la = tool(
+            "computer_use",
+            "Launch LibreOffice Draw",
+            json!({ "operation": "launch_app", "app": "libreoffice --draw" }),
+        );
+        la.detail = Some(json!({
+            "window_title": "Untitled 1 — LibreOffice Draw",
+            "workspace": "Desktop 7",
+            "pid": 12345
+        }));
+        let lb = bullets(&la);
+        assert!(lb[0].note.contains("Desktop 7"), "{}", lb[0].note);
+        assert!(lb[0].note.contains("LibreOffice Draw"), "{}", lb[0].note);
     }
 }

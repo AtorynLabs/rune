@@ -539,8 +539,20 @@ impl ComputerUse {
         let fallback_handle = field_opt_str(args, "window_handle");
         let fallback_tab = field_opt_str(args, "tab_id");
         let mut steps: Vec<(String, Value)> = Vec::with_capacity(actions.len());
+        let mut running_handle: Option<String> = fallback_handle
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
         for action in actions {
-            let step = batch_step_args(action, fallback_handle, fallback_tab)?;
+            let step = batch_step_args(action, running_handle.as_deref(), fallback_tab)?;
+            if let Some(h) = step
+                .get("window_handle")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                running_handle = Some(h.to_string());
+            }
             let op = step["operation"].as_str().unwrap_or_default().to_string();
             steps.push((op, step));
         }
@@ -548,6 +560,7 @@ impl ComputerUse {
         let mut done: Vec<String> = Vec::new();
         let mut step_records: Vec<Value> = Vec::with_capacity(steps.len());
         let mut failure: Option<(usize, String, String)> = None;
+        let mut last_shot: Option<Outcome> = None;
         for (index, (op, step)) in steps.iter().enumerate() {
             match self.execute(ctx, op, step, humanize) {
                 Ok(outcome) => {
@@ -558,6 +571,13 @@ impl ComputerUse {
                         "ok": true,
                         "summary": outcome.summary,
                     }));
+                    if matches!(op.as_str(), "screenshot" | "browser_screenshot") {
+                        last_shot = Some(outcome);
+                    } else if !matches!(op.as_str(), "wait") {
+                        // A mutating step ran after an earlier screenshot, so if
+                        // `capture_after` is true we should capture fresh state at the end.
+                        last_shot = None;
+                    }
                 }
                 Err(error) => {
                     let err_msg = crate::net::redact::scrub(&error.to_string()).into_owned();
@@ -575,13 +595,7 @@ impl ComputerUse {
         let last_op = steps.last().map(|(op, _)| op.as_str()).unwrap_or("");
         let capture_wanted = field_bool(args, "capture_after", false)
             || matches!(last_op, "screenshot" | "browser_screenshot");
-        let handle = fallback_handle.map(str::to_string).or_else(|| {
-            steps
-                .iter()
-                .rev()
-                .find_map(|(_, step)| step.get("window_handle").and_then(Value::as_str))
-                .map(str::to_string)
-        });
+        let handle = running_handle;
 
         let mut outcome = match &failure {
             None => Outcome::new(
@@ -620,18 +634,24 @@ impl ComputerUse {
             })),
             "window_handle": handle,
         }));
-        if capture_wanted && outcome.ok {
-            let prefer_browser = steps.iter().any(|(op, _)| is_browser_op(op));
-            let synth_op = if prefer_browser {
-                "browser_action"
-            } else {
-                "click"
-            };
-            let mut synth_args = args.clone();
-            if let Some(ref h) = handle {
-                synth_args["window_handle"] = json!(h);
+        if outcome.ok {
+            if let Some(shot) = last_shot {
+                // Reuse the screenshot already captured by the trailing step instead
+                // of snapping a redundant second screenshot.
+                outcome = merge_shot_into_outcome(outcome, shot);
+            } else if capture_wanted {
+                let prefer_browser = steps.iter().any(|(op, _)| is_browser_op(op));
+                let synth_op = if prefer_browser {
+                    "browser_action"
+                } else {
+                    "click"
+                };
+                let mut synth_args = args.clone();
+                if let Some(ref h) = handle {
+                    synth_args["window_handle"] = json!(h);
+                }
+                outcome = self.attach_after(ctx, outcome, synth_op, &synth_args)?;
             }
-            outcome = self.attach_after(ctx, outcome, synth_op, &synth_args)?;
         }
         Ok(outcome)
     }
@@ -639,7 +659,7 @@ impl ComputerUse {
     fn attach_after(
         &self,
         ctx: &mut ToolCtx<'_>,
-        mut outcome: Outcome,
+        outcome: Outcome,
         op: &str,
         args: &Value,
     ) -> Result<Outcome> {
@@ -660,21 +680,7 @@ impl ComputerUse {
                 .or_else(|| field_opt_str(args, "window_handle").map(str::to_string));
             self.screenshot(ctx, handle.as_deref())?
         };
-        outcome.media.extend(shot.media);
-        if let Some(detail) = shot.detail {
-            let mut merged = match outcome.detail.take() {
-                Some(Value::Object(existing)) => existing,
-                _ => serde_json::Map::new(),
-            };
-            if let Value::Object(shot_map) = detail {
-                for (key, value) in shot_map {
-                    merged.insert(format!("screenshot_{key}"), value);
-                }
-            }
-            outcome.detail = Some(Value::Object(merged));
-        }
-        outcome.content = format!("{}\n\n{}", outcome.content, shot.content);
-        Ok(outcome)
+        Ok(merge_shot_into_outcome(outcome, shot))
     }
 
     fn screenshot(&self, ctx: &mut ToolCtx<'_>, handle: Option<&str>) -> Result<Outcome> {
@@ -1087,6 +1093,7 @@ impl ComputerUse {
                         "pid": report.pid,
                         "window_handle": report.window_handle,
                         "window_title": report.window_title,
+                        "workspace": report.workspace,
                     })),
                 )
             }
@@ -1195,11 +1202,33 @@ impl ComputerUse {
                     scroll_delta,
                 )?;
                 let payload = serde_json::to_value(&report)?;
-                Ok(Outcome::new(
-                    format!("browser {} ({})", report.action, report.delivery),
-                    report.summary,
-                )
-                .with_detail(payload))
+                let concise = match report.action.as_str() {
+                    "drag" => match (coords, end_coords) {
+                        (Some((sx, sy)), Some((ex, ey))) => {
+                            format!("drag ({sx},{sy}) -> ({ex},{ey})")
+                        }
+                        _ => "drag".into(),
+                    },
+                    "click" | "double_click" | "right_click" | "move" => {
+                        if let Some(i) = element_index {
+                            format!("{} #{i}", report.action)
+                        } else if let Some(s) = selector.map(str::trim).filter(|s| !s.is_empty()) {
+                            format!("{} `{}`", report.action, preview_text(s, 24))
+                        } else if let Some((x, y)) = coords {
+                            format!("{} ({x},{y})", report.action)
+                        } else {
+                            report.action.clone()
+                        }
+                    }
+                    "press" => format!("press {}", key.or(text).unwrap_or("")),
+                    "fill" | "type" => {
+                        let chars = text.map_or(0, |t| t.chars().count());
+                        format!("{} ({chars} chars)", report.action)
+                    }
+                    "scroll" => format!("scroll {}", scroll_delta.unwrap_or(3)),
+                    _ => format!("browser {}", report.action),
+                };
+                Ok(Outcome::new(concise, report.summary).with_detail(payload))
             }
             "browser_screenshot" => self.capture_browser(ctx, cdp_port, tab_id),
             other => Err(Error::invalid(format!(
@@ -1207,6 +1236,24 @@ impl ComputerUse {
             ))),
         }
     }
+}
+
+fn merge_shot_into_outcome(mut outcome: Outcome, shot: Outcome) -> Outcome {
+    outcome.media.extend(shot.media);
+    if let Some(detail) = shot.detail {
+        let mut merged = match outcome.detail.take() {
+            Some(Value::Object(existing)) => existing,
+            _ => serde_json::Map::new(),
+        };
+        if let Value::Object(shot_map) = detail {
+            for (key, value) in shot_map {
+                merged.insert(format!("screenshot_{key}"), value);
+            }
+        }
+        outcome.detail = Some(Value::Object(merged));
+    }
+    outcome.content = format!("{}\n\n{}", outcome.content, shot.content);
+    outcome
 }
 
 fn batch_step_args(

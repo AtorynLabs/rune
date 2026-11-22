@@ -168,17 +168,33 @@ pub fn list_installed_apps(query: Option<&str>) -> Vec<InstalledApp> {
     };
 
     if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
-        let ql = q.to_ascii_lowercase();
-        apps.retain(|a| {
-            a.name.to_ascii_lowercase().contains(&ql)
-                || a.command.to_ascii_lowercase().contains(&ql)
-                || a.desktop_id
+        let terms: Vec<String> = q
+            .split(['|', ','])
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !terms.is_empty() {
+            apps.retain(|a| {
+                let name = a.name.to_ascii_lowercase();
+                let cmd = a.command.to_ascii_lowercase();
+                let did = a
+                    .desktop_id
                     .as_deref()
-                    .is_some_and(|id| id.to_ascii_lowercase().contains(&ql))
-                || a.categories
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                let cats: Vec<String> = a
+                    .categories
                     .iter()
-                    .any(|c| c.to_ascii_lowercase().contains(&ql))
-        });
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                terms.iter().any(|term| {
+                    name.contains(term)
+                        || cmd.contains(term)
+                        || did.contains(term)
+                        || cats.iter().any(|c| c.contains(term))
+                })
+            });
+        }
     }
     apps.sort_by(|a, b| {
         a.name
@@ -694,12 +710,32 @@ pub fn launch_app(app: &str, extra_args: &[String]) -> Result<LaunchReport> {
     };
     invalidate_window_cache();
 
-    let win = find_new_window(
+    let mut win = find_new_window(
         before.as_deref(),
         pid,
         &parsed_prog,
-        Duration::from_millis(3500),
+        Duration::from_millis(8000),
     );
+
+    let workspace = win
+        .as_ref()
+        .and_then(|w| super::try_place_window_in_empty_workspace(&w.handle));
+    if workspace.is_some() {
+        if let Some(ref orig) = win.clone() {
+            let settle_deadline = Instant::now() + Duration::from_millis(750);
+            while Instant::now() < settle_deadline {
+                std::thread::sleep(Duration::from_millis(120));
+                invalidate_window_cache();
+                if let Some(refreshed) = super::find_matching_window(Some(&orig.handle)) {
+                    let grew = refreshed.width > orig.width || refreshed.height > orig.height;
+                    win = Some(refreshed);
+                    if grew {
+                        break;
+                    }
+                }
+            }
+        }
+    }
 
     let effective_pid = win.as_ref().and_then(|w| w.pid).or(pid);
     let mut message = match effective_pid {
@@ -708,6 +744,9 @@ pub fn launch_app(app: &str, extra_args: &[String]) -> Result<LaunchReport> {
     };
     if resolved != trimmed {
         message.push_str(&format!(" Resolved to `{resolved}`."));
+    }
+    if let Some(ref ws) = workspace {
+        message.push_str(&format!(" Placed full-screen in empty workspace `{ws}`."));
     }
     if let Some(ref w) = win {
         message.push_str(&format!(
@@ -723,7 +762,7 @@ pub fn launch_app(app: &str, extra_args: &[String]) -> Result<LaunchReport> {
         window_title: win.as_ref().map(|w| w.title.clone()),
         cdp_port: None,
         tab_id: None,
-        workspace: None,
+        workspace,
     })
 }
 
@@ -749,5 +788,24 @@ mod tests {
             clean_desktop_exec("libreoffice --writer %U"),
             Some(("libreoffice".into(), "libreoffice --writer".into()))
         );
+        assert_eq!(
+            clean_desktop_exec("app --file=%f --pct=100%%"),
+            Some(("app".into(), "app --pct=100%".into()))
+        );
+    }
+
+    #[test]
+    fn list_installed_apps_supports_pipe_and_comma_alternation_queries() {
+        let all = list_installed_apps(None);
+        if let Some(first) = all.first() {
+            let needle = first.name.split_whitespace().next().unwrap_or(&first.name);
+            let combined = format!("definitely_no_match_zzz|{needle},another_no_match_yyy");
+            let found = list_installed_apps(Some(&combined));
+            assert!(
+                found.iter().any(|a| a.name == first.name),
+                "pipe/comma alternation query `{combined}` must match `{}`",
+                first.name
+            );
+        }
     }
 }

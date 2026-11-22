@@ -70,7 +70,7 @@ jobs:
             sway grim wtype xwayland \
             dbus-x11 at-spi2-core python3-gi python3-dbus \
             gir1.2-gtk-3.0 gir1.2-atspi-2.0 gir1.2-gdkpixbuf-2.0
-          cargo test -p runeengine --test computer_use_gui_e2e --locked --no-run
+          cargo test -p runeengine --test computer_use_gui_e2e --test computer_use_exhaustive_e2e --locked --no-run
           echo "=== [1/2] Linux X11 + Openbox + GTK3 + AT-SPI2 + xdotool + Chrome CDP ==="
           dbus-run-session -- bash -ec '
             Xvfb :99 -screen 0 1280x800x24 -ac >/dev/null 2>&1 &
@@ -81,6 +81,7 @@ jobs:
             /usr/libexec/at-spi-bus-launcher --launch-immediately >/dev/null 2>&1 &
             sleep 1
             cargo test -p runeengine --test computer_use_gui_e2e --locked -- --ignored --nocapture
+            cargo test -p runeengine --test computer_use_exhaustive_e2e --locked -- --ignored --nocapture
           '
           echo "=== [2/2] Linux Wayland Sway + grim + wtype + GTK3 + AT-SPI2 + Chrome CDP ==="
           dbus-run-session -- bash -ec '
@@ -105,11 +106,15 @@ jobs:
 
       - name: Run real GUI & Browser E2E on Windows (WinForms + UIA + PrintWindow + Chrome/Edge CDP)
         if: matrix.kind == 'windows'
-        run: cargo test -p runeengine --test computer_use_gui_e2e --locked -- --ignored --nocapture
+        run: |
+          cargo test -p runeengine --test computer_use_gui_e2e --locked -- --ignored --nocapture
+          cargo test -p runeengine --test computer_use_exhaustive_e2e --locked -- --ignored --nocapture
 
       - name: Run real GUI & Browser E2E on macOS (CoreGraphics FFI + TCC Truth + Chrome CDP)
         if: matrix.kind == 'macos'
-        run: cargo test -p runeengine --test computer_use_gui_e2e --locked -- --ignored --nocapture
+        run: |
+          cargo test -p runeengine --test computer_use_gui_e2e --locked -- --ignored --nocapture
+          cargo test -p runeengine --test computer_use_exhaustive_e2e --locked -- --ignored --nocapture
 
   quality:
     name: Rust quality gate (Linux)

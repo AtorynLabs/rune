@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use super::{
     command_with_desktop_env, downscale_png, find_matching_window, invalidate_window_cache,
     list_windows, map_browser_point, png_dimensions, record_browser_capture_transform,
-    try_place_browser_in_empty_workspace, Capture, LaunchReport, MAX_SCREENSHOT_EDGE,
+    try_place_window_in_empty_workspace, Capture, LaunchReport, MAX_SCREENSHOT_EDGE,
 };
 use crate::error::{Error, Result};
 
@@ -598,7 +598,7 @@ pub fn launch_chrome(
     let workspace = if !use_headless {
         new_win
             .as_ref()
-            .and_then(|w| try_place_browser_in_empty_workspace(&w.handle))
+            .and_then(|w| try_place_window_in_empty_workspace(&w.handle))
     } else {
         None
     };

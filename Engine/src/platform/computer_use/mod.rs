@@ -430,6 +430,22 @@ fn is_uncropped_desktop_delivery(delivery: &str) -> bool {
     )
 }
 
+#[doc(hidden)]
+pub fn record_capture_transform_for_test(cap: &Capture, win: Option<&WindowInfo>) {
+    record_capture_transform(cap, win);
+}
+
+#[doc(hidden)]
+pub fn record_browser_capture_transform_for_test(
+    tab_id: &str,
+    css_width: u32,
+    css_height: u32,
+    sent_width: u32,
+    sent_height: u32,
+) {
+    record_browser_capture_transform(tab_id, css_width, css_height, sent_width, sent_height);
+}
+
 pub(crate) fn record_capture_transform(cap: &Capture, win: Option<&WindowInfo>) {
     let uncropped_fallback = is_uncropped_desktop_delivery(&cap.delivery);
     let effective_win = if uncropped_fallback { None } else { win };
@@ -920,10 +936,10 @@ pub fn capture_window_png(handle: Option<&str>, out_path: &Path) -> Result<Captu
     Ok(cap)
 }
 
-/// Move a newly launched browser window into an empty virtual desktop without
-/// switching the user's active screen (best-effort on supported Linux WMs) so
-/// tiling WMs (e.g. Polonium) give the browser a full, unsplit canvas.
-pub(crate) fn try_place_browser_in_empty_workspace(window_handle: &str) -> Option<String> {
+/// Move a newly launched window (browser or desktop app) into an empty virtual
+/// desktop and maximize it WITHOUT switching the user's active screen (best-effort
+/// on supported Linux WMs) so tiling WMs (e.g. Polonium) give it a full, unsplit canvas.
+pub(crate) fn try_place_window_in_empty_workspace(window_handle: &str) -> Option<String> {
     let backend = display_backend();
     if cfg!(target_os = "linux") {
         return linux::move_window_to_empty_desktop_silent(backend, window_handle);
@@ -1870,6 +1886,49 @@ window.addEventListener('mouseup',()=>{down=false;});\
             );
             let _ = std::fs::remove_file(&cdp_shot);
             let _ = browser_close(Some(port));
+        }
+    }
+
+    #[test]
+    #[ignore = "launches real LibreOffice Draw on live desktop to verify empty workspace + full unsplit size"]
+    fn live_launch_app_empty_workspace_full_canvas() {
+        if crate::platform::find_program("libreoffice").is_none() {
+            println!("skipping: libreoffice not installed");
+            return;
+        }
+        let matches = list_installed_apps(Some("draw|paint|krita|gimp|inkscape"));
+        assert!(
+            matches
+                .iter()
+                .any(|a| a.name.to_ascii_lowercase().contains("draw")),
+            "alternation query must find LibreOffice Draw: {matches:?}"
+        );
+        let rep = launch_app("libreoffice --draw", &[]).expect("launch libreoffice --draw");
+        println!(
+            "LibreOffice Draw launch report: pid={:?} handle={:?} title={:?} workspace={:?} msg={}",
+            rep.pid, rep.window_handle, rep.window_title, rep.workspace, rep.message
+        );
+        let handle = rep
+            .window_handle
+            .clone()
+            .expect("launch_app libreoffice --draw must return window_handle within 8s");
+        invalidate_window_cache();
+        let win = find_matching_window(Some(&handle)).expect("LibreOffice Draw window must exist");
+        println!(
+            "LibreOffice Draw live geometry: {}x{} @ {},{}",
+            win.width, win.height, win.x, win.y
+        );
+        assert!(
+            win.width >= 1000 && win.height >= 600,
+            "LibreOffice Draw must open full/unsplit instead of 50:50 Polonium split (got {}x{})",
+            win.width,
+            win.height
+        );
+        if let Some(p) = rep.pid {
+            let _ = run_cmd("kill", &[&p.to_string()]);
+        }
+        if let Some(p) = win.pid {
+            let _ = run_cmd("kill", &[&p.to_string()]);
         }
     }
 }
