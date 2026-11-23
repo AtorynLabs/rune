@@ -1579,48 +1579,46 @@ pub fn browser_action(
         "scroll" => {
             let delta = scroll_delta.unwrap_or(3);
             let pixels = delta.saturating_mul(120);
-            let wheel_pos = if let Some((px, py)) = coords {
-                Some(map_browser_point(Some(&tab.id), px, py))
-            } else if element_index.is_some()
+            let target_expr = if element_index.is_some()
                 || selector.map(str::trim).filter(|s| !s.is_empty()).is_some()
             {
-                resolve_element_center_in_tab(&mut ws, element_index, selector)
-                    .ok()
-                    .map(|(cx, cy, _, _)| (cx, cy))
+                target_js_expr(element_index, selector)?
+            } else if let Some((px, py)) = coords {
+                let (wx, wy) = map_browser_point(Some(&tab.id), px, py);
+                format!("document.elementFromPoint({wx}, {wy})")
             } else {
-                None
+                "null".to_string()
             };
-            if let Some((wx, wy)) = wheel_pos {
-                ws.call(
-                    "Input.dispatchMouseEvent",
-                    json!({
-                        "type": "mouseWheel",
-                        "x": wx,
-                        "y": wy,
-                        "deltaX": 0,
-                        "deltaY": pixels
-                    }),
-                )?;
-            } else {
-                let _ = ws.call(
-                    "Runtime.evaluate",
-                    json!({
-                        "expression": format!("window.scrollBy(0, {pixels}); true"),
-                        "returnByValue": true
-                    }),
-                )?;
-            }
-            let sy = ws
-                .call(
-                    "Runtime.evaluate",
-                    json!({
-                        "expression": "Math.round(window.scrollY || 0)",
-                        "returnByValue": true
-                    }),
-                )
-                .ok()
-                .and_then(|r| r["result"]["value"].as_i64())
-                .unwrap_or(0);
+            // Deterministic DOM scroll on the nearest scrollable container (or
+            // `window`) avoids macOS headless Chrome hanging on `mouseWheel`
+            // momentum gestures while supporting nested overflow containers.
+            let js = format!(
+                r#"(() => {{
+                    const dy = {pixels};
+                    let el = {target_expr};
+                    while (el && el !== document.body && el !== document.documentElement) {{
+                        const st = window.getComputedStyle(el);
+                        const oy = st ? st.overflowY : '';
+                        if ((oy === 'auto' || oy === 'scroll' || oy === 'overlay') && el.scrollHeight > el.clientHeight + 1) {{
+                            const before = el.scrollTop;
+                            el.scrollBy({{ top: dy, left: 0, behavior: 'instant' }});
+                            if (el.scrollTop !== before) {{
+                                return {{ scope: 'element', scroll_y: Math.round(el.scrollTop) }};
+                            }}
+                        }}
+                        el = el.parentElement;
+                    }}
+                    window.scrollBy({{ top: dy, left: 0, behavior: 'instant' }});
+                    return {{ scope: 'window', scroll_y: Math.round(window.scrollY || 0) }};
+                }})()"#
+            );
+            let res = ws.call(
+                "Runtime.evaluate",
+                json!({ "expression": js, "returnByValue": true }),
+            )?;
+            check_js_exception(&res)?;
+            let sy = res["result"]["value"]["scroll_y"].as_i64().unwrap_or(0);
+            let scope = res["result"]["value"]["scope"].as_str().unwrap_or("window");
             let (url, title) = current_url_title(&mut ws, &tab);
             Ok(BrowserActionReport {
                 cdp_port: port,
@@ -1630,8 +1628,8 @@ pub fn browser_action(
                 title,
                 verified: true,
                 delivery: "cdp_background".into(),
-                summary: format!("Scrolled browser tab by {pixels}px (scrollY={sy})."),
-                value: Some(json!({ "scroll_y": sy })),
+                summary: format!("Scrolled {scope} by {pixels}px (scrollY={sy})."),
+                value: Some(json!({ "scope": scope, "scroll_y": sy })),
             })
         }
         "eval" => {
