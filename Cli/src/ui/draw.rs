@@ -5687,10 +5687,42 @@ fn draw_computer_use_preview(
         .unwrap_or("");
     let max_entries = super::viewport::preview_rows(open);
     let room = (inner + 2).saturating_sub(ansi::width(spine));
+    let parsed = runeengine::tools::notice::split(content);
+    let notice_lines = notice_rows(&parsed.notices, inner.saturating_sub(6).max(20));
 
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(content) {
+    let emit_rows = |rows: &[String], empty_msg: Option<&str>, sink: &mut Sink| {
+        if !notice_lines.is_empty() {
+            draw_notice_rows(&notice_lines, spine, sink, at);
+        }
+        if rows.is_empty() {
+            if let Some(msg) = empty_msg {
+                sink.content(spine, &format!("{MUTED}{msg}{RESET}"), "", Hit::Block(at));
+            }
+            return;
+        }
+        let shown = rows.len().min(max_entries);
+        for row in rows.iter().take(shown) {
+            sink.content(spine, &ansi::truncate(row, room), "", Hit::Block(at));
+        }
+        if rows.len() > shown {
+            sink.chrome(
+                format!(
+                    "{spine}{FAINT}{}{RESET}",
+                    super::viewport::cut_lines(rows.len() - shown)
+                ),
+                Hit::Block(at),
+            );
+        }
+    };
+
+    let structured = tool
+        .detail
+        .clone()
+        .or_else(|| serde_json::from_str::<serde_json::Value>(parsed.rest).ok());
+
+    if let Some(val) = structured.as_ref() {
         if let Some(windows) = val.get("windows").and_then(|v| v.as_array()) {
-            let visible: Vec<_> = windows
+            let rows: Vec<String> = windows
                 .iter()
                 .filter(|w| {
                     let ww = w["width"].as_u64().unwrap_or(0);
@@ -5698,166 +5730,110 @@ fn draw_computer_use_preview(
                     let title = w["title"].as_str().unwrap_or("");
                     ww > 0 && wh > 0 || !title.is_empty()
                 })
+                .map(|w| {
+                    let app = w["app"].as_str().unwrap_or("app");
+                    let title = w["title"].as_str().unwrap_or("");
+                    let ww = w["width"].as_u64().unwrap_or(0);
+                    let wh = w["height"].as_u64().unwrap_or(0);
+                    let wx = w["x"].as_i64().unwrap_or(0);
+                    let wy = w["y"].as_i64().unwrap_or(0);
+                    if title.is_empty() {
+                        format!("{ACCENT}• {app}{RESET}  {MUTED}{ww}×{wh} @ {wx},{wy}{RESET}")
+                    } else {
+                        format!(
+                            "{ACCENT}• {app}{RESET}  {TEXT}{title}{RESET}  {MUTED}{ww}×{wh} @ {wx},{wy}{RESET}"
+                        )
+                    }
+                })
                 .collect();
-            if visible.is_empty() {
-                sink.content(
-                    spine,
-                    &format!("{MUTED}No desktop windows detected{RESET}"),
-                    "",
-                    Hit::Block(at),
-                );
-                return;
-            }
-            let shown = visible.len().min(max_entries);
-            for w in visible.iter().take(shown) {
-                let app = w["app"].as_str().unwrap_or("app");
-                let title = w["title"].as_str().unwrap_or("");
-                let ww = w["width"].as_u64().unwrap_or(0);
-                let wh = w["height"].as_u64().unwrap_or(0);
-                let wx = w["x"].as_i64().unwrap_or(0);
-                let wy = w["y"].as_i64().unwrap_or(0);
-                let row = if title.is_empty() {
-                    format!("{ACCENT}• {app}{RESET}  {MUTED}{ww}×{wh} @ {wx},{wy}{RESET}")
-                } else {
-                    format!(
-                        "{ACCENT}• {app}{RESET}  {TEXT}{title}{RESET}  {MUTED}{ww}×{wh} @ {wx},{wy}{RESET}"
-                    )
-                };
-                sink.content(spine, &ansi::truncate(&row, room), "", Hit::Block(at));
-            }
-            if visible.len() > shown {
-                sink.chrome(
-                    format!(
-                        "{spine}{FAINT}… {} more window(s). Click to open all{RESET}",
-                        visible.len() - shown
-                    ),
-                    Hit::Block(at),
-                );
-            }
+            emit_rows(&rows, Some("No desktop windows detected"), sink);
             return;
         }
         if let Some(elements) = val.get("elements").and_then(|v| v.as_array()) {
-            if elements.is_empty() {
-                sink.content(
-                    spine,
-                    &format!("{MUTED}No accessibility elements exposed{RESET}"),
-                    "",
-                    Hit::Block(at),
-                );
-                return;
-            }
-            let shown = elements.len().min(max_entries);
-            for el in elements.iter().take(shown) {
-                let role = el["role"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| el["tag"].as_str())
-                    .unwrap_or("element");
-                let name = el["name"].as_str().unwrap_or("");
-                let ew = el["width"].as_u64().unwrap_or(0);
-                let eh = el["height"].as_u64().unwrap_or(0);
-                let ex = el["x"].as_i64().unwrap_or(0);
-                let ey = el["y"].as_i64().unwrap_or(0);
-                let prefix = match el["index"].as_u64() {
-                    Some(idx) => format!("#{idx:<3} {role:<10}"),
-                    None => format!("{role:<12}"),
-                };
-                let row = format!(
-                    "{MUTED}• {prefix}{RESET} {TEXT}{name}{RESET}  {FAINT}{ew}×{eh} @ {ex},{ey}{RESET}"
-                );
-                sink.content(spine, &ansi::truncate(&row, room), "", Hit::Block(at));
-            }
-            if elements.len() > shown {
-                sink.chrome(
+            let rows: Vec<String> = elements
+                .iter()
+                .map(|el| {
+                    let role = el["role"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| el["tag"].as_str())
+                        .unwrap_or("element");
+                    let name = el["name"].as_str().unwrap_or("");
+                    let ew = el["width"].as_u64().unwrap_or(0);
+                    let eh = el["height"].as_u64().unwrap_or(0);
+                    let ex = el["x"].as_i64().unwrap_or(0);
+                    let ey = el["y"].as_i64().unwrap_or(0);
+                    let prefix = match el["index"].as_u64() {
+                        Some(idx) => format!("#{idx:<3} {role:<10}"),
+                        None => format!("{role:<12}"),
+                    };
                     format!(
-                        "{spine}{FAINT}… {} more element(s). Click to open all{RESET}",
-                        elements.len() - shown
-                    ),
-                    Hit::Block(at),
-                );
-            }
+                        "{MUTED}• {prefix}{RESET} {TEXT}{name}{RESET}  {FAINT}{ew}×{eh} @ {ex},{ey}{RESET}"
+                    )
+                })
+                .collect();
+            emit_rows(&rows, Some("No accessibility elements exposed"), sink);
             return;
         }
         if let Some(apps) = val.get("apps").and_then(|v| v.as_array()) {
-            if apps.is_empty() {
-                sink.content(
-                    spine,
-                    &format!("{MUTED}No matching applications installed{RESET}"),
-                    "",
-                    Hit::Block(at),
-                );
-                return;
-            }
-            let shown = apps.len().min(max_entries);
-            for a in apps.iter().take(shown) {
-                let name = a["name"].as_str().unwrap_or("App");
-                let cmd = a["command"].as_str().unwrap_or("");
-                let row = format!("{ACCENT}• {name}{RESET}  {MUTED}{cmd}{RESET}");
-                sink.content(spine, &ansi::truncate(&row, room), "", Hit::Block(at));
-            }
-            if apps.len() > shown {
-                sink.chrome(
-                    format!(
-                        "{spine}{FAINT}… {} more app(s). Click to open all{RESET}",
-                        apps.len() - shown
-                    ),
-                    Hit::Block(at),
-                );
-            }
+            let rows: Vec<String> = apps
+                .iter()
+                .map(|a| {
+                    let name = a["name"].as_str().unwrap_or("App");
+                    let cmd = a["command"].as_str().unwrap_or("");
+                    format!("{ACCENT}• {name}{RESET}  {MUTED}{cmd}{RESET}")
+                })
+                .collect();
+            emit_rows(&rows, Some("No matching applications installed"), sink);
             return;
         }
         if let Some(tabs) = val.get("tabs").and_then(|v| v.as_array()) {
-            if tabs.is_empty() {
-                sink.content(
-                    spine,
-                    &format!("{MUTED}No browser tabs open{RESET}"),
-                    "",
-                    Hit::Block(at),
-                );
-                return;
-            }
-            let shown = tabs.len().min(max_entries);
-            for t in tabs.iter().take(shown) {
-                let id = t["id"].as_str().unwrap_or("");
-                let title = t["title"].as_str().unwrap_or("");
-                let url = t["url"].as_str().unwrap_or("");
-                let row =
-                    format!("{ACCENT}• {id}{RESET}  {TEXT}{title}{RESET}  {MUTED}{url}{RESET}");
-                sink.content(spine, &ansi::truncate(&row, room), "", Hit::Block(at));
-            }
+            let rows: Vec<String> = tabs
+                .iter()
+                .map(|t| {
+                    let id = t["id"].as_str().unwrap_or("");
+                    let title = t["title"].as_str().unwrap_or("");
+                    let url = t["url"].as_str().unwrap_or("");
+                    format!("{ACCENT}• {id}{RESET}  {TEXT}{title}{RESET}  {MUTED}{url}{RESET}")
+                })
+                .collect();
+            emit_rows(&rows, Some("No browser tabs open"), sink);
             return;
         }
         if let Some(profiles) = val.get("profiles").and_then(|v| v.as_array()) {
-            if profiles.is_empty() {
-                sink.content(
-                    spine,
-                    &format!("{MUTED}No Chrome profiles found{RESET}"),
-                    "",
-                    Hit::Block(at),
-                );
-                return;
-            }
-            let shown = profiles.len().min(max_entries);
-            for p in profiles.iter().take(shown) {
-                let dir = p["directory"].as_str().unwrap_or("Default");
-                let name = p["name"].as_str().unwrap_or(dir);
-                let email = p["email"].as_str().unwrap_or("");
-                let email_part = if email.is_empty() {
-                    String::new()
-                } else {
-                    format!("  {MUTED}({email}){RESET}")
-                };
-                let row = format!("{ACCENT}• {dir}{RESET}  {TEXT}{name}{RESET}{email_part}");
-                sink.content(spine, &ansi::truncate(&row, room), "", Hit::Block(at));
-            }
+            let rows: Vec<String> = profiles
+                .iter()
+                .map(|p| {
+                    let browser = p["browser"]
+                        .as_str()
+                        .filter(|b| !b.is_empty() && !b.eq_ignore_ascii_case("Google Chrome"))
+                        .map(|b| format!("{b}: "))
+                        .unwrap_or_default();
+                    let dir = p["directory"].as_str().unwrap_or("Default");
+                    let name = p["name"].as_str().unwrap_or(dir);
+                    let email = p["email"].as_str().unwrap_or("");
+                    let live = p["live_attach_ready"].as_bool().unwrap_or(false);
+                    let email_part = if email.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  {MUTED}({email}){RESET}")
+                    };
+                    let live_part = if live {
+                        format!("  {ADDED}[live]{RESET}")
+                    } else {
+                        String::new()
+                    };
+                    format!("{ACCENT}• {browser}{dir}{RESET}  {TEXT}{name}{RESET}{email_part}{live_part}")
+                })
+                .collect();
+            emit_rows(&rows, Some("No browser profiles found"), sink);
             return;
         }
     }
 
     // Structured preview for `batch` sequences (steps + optional final capture
     // unified into one foldable list so the fold notice is ALWAYS the last row).
-    if let Some(steps) = tool
-        .detail
+    if let Some(steps) = structured
         .as_ref()
         .and_then(|d| d.get("steps"))
         .and_then(|v| v.as_array())
@@ -5882,20 +5858,17 @@ fn draw_computer_use_preview(
             };
             rows.push(row);
         }
-        if let Some(path) = tool
-            .detail
+        if let Some(path) = structured
             .as_ref()
             .and_then(|d| d.get("screenshot_path"))
             .and_then(serde_json::Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            let w = tool
-                .detail
+            let w = structured
                 .as_ref()
                 .and_then(|d| d.get("screenshot_width"))
                 .and_then(serde_json::Value::as_u64);
-            let h = tool
-                .detail
+            let h = structured
                 .as_ref()
                 .and_then(|d| d.get("screenshot_height"))
                 .and_then(serde_json::Value::as_u64);
@@ -5905,19 +5878,7 @@ fn draw_computer_use_preview(
             };
             rows.push(format!("{MUTED}Capture{dims}{RESET}  {TEXT}{path}{RESET}"));
         }
-        let shown = rows.len().min(max_entries);
-        for row in rows.iter().take(shown) {
-            sink.content(spine, &ansi::truncate(row, room), "", Hit::Block(at));
-        }
-        if rows.len() > shown {
-            sink.chrome(
-                format!(
-                    "{spine}{FAINT}… {} more line(s). Click to expand{RESET}",
-                    rows.len() - shown
-                ),
-                Hit::Block(at),
-            );
-        }
+        emit_rows(&rows, None, sink);
         return;
     }
 
@@ -5966,19 +5927,31 @@ fn draw_computer_use_preview(
     }
 
     if !open {
-        if let Some(detail) = tool.detail.as_ref() {
+        if let Some(detail) = structured.as_ref() {
             match op {
                 "browser_action" => {
                     let act = detail
                         .get("action")
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or("");
+                    if !notice_lines.is_empty() {
+                        draw_folded_preview(
+                            parsed.rest,
+                            &notice_lines,
+                            open,
+                            spine,
+                            inner,
+                            sink,
+                            at,
+                        );
+                        return;
+                    }
                     let line = if act == "eval" {
                         detail
                             .get("value")
                             .map(|v| format!("{MUTED}→{RESET} {TEXT}{}{RESET}", v))
                             .or_else(|| {
-                                let trimmed = content.trim();
+                                let trimmed = parsed.rest.trim();
                                 (!trimmed.is_empty())
                                     .then(|| format!("{MUTED}→{RESET} {TEXT}{trimmed}{RESET}"))
                             })
@@ -6062,13 +6035,20 @@ fn draw_computer_use_preview(
                         return;
                     }
                 }
+                "status" => {
+                    return;
+                }
                 _ => {}
             }
+        } else if matches!(op, "status") {
+            return;
         }
     }
 
-    if open && !content.trim().is_empty() {
-        draw_borderless_preview(content, true, spine, inner, sink, at);
+    if (!parsed.rest.trim().is_empty() || !notice_lines.is_empty())
+        && (open || structured.is_none())
+    {
+        draw_folded_preview(parsed.rest, &notice_lines, open, spine, inner, sink, at);
     }
 }
 
@@ -14787,8 +14767,8 @@ mod tests {
             let lines_c: Vec<String> = sink_c.lines.iter().map(|l| ansi::plain(l)).collect();
             let last_line = lines_c.last().cloned().unwrap_or_default();
             assert!(
-                last_line.contains("more line(s)"),
-                "collapsed batch at width {width} must end with fold line, got:\n{}",
+                last_line.contains("4 lines cut. Click to open all"),
+                "collapsed batch at width {width} must end with standard lines cut footer, got:\n{}",
                 lines_c.join("\n")
             );
             assert!(
@@ -14808,8 +14788,79 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n");
             assert!(joined_o.contains("Capture (1280×638)"), "{joined_o}");
-            assert!(!joined_o.contains("more line(s)"), "{joined_o}");
+            assert!(!joined_o.contains("lines cut"), "{joined_o}");
         }
+
+        // Regression (session 821): 24 Chrome profiles and >4 browser tabs MUST show
+        // `… N lines cut. Click to open all` when collapsed and all rows when expanded.
+        let mut prof_tool = super::super::blocks::Tool::new(
+            "c4".into(),
+            "computer_use".into(),
+            "List Chrome profiles".into(),
+        );
+        let prof_payload = serde_json::json!({
+            "profiles": (0..24).map(|i| serde_json::json!({
+                "browser": "Google Chrome",
+                "directory": if i == 0 { "Default".to_string() } else { format!("Profile {i}") },
+                "name": format!("User {i}"),
+                "email": format!("user{i}@example.com"),
+                "live_attach_ready": i == 0
+            })).collect::<Vec<_>>()
+        });
+        prof_tool.args = Some(serde_json::json!({ "operation": "list_chrome_profiles" }));
+        prof_tool.content = "24 browser profile(s)".into();
+        prof_tool.detail = Some(prof_payload);
+        prof_tool.state = super::super::blocks::ToolState::Ok;
+
+        let mut sink_pc = Sink::default();
+        draw_step(&test_app(), 0, &prof_tool, false, 100, &mut sink_pc);
+        let plain_pc: Vec<String> = sink_pc.lines.iter().map(|l| ansi::plain(l)).collect();
+        assert!(
+            plain_pc
+                .last()
+                .is_some_and(|l| l.contains("20 lines cut. Click to open all")),
+            "24 profiles collapsed must end with `20 lines cut. Click to open all`, got:\n{}",
+            plain_pc.join("\n")
+        );
+        assert!(plain_pc.iter().any(|l| l.contains("[live]")));
+
+        prof_tool.open = true;
+        let mut sink_po = Sink::default();
+        draw_step(&test_app(), 0, &prof_tool, true, 100, &mut sink_po);
+        let plain_po = sink_po
+            .lines
+            .iter()
+            .map(|l| ansi::plain(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(plain_po.contains("User 23"), "{plain_po}");
+        assert!(!plain_po.contains("lines cut"), "{plain_po}");
+
+        let mut tabs_tool = super::super::blocks::Tool::new(
+            "c5".into(),
+            "computer_use".into(),
+            "List open tabs".into(),
+        );
+        tabs_tool.args = Some(serde_json::json!({ "operation": "browser_tabs" }));
+        tabs_tool.content = "10 browser tab(s)".into();
+        tabs_tool.detail = Some(serde_json::json!({
+            "tabs": (0..10).map(|i| serde_json::json!({
+                "id": format!("TAB{i}"),
+                "title": format!("Tab {i}"),
+                "url": format!("https://example.com/{i}")
+            })).collect::<Vec<_>>()
+        }));
+        tabs_tool.state = super::super::blocks::ToolState::Ok;
+        let mut sink_tc = Sink::default();
+        draw_step(&test_app(), 0, &tabs_tool, false, 100, &mut sink_tc);
+        let plain_tc: Vec<String> = sink_tc.lines.iter().map(|l| ansi::plain(l)).collect();
+        assert!(
+            plain_tc
+                .last()
+                .is_some_and(|l| l.contains("6 lines cut. Click to open all")),
+            "10 tabs collapsed must end with `6 lines cut. Click to open all`, got:\n{}",
+            plain_tc.join("\n")
+        );
     }
 
     #[test]

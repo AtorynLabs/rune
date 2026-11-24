@@ -19,6 +19,7 @@ pub mod apps;
 pub mod cdp;
 pub mod linux;
 pub mod macos;
+pub mod png_ops;
 pub mod windows;
 
 use std::collections::BTreeMap;
@@ -34,9 +35,11 @@ use crate::error::{Error, Result};
 
 pub use apps::{launch_app, list_installed_apps, split_app_command, InstalledApp, LaunchReport};
 pub use cdp::{
-    active_cdp_port, browser_action, browser_close, browser_navigate, browser_screenshot,
-    browser_snapshot, browser_tabs, find_chrome_binary, launch_chrome, list_chrome_profiles,
-    validate_debug_port, BrowserActionReport, BrowserElement, BrowserSnapshot, BrowserTab,
+    active_cdp_port, attach_devtools_active_port_dir, browser_action, browser_close,
+    browser_navigate, browser_screenshot, browser_snapshot, browser_tabs, discover_browsers,
+    find_chrome_binary, launch_chrome, launch_chrome_with_browser, list_chrome_profiles,
+    probe_devtools_active_port, spawn_headless_devtools_active_port_for_test, validate_debug_port,
+    BrowserActionReport, BrowserElement, BrowserInstall, BrowserSnapshot, BrowserTab,
     ChromeProfile,
 };
 
@@ -781,127 +784,22 @@ impl Capture {
 }
 
 pub(crate) fn crop_png_to_window(path: &Path, win: &WindowInfo) -> Result<(u32, u32)> {
-    let path_str = path
-        .to_str()
-        .ok_or_else(|| Error::invalid("screenshot path must be UTF-8"))?;
-    let script = r#"
-import sys
-import gi
-gi.require_version('GdkPixbuf', '2.0')
-from gi.repository import GdkPixbuf
-
-path, wx, wy, ww, wh = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
-pb = GdkPixbuf.Pixbuf.new_from_file(path)
-iw, ih = pb.get_width(), pb.get_height()
-
-lx, ly, lw, lh = 0.0, 0.0, float(iw), float(ih)
-try:
-    from gi.repository import Gdk
-    display = Gdk.Display.get_default()
-    n = display.get_n_monitors() if display else 0
-    if n > 0:
-        x0 = y0 = None
-        x1 = y1 = None
-        for i in range(n):
-            g = display.get_monitor(i).get_geometry()
-            if x0 is None or g.x < x0: x0 = g.x
-            if y0 is None or g.y < y0: y0 = g.y
-            if x1 is None or g.x + g.width > x1: x1 = g.x + g.width
-            if y1 is None or g.y + g.height > y1: y1 = g.y + g.height
-        if x1 and x0 is not None and x1 > x0 and y1 > y0:
-            lx, ly, lw, lh = float(x0), float(y0), float(x1 - x0), float(y1 - y0)
-except Exception:
-    pass
-
-sx = iw / lw if lw > 0 else 1.0
-sy = ih / lh if lh > 0 else 1.0
-scale = (sx + sy) / 2.0
-if ww > 0 and wh > 0 and abs(iw - ww * scale) <= 2 and abs(ih - wh * scale) <= 2:
-    print(f"{iw} {ih} {scale:.4f}")
-    sys.exit(0)
-
-x = int(round((wx - lx) * sx))
-y = int(round((wy - ly) * sy))
-w = int(round(ww * sx))
-h = int(round(wh * sy))
-x = max(0, min(x, iw - 1))
-y = max(0, min(y, ih - 1))
-w = max(1, min(w, iw - x))
-h = max(1, min(h, ih - y))
-sub = pb.new_subpixbuf(x, y, w, h)
-sub.savev(path, "png", [], [])
-print(f"{w} {h} {scale:.4f}")
-"#;
-    let raw = run_cmd(
-        "python3",
-        &[
-            "-c",
-            script,
-            path_str,
-            &win.x.to_string(),
-            &win.y.to_string(),
-            &win.width.to_string(),
-            &win.height.to_string(),
-        ],
-    )?;
-    let mut parts = raw.split_whitespace();
-    let w = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let h = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    Ok((w, h))
+    let Some((iw, ih)) = png_dimensions(path) else {
+        return Err(Error::tool("unreadable PNG dimensions before window crop"));
+    };
+    if win.width == 0 || win.height == 0 {
+        return Ok((iw, ih));
+    }
+    if iw.abs_diff(win.width) <= 2 && ih.abs_diff(win.height) <= 2 {
+        return Ok((iw, ih));
+    }
+    png_ops::crop_png_in_place(path, win.x, win.y, win.width, win.height)
 }
 
 pub(crate) fn downscale_png(path: &Path, max_edge: u32) -> Option<(u32, u32)> {
-    let (w, h) = png_dimensions(path)?;
-    if w.max(h) <= max_edge || w == 0 || h == 0 {
-        return Some((w, h));
-    }
-    let ratio = max_edge as f64 / w.max(h) as f64;
-    let tw = ((w as f64) * ratio).round().max(1.0) as u32;
-    let th = ((h as f64) * ratio).round().max(1.0) as u32;
-    let path_str = path.to_str()?;
-    let ok = if cfg!(target_os = "windows") {
-        let escaped = path_str.replace('\'', "''");
-        let script = format!(
-            r#"
-Add-Type -AssemblyName System.Drawing
-$img = [System.Drawing.Image]::FromFile('{escaped}')
-$bmp = New-Object System.Drawing.Bitmap({tw}, {th})
-$g = [System.Drawing.Graphics]::FromImage($bmp)
-$g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-$g.DrawImage($img, 0, 0, {tw}, {th})
-$img.Dispose()
-$bmp.Save('{escaped}', [System.Drawing.Imaging.ImageFormat]::Png)
-$bmp.Dispose()
-"#
-        );
-        run_cmd("powershell", &["-NoProfile", "-Command", &script]).is_ok()
-    } else if cfg!(target_os = "macos") {
-        run_cmd("sips", &["-Z", &max_edge.to_string(), path_str]).is_ok()
-    } else {
-        let script = r#"
-import sys
-import gi
-gi.require_version('GdkPixbuf', '2.0')
-from gi.repository import GdkPixbuf
-path, tw, th = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-pb = GdkPixbuf.Pixbuf.new_from_file(path)
-pb.scale_simple(tw, th, GdkPixbuf.InterpType.BILINEAR).savev(path, "png", [], [])
-"#;
-        run_cmd(
-            "python3",
-            &["-c", script, path_str, &tw.to_string(), &th.to_string()],
-        )
-        .is_ok()
-            || run_cmd(
-                "convert",
-                &[path_str, "-resize", &format!("{tw}x{th}!"), path_str],
-            )
-            .is_ok()
-    };
-    if !ok {
-        return Some((w, h));
-    }
-    png_dimensions(path).or(Some((w, h)))
+    png_ops::downscale_png_in_place(path, max_edge)
+        .ok()
+        .or_else(|| png_dimensions(path))
 }
 
 /// Capture the desktop, or the window `handle` names, into `out_path`.
@@ -936,16 +834,137 @@ pub fn capture_window_png(handle: Option<&str>, out_path: &Path) -> Result<Captu
     Ok(cap)
 }
 
-/// Move a newly launched window (browser or desktop app) into an empty virtual
-/// desktop and maximize it WITHOUT switching the user's active screen (best-effort
-/// on supported Linux WMs) so tiling WMs (e.g. Polonium) give it a full, unsplit canvas.
-pub(crate) fn try_place_window_in_empty_workspace(window_handle: &str) -> Option<String> {
-    let backend = display_backend();
-    if cfg!(target_os = "linux") {
-        return linux::move_window_to_empty_desktop_silent(backend, window_handle);
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LaunchFocusGuard {
+    pub prev_active_window: Option<WindowInfo>,
+    pub prev_win_hwnd: Option<isize>,
+}
+
+pub(crate) fn capture_focus_guard() -> LaunchFocusGuard {
+    invalidate_window_cache();
+    let prev_active_window = list_windows()
+        .ok()
+        .and_then(|wins| wins.into_iter().find(|w| w.active));
+    let prev_win_hwnd = windows::current_foreground_hwnd();
+    LaunchFocusGuard {
+        prev_active_window,
+        prev_win_hwnd,
     }
-    let _ = (backend, window_handle);
-    None
+}
+
+pub(crate) fn isolate_and_restore_after_launch(
+    guard: &LaunchFocusGuard,
+    new_handle: Option<&str>,
+) -> Option<String> {
+    let backend = display_backend();
+    match backend {
+        DisplayBackend::Windows => {
+            windows::isolate_launched_window(guard.prev_win_hwnd, new_handle);
+            invalidate_window_cache();
+            None
+        }
+        DisplayBackend::MacOs => {
+            if let Some(ref prev_win) = guard.prev_active_window {
+                invalidate_window_cache();
+                if let Ok(wins) = list_windows() {
+                    if wins
+                        .first()
+                        .is_some_and(|front| front.handle != prev_win.handle)
+                    {
+                        let _ = macos::focus_window(prev_win);
+                        invalidate_window_cache();
+                    }
+                }
+            }
+            None
+        }
+        DisplayBackend::Headless => None,
+        _ => {
+            let prev_h = guard.prev_active_window.as_ref().map(|w| w.handle.as_str());
+            match new_handle.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(h) => linux::move_window_to_empty_desktop_silent(backend, h, prev_h),
+                None => {
+                    linux::restore_active_window_linux(backend, prev_h);
+                    None
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn spawn_gui_background(
+    program: &str,
+    args: &[String],
+    stderr_file: Option<&Path>,
+) -> std::io::Result<u32> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::spawn_no_activate(program, args, stderr_file)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if cfg!(target_os = "linux") {
+            linux::arm_kde_pre_spawn_catcher();
+        }
+        let stderr_cfg = match stderr_file {
+            Some(p) => std::fs::File::create(p)
+                .map(Stdio::from)
+                .unwrap_or_else(|_| Stdio::null()),
+            None => Stdio::null(),
+        };
+        let mut cmd = command_with_desktop_env(program);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(stderr_cfg);
+        if stderr_file.is_some() {
+            // Keep Chrome's SingletonSocket well below Unix's 108-byte sun_path limit.
+            cmd.env("TMPDIR", "/tmp");
+        }
+        let mut child = cmd.spawn()?;
+        let pid = child.id();
+        let _ = std::thread::Builder::new()
+            .name("cu-gui-reap".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+        Ok(pid)
+    }
+}
+
+pub(crate) fn pids_for_launched_process(root_pid: u32, cmdline_needle: Option<&str>) -> Vec<u32> {
+    if cfg!(target_os = "windows") {
+        return windows::descendant_pids(root_pid);
+    }
+    if cfg!(target_os = "linux") {
+        return linux::descendant_and_matching_pids(root_pid, cmdline_needle);
+    }
+    let mut set = vec![root_pid];
+    if root_pid > 0 {
+        if let Ok(out) = run_cmd("ps", &["-axo", "pid=,ppid="]) {
+            let mut pairs = Vec::new();
+            for line in out.lines() {
+                let mut parts = line.split_whitespace();
+                if let (Some(p), Some(pp)) = (
+                    parts.next().and_then(|s| s.parse::<u32>().ok()),
+                    parts.next().and_then(|s| s.parse::<u32>().ok()),
+                ) {
+                    pairs.push((p, pp));
+                }
+            }
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for &(p, pp) in &pairs {
+                    if p > 0 && set.contains(&pp) && !set.contains(&p) {
+                        set.push(p);
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    set
 }
 
 /// Focus `window_handle` before raw foreground input when a handle is given and

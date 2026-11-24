@@ -235,6 +235,21 @@
    "default": true,
    "kind": "Bool"
   },
+  "computer_use.max_output_chars": {
+   "document": "tools/computer-use.md",
+   "default": 30000,
+   "kind": "Count(100,10000000)"
+  },
+  "computer_use.truncate_head_bytes": {
+   "document": "tools/computer-use.md",
+   "default": 1536,
+   "kind": "Count(100,1000000)"
+  },
+  "computer_use.truncate_tail_bytes": {
+   "document": "tools/computer-use.md",
+   "default": 1536,
+   "kind": "Count(100,1000000)"
+  },
   "tools.max_actions_per_response": {
    "document": "tools/orchestration.md",
    "default": 20,

@@ -320,9 +320,18 @@ fn e2e_option1_cross_platform_gui_and_browser_suite() {
     println!("status summary: {summary}");
     assert!(!detail["os"].as_str().unwrap_or("").is_empty());
     assert!(!detail["backend"].as_str().unwrap_or("").is_empty());
+    assert_eq!(detail["vision_modality_enabled"], json!(true));
+    assert!(
+        !content.trim_start().starts_with('{'),
+        "status content must use compact human/model lines rather than verbose pretty JSON:\n{content}"
+    );
 
-    let (ok, summary, _content, apps_detail) = h.invoke(json!({ "operation": "list_apps" }));
+    let (ok, summary, list_content, apps_detail) = h.invoke(json!({ "operation": "list_apps" }));
     assert!(ok, "list_apps failed: {summary}");
+    assert!(
+        !list_content.trim_start().starts_with('{'),
+        "list_apps content must use compact 1-line-per-app format"
+    );
     let app_count = apps_detail["count"].as_u64().unwrap_or(0);
     println!("list_apps discovered {app_count} installed application(s)");
 
@@ -786,6 +795,51 @@ except Exception as gtk_err:
         );
         println!("Captured real window screenshot: {shot_w}x{shot_h} at {shot_path}");
 
+        // Human Anchor Window zero-focus-steal verification:
+        // Focus `RuneRealGuiFixture` as the human's active work window, then launch a
+        // visible Chrome CDP browser (`headless: false`) and verify the human's active
+        // window stays focused and its geometry is not split!
+        if cu::find_chrome_binary().is_some() {
+            let (ok_f, _, _, _) = h.invoke(json!({
+                "operation": "focus_window",
+                "window_handle": handle
+            }));
+            if ok_f {
+                std::thread::sleep(Duration::from_millis(180));
+                cu::invalidate_window_cache();
+                let anchor_before = cu::find_matching_window(Some(&handle));
+                if anchor_before.as_ref().is_some_and(|w| w.active) {
+                    let (ok_vis, sum_vis, cont_vis, det_vis) = h.invoke(json!({
+                        "operation": "launch_chrome",
+                        "chrome_profile": "rune-anchor-e2e",
+                        "url": "data:text/html,<title>AnchorCheck</title><h1>ZeroSteal</h1>",
+                        "headless": false
+                    }));
+                    assert!(
+                        ok_vis,
+                        "visible launch_chrome failed: {sum_vis} | {cont_vis}"
+                    );
+                    let vis_port = det_vis["debug_port"].as_u64().unwrap() as u16;
+                    std::thread::sleep(Duration::from_millis(200));
+                    cu::invalidate_window_cache();
+                    let anchor_after = cu::find_matching_window(Some(&handle))
+                        .expect("Human Anchor Window must remain present");
+                    let _ = cu::browser_close(Some(vis_port));
+                    assert!(
+                        anchor_after.active,
+                        "HUMAN ANCHOR FOCUS STEAL REGRESSION on {}: visible launch_chrome stole focus from `{}`!",
+                        backend.as_str(),
+                        anchor_after.title
+                    );
+                    println!(
+                        "Verified 0% focus steal on {}: Human Anchor Window `{}` stayed active!",
+                        backend.as_str(),
+                        anchor_after.title
+                    );
+                }
+            }
+        }
+
         if backend == cu::DisplayBackend::LinuxX11 {
             // Test real X11 foreground pixel click + type_text inside the captured window image coordinates!
             let entry_x = shot_w / 2;
@@ -1003,7 +1057,74 @@ $form.Add_Shown({{
     let dims = cu::png_dimensions(std::path::Path::new(shot_path))
         .expect("Windows PrintWindow PNG must have valid IHDR dimensions");
     assert!(dims.0 >= 200 && dims.1 >= 120);
-    println!("=== WINDOWS REAL WINFORMS + UIA E2E PASSED 100% ===");
+
+    // 4. Human Anchor Window zero-focus-steal check (`SW_SHOWNOACTIVATE`):
+    // Focus `RuneRealGuiFixture` as the human's active window, then launch `notepad.exe`
+    // via `launch_app` and verify `RuneRealGuiFixture` NEVER loses foreground focus!
+    let (ok_foc, _, _, _) = h.invoke(json!({
+        "operation": "focus_window",
+        "window_handle": handle
+    }));
+    assert!(ok_foc);
+    std::thread::sleep(Duration::from_millis(150));
+    cu::invalidate_window_cache();
+    if cu::find_matching_window(Some(&handle)).is_some_and(|w| w.active) {
+        let (ok_np, sum_np, cont_np, det_np) = h.invoke(json!({
+            "operation": "launch_app",
+            "app": "notepad.exe"
+        }));
+        assert!(
+            ok_np,
+            "Windows launch_app notepad.exe failed: {sum_np} | {cont_np}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        cu::invalidate_window_cache();
+        let anchor_now = cu::find_matching_window(Some(&handle))
+            .expect("Windows Human Anchor Window must exist");
+        if let Some(np_pid) = det_np["pid"].as_u64() {
+            let _ = ProcessCommand::new("taskkill")
+                .args(["/F", "/T", "/PID", &np_pid.to_string()])
+                .status();
+        }
+        assert!(
+            anchor_now.active,
+            "WINDOWS FOCUS STEAL REGRESSION: `launch_app` stole foreground focus from Human Anchor Window!"
+        );
+        println!("Verified Windows SW_SHOWNOACTIVATE 0% focus steal on Human Anchor Window!");
+    }
+
+    // 5. Native Win32 `SendInput` foreground pixel click + Unicode typing batch
+    let shot_w = shot_detail["width"].as_u64().unwrap_or(dims.0 as u64) as i32;
+    let entry_x = shot_w / 2;
+    let entry_y = 44;
+    let btn_x = shot_w / 2;
+    let btn_y = 100;
+    let (ok_fg, sum_fg, cont_fg, _) = h.invoke(json!({
+        "operation": "batch",
+        "window_handle": handle,
+        "actions": [
+            { "operation": "click", "x": entry_x, "y": entry_y },
+            { "operation": "key_press", "key": "ctrl+a" },
+            { "operation": "key_press", "key": "BackSpace" },
+            { "operation": "type_text", "text": "WinSendInputFFI" },
+            { "operation": "click", "x": btn_x, "y": btn_y }
+        ]
+    }));
+    assert!(
+        ok_fg,
+        "Windows native SendInput batch failed: {sum_fg} | {cont_fg}"
+    );
+    std::thread::sleep(Duration::from_millis(180));
+    let state_fg = std::fs::read_to_string(&state_file)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    println!("Windows GUI state after native SendInput FFI batch: {state_fg}");
+    assert!(
+        state_fg.starts_with("APPLIED:WinSendInputFFI:CLICKS:"),
+        "Windows native SendInput FFI must type and click into real WinForms app (got {state_fg})"
+    );
+    println!("=== WINDOWS REAL WINFORMS + UIA + NATIVE SENDINPUT E2E PASSED 100% ===");
 }
 
 fn run_macos_native_gui_e2e(h: &mut CuHarness) {

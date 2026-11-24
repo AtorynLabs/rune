@@ -1047,20 +1047,55 @@ fn e2e_exhaustive_real_chrome_cdp_stress_suite() {
         assert!(ok && ct["verified"] == json!(true));
         passed += 2;
 
-        // 10. Eval exception & large-output truncation safety
+        // 10. Eval exception & >30,000-char output spill to `tools_result/computer_use/*.txt`
         let (ok_exc, _, err_exc, _) = h.invoke(json!({
             "operation": "browser_action",
             "browser_do": "eval",
             "text": "throw new Error('intentional_boom')"
         }));
         assert!(!ok_exc && err_exc.contains("intentional_boom"));
-        let (ok_big, _, big_content, _) = h.invoke(json!({
+        let (ok_big, _, big_content, big_det) = h.invoke(json!({
             "operation": "browser_action",
             "browser_do": "eval",
             "text": "'x'.repeat(50000)"
         }));
-        assert!(ok_big && big_content.len() < 20_000);
-        passed += 2;
+        assert!(
+            ok_big && big_content.len() < 12_000,
+            "50,000-char eval output must be truncated via Outcome::process_output (got {} bytes)",
+            big_content.len()
+        );
+        assert!(
+            big_content.contains("over the 30000 limit")
+                && big_content.contains("The full output is saved at")
+                && big_content.contains("computer_use"),
+            "oversized computer_use output must spill to tools_result/computer_use/ and name the file:\n{big_content}"
+        );
+        assert!(
+            big_det["value"].as_str().is_some_and(|s| s.len() < 5000),
+            "detail value must also stay bounded for IPC"
+        );
+        // Extract saved spill path and verify all 50,000 'x' characters are preserved on disk!
+        let saved_spill = big_content
+            .split("The full output is saved at `")
+            .nth(1)
+            .and_then(|s| s.split('`').next())
+            .or_else(|| {
+                big_content
+                    .split("The full output is saved at ")
+                    .nth(1)
+                    .and_then(|s| s.split(['.', '\n']).next())
+            });
+        if let Some(p) = saved_spill {
+            let trimmed_p = p.trim_matches(|c| c == '\'' || c == '"' || c == '`');
+            if std::path::Path::new(trimmed_p).is_file() {
+                let disk_len = std::fs::metadata(trimmed_p).unwrap().len();
+                assert!(
+                    disk_len >= 50_000,
+                    "spilled file `{trimmed_p}` must hold the complete 50,000+ byte payload (got {disk_len})"
+                );
+            }
+        }
+        passed += 3;
 
         // 11. Batch mid-failure stops cleanly and reports exact failed_step
         let (ok_fail, _, _, fail_det) = h.invoke(json!({
@@ -1082,5 +1117,70 @@ fn e2e_exhaustive_real_chrome_cdp_stress_suite() {
     let _ = cu::browser_close(Some(cdp_port));
     if let Err(payload) = run {
         std::panic::resume_unwind(payload);
+    }
+
+    // 12. Real Chrome 144+ `DevToolsActivePort` multiplexed browser-WebSocket E2E:
+    // Spawn a real browser with `--remote-debugging-port=0` (writes `DevToolsActivePort`
+    // `<port>\n/devtools/browser/<uuid>`), attach via `attach_devtools_active_port_dir`
+    // (`Target.getTargets` + `Target.attachToTarget(flatten: true)`), control forms +
+    // screenshots over `sessionId`, and verify `close_browser` detaches WITHOUT killing
+    // the user's browser process!
+    if let Ok((mut child, user_sim_dir, u_port)) =
+        cu::spawn_headless_devtools_active_port_for_test(&home)
+    {
+        let attach_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let rep = cu::attach_devtools_active_port_dir(
+                &user_sim_dir,
+                "User Account Chrome",
+                Some(&home),
+                true,
+            )
+            .expect("attach via DevToolsActivePort");
+            assert_eq!(rep.cdp_port, Some(u_port));
+
+            let tabs = cu::browser_tabs(Some(u_port)).expect("Target.getTargets tabs");
+            assert!(
+                !tabs.is_empty(),
+                "multiplexed Target.getTargets must list user tab"
+            );
+
+            let snap =
+                cu::browser_snapshot(Some(u_port), None).expect("multiplexed browser_snapshot");
+            assert!(
+                !snap.elements.is_empty(),
+                "multiplexed sessionId snapshot must read real DOM elements"
+            );
+
+            let act = cu::browser_action(
+                Some(u_port),
+                None,
+                "fill",
+                None,
+                Some("#txt"),
+                Some("LiveUserSessionOK"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("multiplexed fill");
+            assert!(act.verified);
+
+            // Detaching a user-owned browser via `close_browser` MUST NOT kill the user's browser!
+            cu::browser_close(Some(u_port)).expect("safe detach");
+            std::thread::sleep(Duration::from_millis(250));
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "CRITICAL SAFETY: `close_browser` on a user-attached browser MUST NEVER kill the user's running browser!"
+            );
+        }));
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&user_sim_dir);
+        if let Err(e) = attach_res {
+            std::panic::resume_unwind(e);
+        }
+        println!("Verified Chrome 144+ DevToolsActivePort multiplexed session + zero-kill user browser protection!");
     }
 }

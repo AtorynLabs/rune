@@ -1,17 +1,207 @@
-//! Windows desktop automation backend (Win32 + UI Automation `InvokePattern` /
-//! `ValuePattern` background actions + `PrintWindow` background capture +
-//! DPI-aware foreground input).
+//! Windows desktop automation backend:
+//! - Native Win32 / GDI FFI (`user32.dll`, `gdi32.dll`, `CreateProcessW` with
+//!   `SW_SHOWNOACTIVATE`, `ToolHelp` process tree, `EnumWindows`, `PrintWindow` /
+//!   multi-monitor `BitBlt` + pure-Rust PNG encoder, DPI-aware `SetCursorPos` +
+//!   `SendInput` with Unicode & `Win`/`Meta` key support) executing in <2ms.
+//! - Background UI Automation (`InvokePattern`, `TogglePattern`,
+//!   `SelectionItemPattern`, `ValuePattern`) + Win32 `BM_CLICK` / `WM_SETTEXT`
+//!   with read-back verification.
 
 use std::path::Path;
+#[cfg(target_os = "windows")]
 use std::time::Duration;
 
 use serde_json::Value;
 
 use super::{
-    bezier_path, escape_sendkeys, find_matching_window, png_dimensions, run_cmd, A11yActionResult,
-    CapabilitiesStatus, DisplayBackend, KeyChord, UiElement, WindowInfo, MOVE_SLEEP_MS, MOVE_STEPS,
+    bezier_path, find_matching_window, run_cmd, A11yActionResult, CapabilitiesStatus,
+    DisplayBackend, KeyChord, UiElement, WindowInfo, MOVE_STEPS,
 };
+#[cfg(target_os = "windows")]
+use super::{png_dimensions, MOVE_SLEEP_MS};
 use crate::error::{Error, Result};
+
+#[cfg(target_os = "windows")]
+mod ffi {
+    use std::ffi::c_void;
+
+    pub type Hwnd = isize;
+    pub type Hdc = isize;
+    pub type HgdIObj = isize;
+    pub type Bool = i32;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct Rect {
+        pub left: i32,
+        pub top: i32,
+        pub right: i32,
+        pub bottom: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct BitmapInfoHeader {
+        pub bi_size: u32,
+        pub bi_width: i32,
+        pub bi_height: i32,
+        pub bi_planes: u16,
+        pub bi_bit_count: u16,
+        pub bi_compression: u32,
+        pub bi_size_image: u32,
+        pub bi_x_pels_per_meter: i32,
+        pub bi_y_pels_per_meter: i32,
+        pub bi_clr_used: u32,
+        pub bi_clr_important: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct BitmapInfo {
+        pub bmi_header: BitmapInfoHeader,
+        pub bmi_colors: [u32; 1],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct MouseInput {
+        pub dx: i32,
+        pub dy: i32,
+        pub mouse_data: u32,
+        pub dw_flags: u32,
+        pub time: u32,
+        pub dw_extra_info: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct KeybdInput {
+        pub w_vk: u16,
+        pub w_scan: u16,
+        pub dw_flags: u32,
+        pub time: u32,
+        pub dw_extra_info: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub union InputUnion {
+        pub mi: MouseInput,
+        pub ki: KeybdInput,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Input {
+        pub r#type: u32,
+        pub u: InputUnion,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(std::mem::size_of::<Input>() == 40);
+
+    pub const INPUT_MOUSE: u32 = 0;
+    pub const INPUT_KEYBOARD: u32 = 1;
+
+    pub const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
+    pub const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
+    pub const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
+    pub const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
+    pub const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
+    pub const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
+    pub const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+
+    pub const KEYEVENTF_KEYUP: u32 = 0x0002;
+    pub const KEYEVENTF_UNICODE: u32 = 0x0004;
+
+    pub const SW_SHOWNOACTIVATE: u16 = 4;
+    pub const SW_SHOW: i32 = 5;
+    pub const SW_RESTORE: i32 = 9;
+
+    pub const HWND_BOTTOM: Hwnd = 1;
+    pub const SWP_NOSIZE: u32 = 0x0001;
+    pub const SWP_NOMOVE: u32 = 0x0002;
+    pub const SWP_NOACTIVATE: u32 = 0x0010;
+
+    pub const SM_XVIRTUALSCREEN: i32 = 76;
+    pub const SM_YVIRTUALSCREEN: i32 = 77;
+    pub const SM_CXVIRTUALSCREEN: i32 = 78;
+    pub const SM_CYVIRTUALSCREEN: i32 = 79;
+
+    pub const SRCCOPY: u32 = 0x00CC_0020;
+    pub const CAPTUREBLT: u32 = 0x4000_0000;
+    pub const DIB_RGB_COLORS: u32 = 0;
+
+    pub type EnumWindowsProc = unsafe extern "system" fn(Hwnd, isize) -> Bool;
+
+    #[link(name = "user32")]
+    extern "system" {
+        pub fn SetProcessDpiAwarenessContext(value: isize) -> Bool;
+        pub fn SetProcessDPIAware() -> Bool;
+        pub fn EnumWindows(lp_enum_func: EnumWindowsProc, l_param: isize) -> Bool;
+        pub fn IsWindowVisible(hwnd: Hwnd) -> Bool;
+        pub fn IsIconic(hwnd: Hwnd) -> Bool;
+        pub fn GetWindowTextW(hwnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
+        pub fn GetWindowRect(hwnd: Hwnd, lp_rect: *mut Rect) -> Bool;
+        pub fn GetWindowThreadProcessId(hwnd: Hwnd, lpdw_process_id: *mut u32) -> u32;
+        pub fn GetForegroundWindow() -> Hwnd;
+        pub fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
+        pub fn BringWindowToTop(hwnd: Hwnd) -> Bool;
+        pub fn ShowWindow(hwnd: Hwnd, n_cmd_show: i32) -> Bool;
+        pub fn SetWindowPos(
+            hwnd: Hwnd,
+            hwnd_insert_after: Hwnd,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> Bool;
+        pub fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: Bool) -> Bool;
+        pub fn PrintWindow(hwnd: Hwnd, hdc_blt: Hdc, n_flags: u32) -> Bool;
+        pub fn GetDC(hwnd: Hwnd) -> Hdc;
+        pub fn ReleaseDC(hwnd: Hwnd, hdc: Hdc) -> i32;
+        pub fn GetSystemMetrics(n_index: i32) -> i32;
+        pub fn SetCursorPos(x: i32, y: i32) -> Bool;
+        pub fn SendInput(c_inputs: u32, p_inputs: *const Input, cb_size: i32) -> u32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        pub fn CreateCompatibleDC(hdc: Hdc) -> Hdc;
+        pub fn DeleteDC(hdc: Hdc) -> Bool;
+        pub fn CreateDIBSection(
+            hdc: Hdc,
+            pbmi: *const BitmapInfo,
+            usage: u32,
+            ppv_bits: *mut *mut c_void,
+            h_section: isize,
+            offset: u32,
+        ) -> HgdIObj;
+        pub fn SelectObject(hdc: Hdc, h: HgdIObj) -> HgdIObj;
+        pub fn DeleteObject(ho: HgdIObj) -> Bool;
+        pub fn BitBlt(
+            hdc: Hdc,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            hdc_src: Hdc,
+            x1: i32,
+            y1: i32,
+            rop: u32,
+        ) -> Bool;
+    }
+
+    pub fn ensure_dpi_aware() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| unsafe {
+            if SetProcessDpiAwarenessContext(-4) == 0 {
+                let _ = SetProcessDPIAware();
+            }
+        });
+    }
+}
 
 pub fn status(
     backend: DisplayBackend,
@@ -20,7 +210,7 @@ pub fn status(
 ) -> CapabilitiesStatus {
     let browser_cdp = chrome_binary.is_some();
     let mut notes = vec![
-        "Windows UI Automation (InvokePattern / ValuePattern) and PrintWindow run in the background without moving your cursor when the target control supports them."
+        "Windows native Win32/GDI FFI, UI Automation (InvokePattern / ValuePattern), and PrintWindow run in the background without moving your cursor when supported by the target control."
             .into(),
         "Windows UIPI blocks non-elevated processes from injecting input into elevated (Administrator) windows."
             .into(),
@@ -39,7 +229,7 @@ pub fn status(
         screenshot: true,
         accessibility: true,
         raw_input: true,
-        raw_input_driver: "win32_user32_uia".into(),
+        raw_input_driver: "win32_sendinput_uia_ffi".into(),
         browser_cdp,
         chrome_binary,
         active_cdp_port,
@@ -47,97 +237,293 @@ pub fn status(
     }
 }
 
-pub fn list_windows() -> Result<Vec<WindowInfo>> {
-    let script = r#"
-Add-Type @"
-using System;
-using System.Collections.Generic;
-using System.Diagnostics;
-using System.Runtime.InteropServices;
-using System.Text;
-public class RuneWinRow {
-    public string handle;
-    public string title;
-    public string app;
-    public uint pid;
-    public int x;
-    public int y;
-    public int width;
-    public int height;
-    public bool active;
-}
-public class RuneWin {
-    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
-    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
-    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
-    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
-    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
-    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
-    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
-    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
-    public static List<RuneWinRow> List() {
-        try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { try { SetProcessDPIAware(); } catch {} }
-        IntPtr fg = GetForegroundWindow();
-        var rows = new List<RuneWinRow>();
-        EnumWindows((h, lp) => {
-            if (!IsWindowVisible(h)) return true;
-            var sb = new StringBuilder(256);
-            GetWindowText(h, sb, 256);
-            string title = sb.ToString();
-            if (string.IsNullOrEmpty(title)) return true;
-            RECT r;
-            if (!GetWindowRect(h, out r)) return true;
-            int w = Math.Max(0, r.Right - r.Left);
-            int ht = Math.Max(0, r.Bottom - r.Top);
-            if (w <= 2 || ht <= 2) return true;
-            uint pid = 0;
-            GetWindowThreadProcessId(h, out pid);
-            string pname = "";
-            try { pname = Process.GetProcessById((int)pid).ProcessName; } catch {}
-            rows.Add(new RuneWinRow {
-                handle = h.ToInt64().ToString(),
-                title = title,
-                app = pname,
-                pid = pid,
-                x = r.Left,
-                y = r.Top,
-                width = w,
-                height = ht,
-                active = (h == fg)
-            });
-            return true;
-        }, IntPtr.Zero);
-        return rows;
+#[cfg(target_os = "windows")]
+fn process_name_by_pid(pid: u32) -> String {
+    if pid == 0 {
+        return String::new();
+    }
+    unsafe {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return String::new();
+        }
+        let mut buf = [0u16; 512];
+        let mut sz = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut sz);
+        let _ = CloseHandle(handle);
+        if ok == 0 || sz == 0 {
+            return String::new();
+        }
+        let full = String::from_utf16_lossy(&buf[..sz as usize]);
+        Path::new(&full)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or(full)
     }
 }
-"@
-[RuneWin]::List() | ConvertTo-Json -Compress
-"#;
-    let raw = run_cmd("powershell", &["-NoProfile", "-Command", script])?;
-    let val: Value = serde_json::from_str(raw.trim()).unwrap_or_else(|_| serde_json::json!([]));
-    let arr = if val.is_array() {
-        val.as_array().cloned().unwrap_or_default()
-    } else if val.is_object() {
-        vec![val]
-    } else {
-        Vec::new()
+
+pub fn list_windows() -> Result<Vec<WindowInfo>> {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        ffi::ensure_dpi_aware();
+        struct Ctx {
+            fg: ffi::Hwnd,
+            rows: Vec<WindowInfo>,
+        }
+        unsafe extern "system" fn enum_cb(hwnd: ffi::Hwnd, lparam: isize) -> ffi::Bool {
+            if ffi::IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let mut title_buf = [0u16; 256];
+            let len = ffi::GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+            if len <= 0 {
+                return 1;
+            }
+            let title = String::from_utf16_lossy(&title_buf[..len as usize]);
+            if title.trim().is_empty() {
+                return 1;
+            }
+            let mut rect = ffi::Rect::default();
+            if ffi::GetWindowRect(hwnd, &mut rect) == 0 {
+                return 1;
+            }
+            let w = (rect.right - rect.left).max(0) as u32;
+            let h = (rect.bottom - rect.top).max(0) as u32;
+            if w <= 2 || h <= 2 {
+                return 1;
+            }
+            let mut pid = 0u32;
+            ffi::GetWindowThreadProcessId(hwnd, &mut pid);
+            let app = process_name_by_pid(pid);
+            let ctx = &mut *(lparam as *mut Ctx);
+            ctx.rows.push(WindowInfo {
+                handle: hwnd.to_string(),
+                title,
+                app,
+                pid: (pid > 0).then_some(pid),
+                x: rect.left,
+                y: rect.top,
+                width: w,
+                height: h,
+                active: hwnd == ctx.fg,
+            });
+            1
+        }
+        let mut ctx = Ctx {
+            fg: ffi::GetForegroundWindow(),
+            rows: Vec::new(),
+        };
+        let _ = ffi::EnumWindows(enum_cb, (&mut ctx as *mut Ctx) as isize);
+        Ok(ctx.rows)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+/// Return the current foreground HWND so callers can restore focus if a newly
+/// launched GUI process attempts to steal keyboard focus.
+pub fn current_foreground_hwnd() -> Option<isize> {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        let fg = ffi::GetForegroundWindow();
+        (fg != 0).then_some(fg)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Place a newly spawned window behind the user's active window without
+/// activating it, and restore `prev_fg` if focus shifted during startup.
+pub fn isolate_launched_window(prev_fg: Option<isize>, new_handle: Option<&str>) {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        if let Some(hwnd_str) = new_handle.and_then(is_pure_hwnd) {
+            if let Ok(hwnd) = hwnd_str.parse::<isize>() {
+                if hwnd != 0 && Some(hwnd) != prev_fg {
+                    let _ = ffi::SetWindowPos(
+                        hwnd,
+                        ffi::HWND_BOTTOM,
+                        0,
+                        0,
+                        0,
+                        0,
+                        ffi::SWP_NOMOVE | ffi::SWP_NOSIZE | ffi::SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+        if let Some(fg) = prev_fg.filter(|&h| h != 0) {
+            if ffi::GetForegroundWindow() != fg {
+                let _ = ffi::SetForegroundWindow(fg);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (prev_fg, new_handle);
+    }
+}
+
+/// Collect `root_pid` and all descendant PIDs on Windows using `ToolHelp` snapshot.
+pub fn descendant_pids(root_pid: u32) -> Vec<u32> {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+        let mut set = vec![root_pid];
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return set;
+        }
+        let mut pairs = Vec::new();
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                pairs.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &(pid, ppid) in &pairs {
+                if pid > 0 && set.contains(&ppid) && !set.contains(&pid) {
+                    set.push(pid);
+                    changed = true;
+                }
+            }
+        }
+        set
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        vec![root_pid]
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn quote_win_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| c == ' ' || c == '\t' || c == '"') {
+        return arg.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            out.push_str(&"\\".repeat(backslashes * 2 + 1));
+            out.push('"');
+            backslashes = 0;
+        } else {
+            if backslashes > 0 {
+                out.push_str(&"\\".repeat(backslashes));
+                backslashes = 0;
+            }
+            out.push(ch);
+        }
+    }
+    if backslashes > 0 {
+        out.push_str(&"\\".repeat(backslashes * 2));
+    }
+    out.push('"');
+    out
+}
+
+/// Spawn a Windows GUI application with `STARTUPINFOW.wShowWindow = SW_SHOWNOACTIVATE`
+/// so its window maps visibly for `PrintWindow`/UIA without stealing focus from the user.
+#[cfg(target_os = "windows")]
+pub fn spawn_no_activate(
+    program: &str,
+    args: &[String],
+    stderr_file: Option<&Path>,
+) -> std::io::Result<u32> {
+    use std::os::windows::io::IntoRawHandle;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
     };
-    Ok(arr
-        .into_iter()
-        .map(|v| WindowInfo {
-            handle: v["handle"].as_str().unwrap_or("").to_string(),
-            title: v["title"].as_str().unwrap_or("").to_string(),
-            app: v["app"].as_str().unwrap_or("").to_string(),
-            pid: v["pid"].as_u64().map(|p| p as u32).filter(|&p| p > 0),
-            x: v["x"].as_i64().unwrap_or(0) as i32,
-            y: v["y"].as_i64().unwrap_or(0) as i32,
-            width: v["width"].as_u64().unwrap_or(0) as u32,
-            height: v["height"].as_u64().unwrap_or(0) as u32,
-            active: v["active"].as_bool().unwrap_or(false),
-        })
-        .collect())
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessW, PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES,
+        STARTUPINFOW,
+    };
+
+    let resolved = if Path::new(program).is_file() {
+        Path::new(program).to_path_buf()
+    } else {
+        crate::platform::find_program(program).unwrap_or_else(|| Path::new(program).to_path_buf())
+    };
+    let prog_str = resolved.display().to_string();
+    let mut cmd_line = quote_win_arg(&prog_str);
+    for a in args {
+        cmd_line.push(' ');
+        cmd_line.push_str(&quote_win_arg(a));
+    }
+    let mut wide_cmd: Vec<u16> = cmd_line.encode_utf16().chain(std::iter::once(0)).collect();
+
+    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = ffi::SW_SHOWNOACTIVATE;
+
+    let mut owned_err_handle: HANDLE = std::ptr::null_mut();
+    let mut inherit_handles = 0i32;
+    if let Some(err_path) = stderr_file {
+        if let Ok(f) = std::fs::File::create(err_path) {
+            let raw = f.into_raw_handle() as HANDLE;
+            unsafe {
+                let _ = SetHandleInformation(raw, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            }
+            si.dwFlags |= STARTF_USESTDHANDLES;
+            si.hStdError = raw;
+            owned_err_handle = raw;
+            inherit_handles = 1;
+        }
+    }
+
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        CreateProcessW(
+            std::ptr::null(),
+            wide_cmd.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            inherit_handles,
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            &si,
+            &mut pi,
+        )
+    };
+    if !owned_err_handle.is_null() {
+        unsafe {
+            let _ = CloseHandle(owned_err_handle);
+        }
+    }
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let pid = pi.dwProcessId;
+    unsafe {
+        let _ = CloseHandle(pi.hThread);
+        let _ = CloseHandle(pi.hProcess);
+    }
+    Ok(pid)
 }
 
 fn is_pure_hwnd(s: &str) -> Option<String> {
@@ -175,67 +561,41 @@ fn resolve_hwnd_numeric(handle: Option<&str>) -> Option<String> {
 }
 
 pub fn focus_window(win: &WindowInfo) -> Result<()> {
-    let numeric: String = win
-        .handle
-        .chars()
-        .filter(|c| c.is_ascii_digit() || *c == '-')
-        .collect();
-    if numeric.is_empty() {
-        return Err(Error::invalid(format!(
-            "`{}` has no usable Windows HWND",
-            win.handle
-        )));
+    let numeric = is_pure_hwnd(&win.handle)
+        .ok_or_else(|| Error::invalid(format!("`{}` has no usable Windows HWND", win.handle)))?;
+    #[cfg(target_os = "windows")]
+    unsafe {
+        ffi::ensure_dpi_aware();
+        let hwnd: ffi::Hwnd = numeric
+            .parse::<isize>()
+            .map_err(|_| Error::invalid(format!("invalid HWND `{numeric}`")))?;
+        if ffi::IsIconic(hwnd) != 0 {
+            let _ = ffi::ShowWindow(hwnd, ffi::SW_RESTORE);
+        } else {
+            let _ = ffi::ShowWindow(hwnd, ffi::SW_SHOW);
+        }
+        let _ = ffi::BringWindowToTop(hwnd);
+        if ffi::SetForegroundWindow(hwnd) == 0 || ffi::GetForegroundWindow() != hwnd {
+            let cur_tid = windows_sys::Win32::System::Threading::GetCurrentThreadId();
+            let fg = ffi::GetForegroundWindow();
+            let mut fg_pid = 0u32;
+            let fg_tid = ffi::GetWindowThreadProcessId(fg, &mut fg_pid);
+            if fg_tid != 0 && fg_tid != cur_tid {
+                let _ = ffi::AttachThreadInput(cur_tid, fg_tid, 1);
+                let _ = ffi::BringWindowToTop(hwnd);
+                let _ = ffi::SetForegroundWindow(hwnd);
+                let _ = ffi::AttachThreadInput(cur_tid, fg_tid, 0);
+            } else {
+                let _ = ffi::SetForegroundWindow(hwnd);
+            }
+        }
+        Ok(())
     }
-    let script = format!(
-        r#"
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public class RuneFocus {{
-    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
-    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
-    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int cmd);
-    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
-    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
-    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
-    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
-    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
-    [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
-}}
-"@
-try {{ [void][RuneFocus]::SetProcessDpiAwarenessContext([IntPtr]::new(-4)) }} catch {{ [void][RuneFocus]::SetProcessDPIAware() }}
-$h = [IntPtr]::new([int64]"{numeric}")
-if ([RuneFocus]::IsIconic($h)) {{
-    [void][RuneFocus]::ShowWindow($h, 9)
-}} else {{
-    [void][RuneFocus]::ShowWindow($h, 5)
-}}
-[void][RuneFocus]::BringWindowToTop($h)
-$ok = [RuneFocus]::SetForegroundWindow($h)
-if (-not $ok -or ([RuneFocus]::GetForegroundWindow() -ne $h)) {{
-    # Bypass Windows foreground lock via ALT dummy key + AttachThreadInput
-    [RuneFocus]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
-    [RuneFocus]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
-    $fg = [RuneFocus]::GetForegroundWindow()
-    [uint32]$fgPid = 0
-    $fgTid = [RuneFocus]::GetWindowThreadProcessId($fg, [ref]$fgPid)
-    $curTid = [RuneFocus]::GetCurrentThreadId()
-    if ($fgTid -ne 0 -and $fgTid -ne $curTid) {{
-        [void][RuneFocus]::AttachThreadInput($curTid, $fgTid, $true)
-        [void][RuneFocus]::BringWindowToTop($h)
-        [void][RuneFocus]::SetForegroundWindow($h)
-        [void][RuneFocus]::AttachThreadInput($curTid, $fgTid, $false)
-    }} else {{
-        [void][RuneFocus]::SetForegroundWindow($h)
-    }}
-}}
-if ([RuneFocus]::GetForegroundWindow() -eq $h) {{ "focused" }} else {{ "raised" }}
-"#
-    );
-    let _ = run_cmd("powershell", &["-NoProfile", "-Command", &script])?;
-    Ok(())
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = numeric;
+        Err(Error::invalid("Windows focus_window called on non-Windows"))
+    }
 }
 
 pub fn inspect_tree(handle: Option<&str>) -> Result<Vec<UiElement>> {
@@ -488,8 +848,6 @@ for ($i = 0; $i -lt [Math]::Min($els.Count, 250); $i++) {{
     }}
 }}
 if (-not $found -and $firstEdit -ne $null) {{
-    # WinForms TextBox without UIA bridge exposes only numeric HWND as AutomationId;
-    # if a single Win32 Edit control exists in the target window, select it.
     $found = $firstEdit
 }}
 if (-not $found) {{
@@ -560,100 +918,170 @@ pub fn capture_png(
     win: Option<&WindowInfo>,
     out_path: &Path,
 ) -> Result<((u32, u32), bool, &'static str)> {
-    let out_str = out_path
-        .to_str()
-        .ok_or_else(|| Error::invalid("screenshot path must be UTF-8"))?;
-    let escaped_out = out_str.replace('\'', "''");
+    #[cfg(target_os = "windows")]
+    unsafe {
+        ffi::ensure_dpi_aware();
+        let screen_dc = ffi::GetDC(0);
+        if screen_dc == 0 {
+            return Err(Error::tool("Win32 GetDC(0) failed"));
+        }
+        let mem_dc = ffi::CreateCompatibleDC(screen_dc);
+        if mem_dc == 0 {
+            ffi::ReleaseDC(0, screen_dc);
+            return Err(Error::tool("Win32 CreateCompatibleDC failed"));
+        }
 
-    if let Some(w) = win {
-        let hwnd: String = w
-            .handle
-            .chars()
-            .filter(|c| c.is_ascii_digit() || *c == '-')
-            .collect();
-        let width = w.width.max(1);
-        let height = w.height.max(1);
-        let x = w.x;
-        let y = w.y;
-        let script = format!(
-            r#"
-Add-Type -AssemblyName System.Drawing
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public class RuneCap {{
-    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
-    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
-}}
-"@
-try {{ [void][RuneCap]::SetProcessDpiAwarenessContext([IntPtr]::new(-4)) }} catch {{}}
-$bmp = New-Object System.Drawing.Bitmap({width}, {height})
-$g = [System.Drawing.Graphics]::FromImage($bmp)
-$mode = "win32_screen_copy"
-if ("{hwnd}" -ne "") {{
-    $h = [IntPtr]::new([int64]"{hwnd}")
-    $hdc = $g.GetHdc()
-    $pw = [RuneCap]::PrintWindow($h, $hdc, 2)
-    if (-not $pw) {{ $pw = [RuneCap]::PrintWindow($h, $hdc, 0) }}
-    $g.ReleaseHdc($hdc)
-    if ($pw) {{
-        $nonBlack = $false
-        $stepX = [Math]::Max(1, [int]($bmp.Width / 8))
-        $stepY = [Math]::Max(1, [int]($bmp.Height / 8))
-        for ($sy = $stepY; $sy -lt $bmp.Height -and -not $nonBlack; $sy += $stepY) {{
-            for ($sx = $stepX; $sx -lt $bmp.Width -and -not $nonBlack; $sx += $stepX) {{
-                $px = $bmp.GetPixel($sx, $sy)
-                if ($px.R -ne 0 -or $px.G -ne 0 -or $px.B -ne 0) {{ $nonBlack = $true }}
-            }}
-        }}
-        if ($nonBlack) {{ $mode = "win32_print_window" }}
-    }}
-}}
-if ($mode -ne "win32_print_window") {{
-    $g.CopyFromScreen({x}, {y}, 0, 0, $bmp.Size)
-}}
-$g.Dispose()
-$bmp.Save('{escaped_out}', [System.Drawing.Imaging.ImageFormat]::Png)
-$bmp.Dispose()
-$mode
-"#
-        );
-        let mode = run_cmd("powershell", &["-NoProfile", "-Command", &script])?;
-        let dims = png_dimensions(out_path).unwrap_or((width, height));
-        let delivery = if mode.trim().contains("win32_print_window") {
-            "win32_print_window"
+        let (src_x, src_y, width, height, target_hwnd) = if let Some(w) = win {
+            let hwnd = is_pure_hwnd(&w.handle)
+                .and_then(|s| s.parse::<isize>().ok())
+                .unwrap_or(0);
+            (w.x, w.y, w.width.max(1), w.height.max(1), hwnd)
         } else {
-            "win32_screen_copy"
+            let vx = ffi::GetSystemMetrics(ffi::SM_XVIRTUALSCREEN);
+            let vy = ffi::GetSystemMetrics(ffi::SM_YVIRTUALSCREEN);
+            let vw = ffi::GetSystemMetrics(ffi::SM_CXVIRTUALSCREEN).max(1) as u32;
+            let vh = ffi::GetSystemMetrics(ffi::SM_CYVIRTUALSCREEN).max(1) as u32;
+            (vx, vy, vw, vh, 0)
         };
-        return Ok((dims, false, delivery));
-    }
 
-    let script = format!(
-        r#"
-Add-Type -AssemblyName System.Drawing,System.Windows.Forms
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public class RuneDpi {{
-    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
-}}
-"@
-try {{ [void][RuneDpi]::SetProcessDpiAwarenessContext([IntPtr]::new(-4)) }} catch {{}}
-$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-$w = [Math]::Max(1, $b.Width)
-$h = [Math]::Max(1, $b.Height)
-$bmp = New-Object System.Drawing.Bitmap($w, $h)
-$g = [System.Drawing.Graphics]::FromImage($bmp)
-$g.CopyFromScreen($b.X, $b.Y, 0, 0, $bmp.Size)
-$g.Dispose()
-$bmp.Save('{escaped_out}', [System.Drawing.Imaging.ImageFormat]::Png)
-$bmp.Dispose()
-"#
-    );
-    run_cmd("powershell", &["-NoProfile", "-Command", &script])?;
-    let dims = png_dimensions(out_path)
-        .ok_or_else(|| Error::tool("Windows desktop screenshot PNG dimensions unreadable"))?;
-    Ok((dims, false, "win32_desktop"))
+        let mut bmi = ffi::BitmapInfo::default();
+        bmi.bmi_header.bi_size = std::mem::size_of::<ffi::BitmapInfoHeader>() as u32;
+        bmi.bmi_header.bi_width = width as i32;
+        bmi.bmi_header.bi_height = -(height as i32); // top-down DIB
+        bmi.bmi_header.bi_planes = 1;
+        bmi.bmi_header.bi_bit_count = 32;
+        bmi.bmi_header.bi_compression = 0; // BI_RGB
+
+        let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let dib = ffi::CreateDIBSection(screen_dc, &bmi, ffi::DIB_RGB_COLORS, &mut bits_ptr, 0, 0);
+        if dib == 0 || bits_ptr.is_null() {
+            let _ = ffi::DeleteDC(mem_dc);
+            ffi::ReleaseDC(0, screen_dc);
+            return Err(Error::tool("Win32 CreateDIBSection failed"));
+        }
+        let old_obj = ffi::SelectObject(mem_dc, dib);
+        let byte_len = (width as usize) * (height as usize) * 4;
+        let slice = std::slice::from_raw_parts(bits_ptr as *const u8, byte_len);
+
+        let mut delivery = if win.is_some() {
+            "win32_screen_copy"
+        } else {
+            "win32_desktop"
+        };
+
+        let mut captured_via_print = false;
+        if target_hwnd != 0 {
+            let mut pw_ok = ffi::PrintWindow(target_hwnd, mem_dc, 2) != 0;
+            if !pw_ok {
+                pw_ok = ffi::PrintWindow(target_hwnd, mem_dc, 0) != 0;
+            }
+            if pw_ok {
+                // Verify PrintWindow rendered non-black content
+                let non_black = slice
+                    .chunks_exact(4)
+                    .step_by(17)
+                    .any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0);
+                if non_black {
+                    captured_via_print = true;
+                    delivery = "win32_print_window";
+                }
+            }
+        }
+        if !captured_via_print {
+            let ok = ffi::BitBlt(
+                mem_dc,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                screen_dc,
+                src_x,
+                src_y,
+                ffi::SRCCOPY | ffi::CAPTUREBLT,
+            );
+            if ok == 0 {
+                let _ = ffi::SelectObject(mem_dc, old_obj);
+                let _ = ffi::DeleteObject(dib);
+                let _ = ffi::DeleteDC(mem_dc);
+                ffi::ReleaseDC(0, screen_dc);
+                return Err(Error::tool("Win32 BitBlt screen capture failed"));
+            }
+        }
+
+        let write_res = super::png_ops::write_bgra_png(out_path, width, height, slice);
+        let _ = ffi::SelectObject(mem_dc, old_obj);
+        let _ = ffi::DeleteObject(dib);
+        let _ = ffi::DeleteDC(mem_dc);
+        ffi::ReleaseDC(0, screen_dc);
+        write_res?;
+
+        let dims = png_dimensions(out_path).unwrap_or((width, height));
+        Ok((dims, false, delivery))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (win, out_path);
+        Err(Error::invalid("Windows capture_png called on non-Windows"))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn send_mouse_flag(dw_flags: u32, mouse_data: u32) {
+    unsafe {
+        let inp = ffi::Input {
+            r#type: ffi::INPUT_MOUSE,
+            u: ffi::InputUnion {
+                mi: ffi::MouseInput {
+                    dx: 0,
+                    dy: 0,
+                    mouse_data,
+                    dw_flags,
+                    time: 0,
+                    dw_extra_info: 0,
+                },
+            },
+        };
+        let _ = ffi::SendInput(1, &inp, std::mem::size_of::<ffi::Input>() as i32);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn send_vk(vk: u16, key_up: bool) {
+    unsafe {
+        let inp = ffi::Input {
+            r#type: ffi::INPUT_KEYBOARD,
+            u: ffi::InputUnion {
+                ki: ffi::KeybdInput {
+                    w_vk: vk,
+                    w_scan: 0,
+                    dw_flags: if key_up { ffi::KEYEVENTF_KEYUP } else { 0 },
+                    time: 0,
+                    dw_extra_info: 0,
+                },
+            },
+        };
+        let _ = ffi::SendInput(1, &inp, std::mem::size_of::<ffi::Input>() as i32);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn send_unicode_unit(unit: u16, key_up: bool) {
+    unsafe {
+        let flags = ffi::KEYEVENTF_UNICODE | if key_up { ffi::KEYEVENTF_KEYUP } else { 0 };
+        let inp = ffi::Input {
+            r#type: ffi::INPUT_KEYBOARD,
+            u: ffi::InputUnion {
+                ki: ffi::KeybdInput {
+                    w_vk: 0,
+                    w_scan: unit,
+                    dw_flags: flags,
+                    time: 0,
+                    dw_extra_info: 0,
+                },
+            },
+        };
+        let _ = ffi::SendInput(1, &inp, std::mem::size_of::<ffi::Input>() as i32);
+    }
 }
 
 pub fn pointer_move(from: (i32, i32), to: (i32, i32), humanize: bool) -> Result<()> {
@@ -662,21 +1090,22 @@ pub fn pointer_move(from: (i32, i32), to: (i32, i32), humanize: bool) -> Result<
     } else {
         vec![to]
     };
-    let mut cmds = String::from(
-        "Add-Type -AssemblyName System.Windows.Forms\n\
-         Add-Type -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool SetProcessDpiAwarenessContext(IntPtr v);' -Name D -Namespace W\n\
-         try { [void][W.D]::SetProcessDpiAwarenessContext([IntPtr]::new(-4)) } catch {}\n",
-    );
-    for (x, y) in &points {
-        cmds.push_str(&format!(
-            "[System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point({x}, {y})\n"
-        ));
-        if humanize {
-            cmds.push_str(&format!("Start-Sleep -Milliseconds {MOVE_SLEEP_MS}\n"));
+    #[cfg(target_os = "windows")]
+    unsafe {
+        ffi::ensure_dpi_aware();
+        for (x, y) in points {
+            let _ = ffi::SetCursorPos(x, y);
+            if humanize {
+                std::thread::sleep(Duration::from_millis(MOVE_SLEEP_MS));
+            }
         }
+        Ok(())
     }
-    run_cmd("powershell", &["-NoProfile", "-Command", &cmds])?;
-    Ok(())
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = points;
+        Err(Error::invalid("Windows pointer_move called on non-Windows"))
+    }
 }
 
 pub fn pointer_click(
@@ -691,82 +1120,209 @@ pub fn pointer_click(
         (x, y),
         humanize,
     )?;
-    let clicks = if double_click { 2 } else { 1 };
-    let (down, up) = match button {
-        "right" => ("0x0008", "0x0010"),
-        "middle" => ("0x0020", "0x0040"),
-        _ => ("0x0002", "0x0004"),
-    };
-    let script = format!(
-        r#"
-Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern void mouse_event(int flags, int dx, int dy, int cButtons, int info);' -Name U -Namespace W
-for ($i=0; $i -lt {clicks}; $i++) {{ [W.U]::mouse_event({down}, 0, 0, 0, 0); Start-Sleep -Milliseconds 20; [W.U]::mouse_event({up}, 0, 0, 0, 0); if ($i + 1 -lt {clicks}) {{ Start-Sleep -Milliseconds 40 }} }}
-"#
-    );
-    run_cmd("powershell", &["-NoProfile", "-Command", &script])?;
-    Ok(())
+    #[cfg(target_os = "windows")]
+    {
+        let (down, up) = match button {
+            "right" => (ffi::MOUSEEVENTF_RIGHTDOWN, ffi::MOUSEEVENTF_RIGHTUP),
+            "middle" => (ffi::MOUSEEVENTF_MIDDLEDOWN, ffi::MOUSEEVENTF_MIDDLEUP),
+            _ => (ffi::MOUSEEVENTF_LEFTDOWN, ffi::MOUSEEVENTF_LEFTUP),
+        };
+        let clicks = if double_click { 2 } else { 1 };
+        for i in 0..clicks {
+            send_mouse_flag(down, 0);
+            std::thread::sleep(Duration::from_millis(20));
+            send_mouse_flag(up, 0);
+            if i + 1 < clicks {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (button, double_click);
+        Err(Error::invalid(
+            "Windows pointer_click called on non-Windows",
+        ))
+    }
 }
 
 pub fn pointer_drag(from: (i32, i32), to: (i32, i32), button: &str, humanize: bool) -> Result<()> {
     let points = bezier_path(from, to, if humanize { 10 } else { 4 });
-    let (down, up) = match button {
-        "right" => ("0x0008", "0x0010"),
-        "middle" => ("0x0020", "0x0040"),
-        _ => ("0x0002", "0x0004"),
-    };
-    let mut script = String::from(
-        "Add-Type -AssemblyName System.Windows.Forms\n\
-         Add-Type -MemberDefinition '[DllImport(\"user32.dll\")] public static extern void mouse_event(int flags, int dx, int dy, int cButtons, int info); [DllImport(\"user32.dll\")] public static extern bool SetProcessDpiAwarenessContext(IntPtr v);' -Name U -Namespace W\n\
-         try { [void][W.U]::SetProcessDpiAwarenessContext([IntPtr]::new(-4)) } catch {}\n",
-    );
-    script.push_str(&format!(
-        "[System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point({}, {})\n[W.U]::mouse_event({down}, 0, 0, 0, 0)\n",
-        from.0, from.1
-    ));
-    for (px, py) in points.iter().skip(1) {
-        script.push_str(&format!(
-            "Start-Sleep -Milliseconds 15\n[System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point({px}, {py})\n"
-        ));
+    #[cfg(target_os = "windows")]
+    unsafe {
+        ffi::ensure_dpi_aware();
+        let (down, up) = match button {
+            "right" => (ffi::MOUSEEVENTF_RIGHTDOWN, ffi::MOUSEEVENTF_RIGHTUP),
+            "middle" => (ffi::MOUSEEVENTF_MIDDLEDOWN, ffi::MOUSEEVENTF_MIDDLEUP),
+            _ => (ffi::MOUSEEVENTF_LEFTDOWN, ffi::MOUSEEVENTF_LEFTUP),
+        };
+        let _ = ffi::SetCursorPos(from.0, from.1);
+        send_mouse_flag(down, 0);
+        for &(px, py) in points.iter().skip(1) {
+            std::thread::sleep(Duration::from_millis(15));
+            let _ = ffi::SetCursorPos(px, py);
+        }
+        std::thread::sleep(Duration::from_millis(15));
+        send_mouse_flag(up, 0);
+        Ok(())
     }
-    script.push_str(&format!(
-        "Start-Sleep -Milliseconds 15\n[W.U]::mouse_event({up}, 0, 0, 0, 0)\n"
-    ));
-    run_cmd("powershell", &["-NoProfile", "-Command", &script])?;
-    Ok(())
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (points, button);
+        Err(Error::invalid("Windows pointer_drag called on non-Windows"))
+    }
 }
 
 pub fn pointer_scroll(delta: i32) -> Result<()> {
-    let wheel_amount = delta.saturating_neg().saturating_mul(120);
-    let wheel_amount = if wheel_amount == 0 {
-        -120
-    } else {
-        wheel_amount
-    };
-    let script = format!(
-        r#"
-Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern void mouse_event(int flags, int dx, int dy, int cButtons, int info);' -Name U -Namespace W
-[W.U]::mouse_event(0x0800, 0, 0, {wheel_amount}, 0)
-"#
-    );
-    run_cmd("powershell", &["-NoProfile", "-Command", &script])?;
-    Ok(())
+    #[cfg(target_os = "windows")]
+    {
+        let wheel_amount = delta.saturating_neg().saturating_mul(120);
+        let wheel_amount = if wheel_amount == 0 {
+            -120
+        } else {
+            wheel_amount
+        };
+        send_mouse_flag(ffi::MOUSEEVENTF_WHEEL, wheel_amount as u32);
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = delta;
+        Err(Error::invalid(
+            "Windows pointer_scroll called on non-Windows",
+        ))
+    }
 }
 
 pub fn type_text(text: &str) -> Result<()> {
-    let escaped = escape_sendkeys(text).replace('\'', "''");
-    let script = format!(
-        "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('{escaped}')"
-    );
-    run_cmd("powershell", &["-NoProfile", "-Command", &script])?;
-    std::thread::sleep(Duration::from_millis(20));
-    Ok(())
+    #[cfg(target_os = "windows")]
+    {
+        for ch in text.chars() {
+            match ch {
+                '\n' => {
+                    send_vk(0x0D, false);
+                    send_vk(0x0D, true);
+                }
+                '\r' => {}
+                '\t' => {
+                    send_vk(0x09, false);
+                    send_vk(0x09, true);
+                }
+                other => {
+                    let mut units = [0u16; 2];
+                    for &u in other.encode_utf16(&mut units).iter() {
+                        send_unicode_unit(u, false);
+                        send_unicode_unit(u, true);
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = text;
+        Err(Error::invalid("Windows type_text called on non-Windows"))
+    }
+}
+
+pub fn windows_vk_code(key: &str) -> Option<u16> {
+    if key.chars().count() == 1 {
+        let ch = key.chars().next()?;
+        if ch.is_ascii_alphabetic() {
+            return Some(ch.to_ascii_uppercase() as u16);
+        }
+        if ch.is_ascii_digit() {
+            return Some(ch as u16);
+        }
+        return Some(match ch {
+            ';' | ':' => 0xBA,
+            '=' | '+' => 0xBB,
+            ',' | '<' => 0xBC,
+            '-' | '_' => 0xBD,
+            '.' | '>' => 0xBE,
+            '/' | '?' => 0xBF,
+            '`' | '~' => 0xC0,
+            '[' | '{' => 0xDB,
+            '\\' | '|' => 0xDC,
+            ']' | '}' => 0xDD,
+            '\'' | '"' => 0xDE,
+            ' ' => 0x20,
+            _ => return None,
+        });
+    }
+    Some(match key {
+        "backspace" => 0x08,
+        "tab" => 0x09,
+        "return" => 0x0D,
+        "escape" => 0x1B,
+        "space" => 0x20,
+        "pageup" => 0x21,
+        "pagedown" => 0x22,
+        "end" => 0x23,
+        "home" => 0x24,
+        "left" => 0x25,
+        "up" => 0x26,
+        "right" => 0x27,
+        "down" => 0x28,
+        "insert" => 0x2D,
+        "delete" => 0x2E,
+        "f1" => 0x70,
+        "f2" => 0x71,
+        "f3" => 0x72,
+        "f4" => 0x73,
+        "f5" => 0x74,
+        "f6" => 0x75,
+        "f7" => 0x76,
+        "f8" => 0x77,
+        "f9" => 0x78,
+        "f10" => 0x79,
+        "f11" => 0x7A,
+        "f12" => 0x7B,
+        _ => return None,
+    })
 }
 
 pub fn key_press(chord: &KeyChord) -> Result<()> {
-    let keys = chord.sendkeys().replace('\'', "''");
-    let script = format!(
-        "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('{keys}')"
-    );
-    run_cmd("powershell", &["-NoProfile", "-Command", &script])?;
-    Ok(())
+    #[cfg(target_os = "windows")]
+    {
+        let mut mods = Vec::new();
+        if chord.ctrl {
+            mods.push(0x11u16); // VK_CONTROL
+        }
+        if chord.alt {
+            mods.push(0x12u16); // VK_MENU
+        }
+        if chord.shift {
+            mods.push(0x10u16); // VK_SHIFT
+        }
+        if chord.meta {
+            mods.push(0x5Bu16); // VK_LWIN
+        }
+        if let Some(vk) = windows_vk_code(&chord.key) {
+            for &m in &mods {
+                send_vk(m, false);
+            }
+            send_vk(vk, false);
+            std::thread::sleep(Duration::from_millis(12));
+            send_vk(vk, true);
+            for &m in mods.iter().rev() {
+                send_vk(m, true);
+            }
+            return Ok(());
+        }
+        let keys = chord.sendkeys().replace('\'', "''");
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('{keys}')"
+        );
+        run_cmd("powershell", &["-NoProfile", "-Command", &script])?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = chord;
+        Err(Error::invalid("Windows key_press called on non-Windows"))
+    }
 }

@@ -248,7 +248,7 @@ impl Tool for ComputerUse {
                     },
                     "app": {
                         "type": "string",
-                        "description": "App name/command for `launch_app`, or search filter for `list_apps`."
+                        "description": "App name/command for `launch_app`, filter for `list_apps`, or browser (`chrome`/`brave`/`edge`/`chromium`/`vivaldi`) for `launch_chrome`."
                     },
                     "args": {
                         "type": "array",
@@ -257,7 +257,7 @@ impl Tool for ComputerUse {
                     },
                     "chrome_profile": {
                         "type": "string",
-                        "description": "Chrome profile dir/name/email for `launch_chrome`."
+                        "description": "User browser profile dir/name/email to attach, or `rune-<name>` for persistent isolated profile."
                     },
                     "guest": {
                         "type": "boolean",
@@ -509,9 +509,9 @@ impl Tool for ComputerUse {
         }
         let humanize = cfg.flag("computer_use.humanize_cursor");
         if op == "batch" {
-            return self.run_batch(ctx, args, humanize);
+            return self.run_batch(&cfg, ctx, args, humanize);
         }
-        let mut outcome = self.execute(ctx, &op, args, humanize)?;
+        let mut outcome = self.execute(&cfg, ctx, &op, args, humanize)?;
         if field_bool(args, "capture_after", false)
             && !matches!(op.as_str(), "screenshot" | "browser_screenshot")
         {
@@ -521,8 +521,42 @@ impl Tool for ComputerUse {
     }
 }
 
+fn clamp_chars(s: &str, max: usize) -> String {
+    let flat = s.replace(['\r', '\n'], " ");
+    if flat.chars().count() <= max {
+        flat
+    } else {
+        format!("{}...", flat.chars().take(max).collect::<String>())
+    }
+}
+
 impl ComputerUse {
-    fn run_batch(&self, ctx: &mut ToolCtx<'_>, args: &Value, humanize: bool) -> Result<Outcome> {
+    fn bounded_outcome(
+        &self,
+        cfg: &crate::settings::configuration::Configuration,
+        ctx: &ToolCtx<'_>,
+        summary: String,
+        content: String,
+        detail: Value,
+    ) -> Outcome {
+        Outcome::process_output(
+            summary,
+            std::iter::once(Ok(content)),
+            detail,
+            cfg,
+            "computer_use",
+            "computer_use",
+            ctx.results,
+        )
+    }
+
+    fn run_batch(
+        &self,
+        cfg: &crate::settings::configuration::Configuration,
+        ctx: &mut ToolCtx<'_>,
+        args: &Value,
+        humanize: bool,
+    ) -> Result<Outcome> {
         let actions = args
             .get("actions")
             .and_then(Value::as_array)
@@ -562,7 +596,7 @@ impl ComputerUse {
         let mut failure: Option<(usize, String, String)> = None;
         let mut last_shot: Option<Outcome> = None;
         for (index, (op, step)) in steps.iter().enumerate() {
-            match self.execute(ctx, op, step, humanize) {
+            match self.execute(cfg, ctx, op, step, humanize) {
                 Ok(outcome) => {
                     let label = format!("{}. {}: {}", index + 1, op, outcome.summary);
                     done.push(label);
@@ -597,17 +631,32 @@ impl ComputerUse {
             || matches!(last_op, "screenshot" | "browser_screenshot");
         let handle = running_handle;
 
+        let detail = json!({
+            "operation": "batch",
+            "completed": done.len(),
+            "steps": step_records,
+            "failed_step": failure.as_ref().map(|(index, op, _)| json!({
+                "index": index + 1,
+                "operation": op,
+            })),
+            "window_handle": handle,
+        });
         let mut outcome = match &failure {
-            None => Outcome::new(
+            None => self.bounded_outcome(
+                cfg,
+                ctx,
                 format!("batch: {} action(s) completed", done.len()),
                 format!(
                     "Completed {} action(s) in order:\n{}",
                     done.len(),
                     done.join("\n")
                 ),
+                detail,
             ),
             Some((index, op, error)) => {
-                let mut outcome = Outcome::new(
+                let mut out = self.bounded_outcome(
+                    cfg,
+                    ctx,
                     format!("batch stopped at step {} ({op})", index + 1),
                     format!(
                         "Stopped at step {} (`{op}`): {error}\n\nCompleted before the failure ({}):\n{}",
@@ -619,21 +668,12 @@ impl ComputerUse {
                             done.join("\n")
                         }
                     ),
+                    detail,
                 );
-                outcome.ok = false;
-                outcome
+                out.ok = false;
+                out
             }
         };
-        outcome = outcome.with_detail(json!({
-            "operation": "batch",
-            "completed": done.len(),
-            "steps": step_records,
-            "failed_step": failure.as_ref().map(|(index, op, _)| json!({
-                "index": index + 1,
-                "operation": op,
-            })),
-            "window_handle": handle,
-        }));
         if outcome.ok {
             if let Some(shot) = last_shot {
                 // Reuse the screenshot already captured by the trailing step instead
@@ -762,6 +802,7 @@ impl ComputerUse {
 
     fn execute(
         &self,
+        cfg: &crate::settings::configuration::Configuration,
         ctx: &mut ToolCtx<'_>,
         op: &str,
         args: &Value,
@@ -780,9 +821,46 @@ impl ComputerUse {
 
         match op {
             "status" => {
-                let status = cu::capabilities_status();
-                let payload = serde_json::to_value(&status)?;
-                Ok(Outcome::new(
+                let mut status = cu::capabilities_status();
+                if !ctx.vision_capable {
+                    status.notes.push(
+                        "Active model does NOT have `image` modality enabled: use `browser_snapshot`, `browser_action`, `inspect_tree`, and `target_element` without `screenshot`, `browser_screenshot`, or `capture_after`."
+                            .into(),
+                    );
+                }
+                let mut payload = serde_json::to_value(&status)?;
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("vision_modality_enabled".into(), json!(ctx.vision_capable));
+                }
+                let mut lines = vec![
+                    format!("os: {} | backend: {}", status.os, status.backend),
+                    format!(
+                        "display_available: {} | window_listing: {} | screenshot: {} | vision_modality_enabled: {}",
+                        status.display_available,
+                        status.window_listing,
+                        status.screenshot,
+                        ctx.vision_capable
+                    ),
+                    format!(
+                        "accessibility: {} | raw_input: {} ({}) | browser_cdp: {}",
+                        status.accessibility,
+                        status.raw_input,
+                        status.raw_input_driver,
+                        status.browser_cdp
+                    ),
+                ];
+                if let Some(ref cb) = status.chrome_binary {
+                    lines.push(format!("primary_browser: {cb}"));
+                }
+                if let Some(p) = status.active_cdp_port {
+                    lines.push(format!("active_cdp_port: {p}"));
+                }
+                for n in &status.notes {
+                    lines.push(format!("- {n}"));
+                }
+                Ok(self.bounded_outcome(
+                    cfg,
+                    ctx,
                     format!(
                         "{} on {} (CDP={}, a11y={}, raw={})",
                         status.backend,
@@ -791,9 +869,9 @@ impl ComputerUse {
                         status.accessibility,
                         status.raw_input_driver
                     ),
-                    serde_json::to_string_pretty(&payload)?,
-                )
-                .with_detail(payload))
+                    lines.join("\n"),
+                    payload,
+                ))
             }
             "list_apps" => {
                 let query = field_opt_str(args, "app")
@@ -801,41 +879,131 @@ impl ComputerUse {
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 let apps = cu::list_installed_apps(query);
+                let mut lines = Vec::with_capacity(apps.len() + 1);
+                lines.push(format!(
+                    "Installed applications ({}{}):",
+                    apps.len(),
+                    query.map(|q| format!(", filter `{q}`")).unwrap_or_default()
+                ));
+                for a in &apps {
+                    if a.categories.is_empty() {
+                        lines.push(format!("- {} | cmd `{}`", a.name, a.command));
+                    } else {
+                        let cats: Vec<&str> =
+                            a.categories.iter().map(String::as_str).take(3).collect();
+                        lines.push(format!(
+                            "- {} | cmd `{}` [{}]",
+                            a.name,
+                            a.command,
+                            cats.join(", ")
+                        ));
+                    }
+                }
                 let payload = json!({
                     "query": query,
                     "count": apps.len(),
                     "apps": apps,
                 });
-                Ok(Outcome::new(
+                Ok(self.bounded_outcome(
+                    cfg,
+                    ctx,
                     format!("{} installed app(s)", apps.len()),
-                    serde_json::to_string_pretty(&payload)?,
-                )
-                .with_detail(payload))
+                    lines.join("\n"),
+                    payload,
+                ))
             }
             "list_windows" => {
                 let backend = cu::display_backend();
-                let windows = cu::list_windows()?;
+                let mut windows = cu::list_windows()?;
+                let total_windows = windows.len();
+                const MAX_WINDOWS_LISTED: usize = 80;
+                windows.truncate(MAX_WINDOWS_LISTED);
+                let mut lines = Vec::with_capacity(windows.len() + 2);
+                lines.push(format!(
+                    "Open windows on {} (showing {} of {}):",
+                    backend.as_str(),
+                    windows.len(),
+                    total_windows
+                ));
+                for w in &windows {
+                    let act = if w.active { " [active]" } else { "" };
+                    let pid_part = w.pid.map(|p| format!(" pid:{p}")).unwrap_or_default();
+                    lines.push(format!(
+                        "- handle `{}`{} | app `{}` | title `{}` | {}x{} @ ({},{}){}",
+                        w.handle,
+                        act,
+                        clamp_chars(&w.app, 48),
+                        clamp_chars(&w.title, 96),
+                        w.width,
+                        w.height,
+                        w.x,
+                        w.y,
+                        pid_part
+                    ));
+                }
                 let payload = json!({
                     "backend": backend.as_str(),
+                    "total": total_windows,
                     "windows": windows,
                 });
-                Ok(Outcome::new(
+                Ok(self.bounded_outcome(
+                    cfg,
+                    ctx,
                     format!("{} window(s) on {}", windows.len(), backend.as_str()),
-                    serde_json::to_string_pretty(&payload)?,
-                )
-                .with_detail(payload))
+                    lines.join("\n"),
+                    payload,
+                ))
             }
             "inspect_tree" => {
-                let elements = cu::inspect_tree(wh)?;
+                let mut elements = cu::inspect_tree(wh)?;
+                for el in &mut elements {
+                    el.name = clamp_chars(&el.name, 120);
+                    if let Some(ref v) = el.value {
+                        el.value = Some(clamp_chars(v, 120));
+                    }
+                }
+                let mut lines = Vec::with_capacity(elements.len() + 1);
+                lines.push(format!(
+                    "Accessibility elements in `{}` ({}):",
+                    wh.unwrap_or("active window"),
+                    elements.len()
+                ));
+                for el in &elements {
+                    let val_part = el
+                        .value
+                        .as_deref()
+                        .map(|v| format!(" val=\"{v}\""))
+                        .unwrap_or_default();
+                    let act_part = if el.actions.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" actions=[{}]", el.actions.join(","))
+                    };
+                    let ed_part = if el.editable { " editable" } else { "" };
+                    lines.push(format!(
+                        "- [{}] \"{}\" @({},{} {}x{}){}{}{}",
+                        el.role,
+                        el.name,
+                        el.x,
+                        el.y,
+                        el.width,
+                        el.height,
+                        ed_part,
+                        val_part,
+                        act_part
+                    ));
+                }
                 let payload = json!({
                     "window_handle": wh,
                     "elements": elements,
                 });
-                Ok(Outcome::new(
+                Ok(self.bounded_outcome(
+                    cfg,
+                    ctx,
                     format!("{} UI element(s)", elements.len()),
-                    serde_json::to_string_pretty(&payload)?,
-                )
-                .with_detail(payload))
+                    lines.join("\n"),
+                    payload,
+                ))
             }
             "screenshot" => self.screenshot(ctx, wh),
             "focus_window" => {
@@ -1084,9 +1252,18 @@ impl ComputerUse {
                             .collect()
                     })
                     .unwrap_or_default();
-                let report = cu::launch_app(app, &extra_args)?;
-                Ok(
-                    Outcome::new(format!("launched {app}"), report.message).with_detail(json!({
+                let mut report = cu::launch_app(app, &extra_args)?;
+                if !ctx.vision_capable {
+                    report.message.push_str(
+                        " (Image modality is off on this model; use `inspect_tree` + `target_element` instead of `screenshot`.)",
+                    );
+                }
+                Ok(self.bounded_outcome(
+                    cfg,
+                    ctx,
+                    format!("launched {app}"),
+                    report.message,
+                    json!({
                         "operation": "launch_app",
                         "app": app,
                         "resolved": report.resolved,
@@ -1094,27 +1271,60 @@ impl ComputerUse {
                         "window_handle": report.window_handle,
                         "window_title": report.window_title,
                         "workspace": report.workspace,
-                    })),
-                )
+                    }),
+                ))
             }
             "list_chrome_profiles" => {
                 let profiles = cu::list_chrome_profiles();
+                let mut lines = Vec::with_capacity(profiles.len() + 1);
+                lines.push(format!("Browser profiles ({}):", profiles.len()));
+                for p in &profiles {
+                    let email_str = p
+                        .email
+                        .as_deref()
+                        .map(|e| format!(" <{e}>"))
+                        .unwrap_or_default();
+                    lines.push(format!(
+                        "- [{} | {}] \"{}\"{} (live_attach_ready={})",
+                        p.browser, p.directory, p.name, email_str, p.live_attach_ready
+                    ));
+                }
                 let payload = json!({ "profiles": profiles });
-                Ok(Outcome::new(
-                    format!("{} Chrome profile(s)", profiles.len()),
-                    serde_json::to_string_pretty(&payload)?,
-                )
-                .with_detail(payload))
+                Ok(self.bounded_outcome(
+                    cfg,
+                    ctx,
+                    format!("{} browser profile(s)", profiles.len()),
+                    lines.join("\n"),
+                    payload,
+                ))
             }
             "launch_chrome" => {
+                let browser_hint = field_opt_str(args, "app");
                 let profile = field_opt_str(args, "chrome_profile");
                 let guest = field_bool(args, "guest", false);
                 let url = field_opt_str(args, "url");
                 let headless = field_bool(args, "headless", false);
-                let report = cu::launch_chrome(profile, guest, url, cdp_port, headless)?;
-                Ok(
-                    Outcome::new("launched Chrome (CDP)", report.message).with_detail(json!({
+                let mut report = cu::launch_chrome_with_browser(
+                    browser_hint,
+                    profile,
+                    guest,
+                    url,
+                    cdp_port,
+                    headless,
+                )?;
+                if !ctx.vision_capable {
+                    report.message.push_str(
+                        " (Image modality is off on this model; use `browser_snapshot` + `browser_action` instead of `browser_screenshot`.)",
+                    );
+                }
+                Ok(self.bounded_outcome(
+                    cfg,
+                    ctx,
+                    "launched browser (CDP)".into(),
+                    report.message,
+                    json!({
                         "operation": "launch_chrome",
+                        "app": browser_hint,
                         "guest": guest,
                         "headless": headless,
                         "chrome_profile": profile,
@@ -1126,46 +1336,111 @@ impl ComputerUse {
                         "window_title": report.window_title,
                         "workspace": report.workspace,
                         "delivery": "cdp_background",
-                    })),
-                )
+                    }),
+                ))
             }
             "browser_tabs" => {
-                let tabs = cu::browser_tabs(cdp_port)?;
+                let mut tabs = cu::browser_tabs(cdp_port)?;
+                for t in &mut tabs {
+                    t.title = clamp_chars(&t.title, 140);
+                    t.url = clamp_chars(&t.url, 260);
+                }
+                let active_port = cdp_port.or_else(cu::active_cdp_port);
+                let mut lines = Vec::with_capacity(tabs.len() + 1);
+                lines.push(format!(
+                    "Open browser tabs on CDP port {:?} ({}):",
+                    active_port,
+                    tabs.len()
+                ));
+                for t in &tabs {
+                    lines.push(format!("- tab `{}` | \"{}\" | {}", t.id, t.title, t.url));
+                }
                 let payload = json!({
-                    "cdp_port": cdp_port.or_else(cu::active_cdp_port),
+                    "cdp_port": active_port,
                     "tabs": tabs,
                 });
-                Ok(Outcome::new(
+                Ok(self.bounded_outcome(
+                    cfg,
+                    ctx,
                     format!("{} browser tab(s)", tabs.len()),
-                    serde_json::to_string_pretty(&payload)?,
-                )
-                .with_detail(payload))
+                    lines.join("\n"),
+                    payload,
+                ))
             }
             "browser_navigate" => {
                 let url = field_str(args, "url")?;
                 let report = cu::browser_navigate(cdp_port, tab_id, url)?;
                 let payload = serde_json::to_value(&report)?;
-                Ok(
-                    Outcome::new(format!("navigated to {}", report.url), report.summary)
-                        .with_detail(payload),
-                )
+                Ok(self.bounded_outcome(
+                    cfg,
+                    ctx,
+                    format!("navigated to {}", clamp_chars(&report.url, 80)),
+                    report.summary,
+                    payload,
+                ))
             }
             "browser_snapshot" => {
                 let snap = cu::browser_snapshot(cdp_port, tab_id)?;
+                let mut lines = Vec::with_capacity(snap.elements.len() + 6);
+                lines.push(format!(
+                    "Page: \"{}\" ({}) | tab `{}` | viewport {}x{} | scroll ({},{})/{}",
+                    clamp_chars(&snap.title, 120),
+                    clamp_chars(&snap.url, 240),
+                    snap.tab_id,
+                    snap.viewport_width,
+                    snap.viewport_height,
+                    snap.scroll_x,
+                    snap.scroll_y,
+                    snap.scroll_height
+                ));
+                lines.push(format!("Interactive elements ({}):", snap.elements.len()));
+                for el in &snap.elements {
+                    let mut tags = el.tag.clone();
+                    if !el.input_type.is_empty() {
+                        tags.push_str(&format!(" type=\"{}\"", el.input_type));
+                    }
+                    if !el.role.is_empty() {
+                        tags.push_str(&format!(" role=\"{}\"", el.role));
+                    }
+                    let val_part = if el.value.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" val=\"{}\"", clamp_chars(&el.value, 80))
+                    };
+                    let state_part = match (el.disabled, el.checked) {
+                        (true, true) => " [disabled,checked]",
+                        (true, false) => " [disabled]",
+                        (false, true) => " [checked]",
+                        (false, false) => "",
+                    };
+                    lines.push(format!(
+                        "  #{} <{}> \"{}\"{}{} sel=`{}` @({},{} {}x{})",
+                        el.index,
+                        tags,
+                        clamp_chars(&el.name, 100),
+                        val_part,
+                        state_part,
+                        clamp_chars(&el.selector, 64),
+                        el.x,
+                        el.y,
+                        el.width,
+                        el.height
+                    ));
+                }
+                if !snap.text_excerpt.trim().is_empty() {
+                    lines.push(format!("Visible text excerpt:\n{}", snap.text_excerpt));
+                }
+                let summary_label = format!(
+                    "{} interactive element(s) on `{}`",
+                    snap.elements.len(),
+                    if snap.title.is_empty() {
+                        clamp_chars(&snap.url, 60)
+                    } else {
+                        clamp_chars(&snap.title, 60)
+                    }
+                );
                 let payload = serde_json::to_value(&snap)?;
-                Ok(Outcome::new(
-                    format!(
-                        "{} interactive element(s) on `{}`",
-                        snap.elements.len(),
-                        if snap.title.is_empty() {
-                            &snap.url
-                        } else {
-                            &snap.title
-                        }
-                    ),
-                    serde_json::to_string_pretty(&payload)?,
-                )
-                .with_detail(payload))
+                Ok(self.bounded_outcome(cfg, ctx, summary_label, lines.join("\n"), payload))
             }
             "browser_action" => {
                 let sub = field_opt_str(args, "browser_do").unwrap_or("click");
@@ -1228,7 +1503,7 @@ impl ComputerUse {
                     "scroll" => format!("scroll {}", scroll_delta.unwrap_or(3)),
                     _ => format!("browser {}", report.action),
                 };
-                Ok(Outcome::new(concise, report.summary).with_detail(payload))
+                Ok(self.bounded_outcome(cfg, ctx, concise, report.summary, payload))
             }
             "browser_screenshot" => self.capture_browser(ctx, cdp_port, tab_id),
             other => Err(Error::invalid(format!(

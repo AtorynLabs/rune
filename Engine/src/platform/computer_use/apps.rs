@@ -8,12 +8,11 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::{command_with_desktop_env, invalidate_window_cache, list_windows, WindowInfo};
+use super::{invalidate_window_cache, list_windows, WindowInfo};
 use crate::error::{Error, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -359,16 +358,11 @@ fn list_apps_windows() -> Vec<InstalledApp> {
             });
         }
     }
-    if let Some(browser) = super::cdp::find_chrome_binary() {
-        let name = if browser.to_ascii_lowercase().contains("edge") {
-            "Microsoft Edge"
-        } else {
-            "Google Chrome"
-        };
-        if seen.insert(name.to_ascii_lowercase()) {
+    for browser in super::cdp::discover_browsers() {
+        if seen.insert(browser.display_name.to_ascii_lowercase()) {
             out.push(InstalledApp {
-                name: name.into(),
-                command: browser,
+                name: browser.display_name.into(),
+                command: browser.executable,
                 desktop_id: None,
                 categories: vec!["Network".into(), "WebBrowser".into()],
             });
@@ -455,23 +449,6 @@ fn resolve_linux_desktop_app(app: &str) -> Option<(String, Vec<String>, String)>
     None
 }
 
-fn spawn_detached_silent(program: &str, args: &[String]) -> std::io::Result<u32> {
-    let mut command = command_with_desktop_env(program);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut child = command.spawn()?;
-    let pid = child.id();
-    let _ = std::thread::Builder::new()
-        .name("cu-reap".into())
-        .spawn(move || {
-            let _ = child.wait();
-        });
-    Ok(pid)
-}
-
 fn find_new_window(
     before: Option<&[WindowInfo]>,
     pid: Option<u32>,
@@ -498,10 +475,16 @@ fn find_new_window(
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         invalidate_window_cache();
+        let tree_pids = valid_pid
+            .map(|p| super::pids_for_launched_process(p, None))
+            .unwrap_or_default();
         if let Ok(current) = list_windows() {
-            // 1. Exact PID match on a newly opened window
-            if let Some(p) = valid_pid {
-                if let Some(w) = current.iter().find(|w| w.pid == Some(p) && is_new(w)) {
+            // 1. Spawned PID or descendant PID match on a newly opened window
+            if !tree_pids.is_empty() {
+                if let Some(w) = current
+                    .iter()
+                    .find(|w| w.pid.is_some_and(|wp| tree_pids.contains(&wp)) && is_new(w))
+                {
                     return Some(w.clone());
                 }
             }
@@ -512,9 +495,12 @@ fn find_new_window(
             {
                 return Some(w.clone());
             }
-            // 3. Exact PID match even if window listing before launch was unavailable
-            if let Some(p) = valid_pid {
-                if let Some(w) = current.iter().find(|w| w.pid == Some(p)) {
+            // 3. Exact spawned/descendant PID match when pre-launch window listing was unavailable
+            if before_handles.is_none() && !tree_pids.is_empty() {
+                if let Some(w) = current
+                    .iter()
+                    .find(|w| w.pid.is_some_and(|wp| tree_pids.contains(&wp)))
+                {
                     return Some(w.clone());
                 }
             }
@@ -528,17 +514,10 @@ fn find_new_window(
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(140));
+        std::thread::sleep(Duration::from_millis(120));
     }
-    // 5. Fallback: match by program name if it is a single-instance app that reused an existing window
-    invalidate_window_cache();
-    if !hint_lower.is_empty() {
-        if let Ok(current) = list_windows() {
-            if let Some(w) = current.iter().find(|w| matches_hint(w)) {
-                return Some(w.clone());
-            }
-        }
-    }
+    // Never fall back to pre-existing user windows (`!is_new`): hijacking an
+    // existing user window would move or mutate the user's own workspace.
     None
 }
 
@@ -656,7 +635,9 @@ pub fn launch_app(app: &str, extra_args: &[String]) -> Result<LaunchReport> {
             return Err(app_not_found_error(trimmed));
         };
         if is_bundle {
-            let mut a = vec!["-a".to_string(), target.clone()];
+            // `-g` (`--background`) launches the macOS app without bringing it
+            // to the foreground or stealing keyboard focus from the user.
+            let mut a = vec!["-g".to_string(), "-a".to_string(), target.clone()];
             if !combined_extra.is_empty() {
                 a.push("--args".to_string());
                 a.extend(combined_extra.iter().cloned());
@@ -696,6 +677,7 @@ pub fn launch_app(app: &str, extra_args: &[String]) -> Result<LaunchReport> {
         return Err(app_not_found_error(trimmed));
     };
 
+    let focus_guard = super::capture_focus_guard();
     let before = list_windows().ok();
     let pid = if sync_launcher {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -704,7 +686,7 @@ pub fn launch_app(app: &str, extra_args: &[String]) -> Result<LaunchReport> {
         None
     } else {
         Some(
-            spawn_detached_silent(&program, &args)
+            super::spawn_gui_background(&program, &args, None)
                 .map_err(|e| Error::tool(format!("could not launch `{trimmed}`: {e}")))?,
         )
     };
@@ -717,9 +699,10 @@ pub fn launch_app(app: &str, extra_args: &[String]) -> Result<LaunchReport> {
         Duration::from_millis(8000),
     );
 
-    let workspace = win
-        .as_ref()
-        .and_then(|w| super::try_place_window_in_empty_workspace(&w.handle));
+    let workspace = super::isolate_and_restore_after_launch(
+        &focus_guard,
+        win.as_ref().map(|w| w.handle.as_str()),
+    );
     if workspace.is_some() {
         if let Some(ref orig) = win.clone() {
             let settle_deadline = Instant::now() + Duration::from_millis(750);

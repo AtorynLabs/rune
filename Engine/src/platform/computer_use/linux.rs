@@ -21,96 +21,109 @@ use crate::error::{Error, Result};
 /// stripped environment, while always respecting variables explicitly set in
 /// the current process environment.
 pub fn desktop_env_vars() -> Vec<(String, String)> {
-    static SYSTEMD_ENV: OnceLock<Vec<(String, String)>> = OnceLock::new();
-    let fallback = SYSTEMD_ENV.get_or_init(|| {
-        #[cfg(not(unix))]
-        let map = Vec::new();
-        #[cfg(unix)]
-        let map = {
-            use std::process::{Command, Stdio};
-            let mut map = Vec::new();
-            let uid = unsafe { libc::geteuid() };
-            let runtime_dir = format!("/run/user/{uid}");
-            let bus_path = format!("{runtime_dir}/bus");
-            if Path::new(&bus_path).exists() {
-                map.push(("XDG_RUNTIME_DIR".into(), runtime_dir.clone()));
-                map.push((
-                    "DBUS_SESSION_BUS_ADDRESS".into(),
-                    format!("unix:path={bus_path}"),
-                ));
-            }
-            if let Ok(child) = Command::new("systemctl")
-                .args(["--user", "show-environment"])
-                .env("XDG_RUNTIME_DIR", &runtime_dir)
-                .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={bus_path}"))
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                if let Ok(out) = super::run_child(child, "systemctl", Duration::from_secs(2)) {
-                    let text = String::from_utf8_lossy(&out.stdout);
-                    for line in text.lines() {
-                        if let Some((k, v)) = line.split_once('=') {
-                            if matches!(
-                                k,
-                                "DISPLAY"
-                                    | "WAYLAND_DISPLAY"
-                                    | "XDG_SESSION_TYPE"
-                                    | "XDG_CURRENT_DESKTOP"
-                                    | "XAUTHORITY"
-                                    | "DBUS_SESSION_BUS_ADDRESS"
-                                    | "XDG_RUNTIME_DIR"
-                                    | "SWAYSOCK"
-                                    | "HYPRLAND_INSTANCE_SIGNATURE"
-                            ) {
-                                map.retain(|(ek, _)| ek != k);
-                                map.push((k.to_string(), v.to_string()));
-                            }
-                        }
-                    }
-                }
-            }
-            if !map.iter().any(|(k, _)| k == "WAYLAND_DISPLAY")
-                && Path::new(&format!("{runtime_dir}/wayland-0")).exists()
-            {
-                map.push(("WAYLAND_DISPLAY".into(), "wayland-0".into()));
-            }
-            if !map.iter().any(|(k, _)| k == "DISPLAY") && Path::new("/tmp/.X11-unix/X0").exists() {
-                map.push(("DISPLAY".into(), ":0".into()));
-            }
-            if !map.iter().any(|(k, _)| k == "XAUTHORITY") {
-                if let Ok(entries) = std::fs::read_dir(&runtime_dir) {
-                    if let Some(xauth) = entries.flatten().map(|e| e.path()).find(|p| {
-                        p.file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.starts_with("xauth_"))
-                    }) {
-                        map.push(("XAUTHORITY".into(), xauth.display().to_string()));
-                    }
-                }
-                if !map.iter().any(|(k, _)| k == "XAUTHORITY") {
-                    if let Some(home) = crate::platform::home_dir() {
-                        let xa = home.join(".Xauthority");
-                        if xa.exists() {
-                            map.push(("XAUTHORITY".into(), xa.display().to_string()));
-                        }
-                    }
-                }
-            }
-            map
-        };
-        map
-    });
-
-    // If the caller explicitly set DISPLAY (e.g. a container/Xvfb test with DISPLAY=:99)
-    // and did NOT set WAYLAND_DISPLAY, do not inject host WAYLAND_DISPLAY into it.
     let explicit_display = std::env::var("DISPLAY")
         .ok()
         .filter(|s| !s.trim().is_empty());
     let explicit_wayland = std::env::var("WAYLAND_DISPLAY")
         .ok()
         .filter(|s| !s.trim().is_empty());
+    let explicit_dbus = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+
+    // Fast path: when display + session D-Bus are already present in process env,
+    // skip spawning `systemctl --user show-environment` completely.
+    let need_fallback =
+        (explicit_display.is_none() && explicit_wayland.is_none()) || explicit_dbus.is_none();
+
+    static SYSTEMD_ENV: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    let empty_vec: Vec<(String, String)> = Vec::new();
+    let fallback: &[(String, String)] = if need_fallback {
+        SYSTEMD_ENV.get_or_init(|| {
+            #[cfg(not(target_os = "linux"))]
+            let map = Vec::new();
+            #[cfg(target_os = "linux")]
+            let map = {
+                use std::process::{Command, Stdio};
+                let mut map = Vec::new();
+                let uid = unsafe { libc::geteuid() };
+                let runtime_dir = format!("/run/user/{uid}");
+                let bus_path = format!("{runtime_dir}/bus");
+                if Path::new(&bus_path).exists() {
+                    map.push(("XDG_RUNTIME_DIR".into(), runtime_dir.clone()));
+                    map.push((
+                        "DBUS_SESSION_BUS_ADDRESS".into(),
+                        format!("unix:path={bus_path}"),
+                    ));
+                }
+                if let Ok(child) = Command::new("systemctl")
+                    .args(["--user", "show-environment"])
+                    .env("XDG_RUNTIME_DIR", &runtime_dir)
+                    .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={bus_path}"))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    if let Ok(out) = super::run_child(child, "systemctl", Duration::from_secs(2)) {
+                        let text = String::from_utf8_lossy(&out.stdout);
+                        for line in text.lines() {
+                            if let Some((k, v)) = line.split_once('=') {
+                                if matches!(
+                                    k,
+                                    "DISPLAY"
+                                        | "WAYLAND_DISPLAY"
+                                        | "XDG_SESSION_TYPE"
+                                        | "XDG_CURRENT_DESKTOP"
+                                        | "XAUTHORITY"
+                                        | "DBUS_SESSION_BUS_ADDRESS"
+                                        | "XDG_RUNTIME_DIR"
+                                        | "SWAYSOCK"
+                                        | "HYPRLAND_INSTANCE_SIGNATURE"
+                                ) {
+                                    map.retain(|(ek, _)| ek != k);
+                                    map.push((k.to_string(), v.to_string()));
+                                }
+                            }
+                        }
+                    }
+                }
+                if !map.iter().any(|(k, _)| k == "WAYLAND_DISPLAY")
+                    && Path::new(&format!("{runtime_dir}/wayland-0")).exists()
+                {
+                    map.push(("WAYLAND_DISPLAY".into(), "wayland-0".into()));
+                }
+                if !map.iter().any(|(k, _)| k == "DISPLAY")
+                    && Path::new("/tmp/.X11-unix/X0").exists()
+                {
+                    map.push(("DISPLAY".into(), ":0".into()));
+                }
+                if !map.iter().any(|(k, _)| k == "XAUTHORITY") {
+                    if let Ok(entries) = std::fs::read_dir(&runtime_dir) {
+                        if let Some(xauth) = entries.flatten().map(|e| e.path()).find(|p| {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.starts_with("xauth_"))
+                        }) {
+                            map.push(("XAUTHORITY".into(), xauth.display().to_string()));
+                        }
+                    }
+                    if !map.iter().any(|(k, _)| k == "XAUTHORITY") {
+                        if let Some(home) = crate::platform::home_dir() {
+                            let xa = home.join(".Xauthority");
+                            if xa.exists() {
+                                map.push(("XAUTHORITY".into(), xa.display().to_string()));
+                            }
+                        }
+                    }
+                }
+                map
+            };
+            map
+        })
+    } else {
+        &empty_vec
+    };
 
     let mut out = Vec::new();
     for key in [
@@ -188,6 +201,16 @@ fn env_val(key: &str) -> String {
 }
 
 pub fn detect_linux_backend() -> DisplayBackend {
+    if cfg!(target_os = "android")
+        && std::env::var("DISPLAY")
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+        && std::env::var("WAYLAND_DISPLAY")
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+    {
+        return DisplayBackend::Headless;
+    }
     let explicit_display = std::env::var("DISPLAY")
         .ok()
         .filter(|s| !s.trim().is_empty());
@@ -846,84 +869,386 @@ pub fn focus_window(backend: DisplayBackend, win: &WindowInfo) -> Result<()> {
 static KWIN_SCRIPT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static AI_DESKTOP_ID: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-/// Silently move a window onto an empty virtual desktop (and maximize it there)
-/// WITHOUT switching the user's currently displayed virtual desktop.
-/// Reuses the same session desktop if still present so AI windows never scatter
-/// across multiple desktops.
-pub fn move_window_to_empty_desktop_silent(
-    backend: DisplayBackend,
-    handle: &str,
-) -> Option<String> {
-    let target = handle.trim();
-    if target.is_empty() {
-        return None;
+/// Collect `root_pid`, all descendant PIDs in `/proc`, and any user-owned PIDs
+/// whose `/proc/<pid>/cmdline` contains `cmdline_needle` (e.g. `--user-data-dir=...`).
+pub fn descendant_and_matching_pids(root_pid: u32, cmdline_needle: Option<&str>) -> Vec<u32> {
+    let mut set = Vec::new();
+    if root_pid > 0 {
+        set.push(root_pid);
     }
-    match backend {
-        DisplayBackend::LinuxWaylandKde => move_window_to_empty_desktop_kde(target),
-        DisplayBackend::LinuxX11 => move_window_to_empty_desktop_x11(target),
-        _ => None,
-    }
-}
-
-fn move_window_to_empty_desktop_x11(handle: &str) -> Option<String> {
-    let desktops_raw = run_cmd("wmctrl", &["-d"]).ok()?;
-    let mut active_idx: Option<usize> = None;
-    let mut all_desktops: Vec<(usize, String)> = Vec::new();
-    for line in desktops_raw.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 2 {
-            continue;
-        }
-        let Ok(idx) = parts[0].parse::<usize>() else {
-            continue;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let my_uid = unsafe { libc::geteuid() };
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return set;
         };
-        let is_active = parts[1] == "*";
-        let name = parts
-            .last()
-            .copied()
-            .filter(|s| !s.is_empty() && *s != "N/A")
-            .map(String::from)
-            .unwrap_or_else(|| format!("Desktop {}", idx + 1));
-        if is_active {
-            active_idx = Some(idx);
+        let mut pairs = Vec::new();
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let proc_dir = entry.path();
+            if let Ok(meta) = std::fs::metadata(&proc_dir) {
+                if meta.uid() != my_uid {
+                    continue;
+                }
+            }
+            if let Ok(stat) = std::fs::read_to_string(proc_dir.join("stat")) {
+                if let Some(rparen) = stat.rfind(')') {
+                    let mut fields = stat[rparen + 1..].split_whitespace();
+                    let _state = fields.next();
+                    if let Some(ppid) = fields.next().and_then(|s| s.parse::<u32>().ok()) {
+                        pairs.push((pid, ppid));
+                    }
+                }
+            }
+            if let Some(needle) = cmdline_needle.filter(|s| !s.is_empty()) {
+                if let Ok(raw) = std::fs::read(proc_dir.join("cmdline")) {
+                    let cmd_str = String::from_utf8_lossy(&raw);
+                    if cmd_str.contains(needle) && !set.contains(&pid) {
+                        set.push(pid);
+                    }
+                }
+            }
         }
-        all_desktops.push((idx, name));
-    }
-    if all_desktops.len() < 2 {
-        return None;
-    }
-    let occupied_raw = run_cmd("wmctrl", &["-l"]).unwrap_or_default();
-    let mut occupied = std::collections::BTreeSet::new();
-    for line in occupied_raw.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 2 {
-            if let Ok(d) = parts[1].parse::<i32>() {
-                if d >= 0 {
-                    occupied.insert(d as usize);
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &(pid, ppid) in &pairs {
+                if pid > 0 && set.contains(&ppid) && !set.contains(&pid) {
+                    set.push(pid);
+                    changed = true;
                 }
             }
         }
     }
-    let chosen = all_desktops
-        .iter()
-        .find(|(idx, _)| Some(*idx) != active_idx && !occupied.contains(idx))?;
-    let idx_str = chosen.0.to_string();
-    run_cmd("wmctrl", &["-i", "-r", handle, "-t", &idx_str]).ok()?;
-    let _ = run_cmd(
-        "wmctrl",
-        &[
-            "-i",
-            "-r",
-            handle,
-            "-b",
-            "add,maximized_vert,maximized_horz",
-        ],
-    );
-    super::invalidate_window_cache();
-    Some(chosen.1.clone())
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cmdline_needle;
+    }
+    set
 }
 
-fn move_window_to_empty_desktop_kde(handle: &str) -> Option<String> {
+/// Pre-arm a short-lived KWin Scripting `windowAdded` listener right BEFORE
+/// spawning a new GUI process on KDE Wayland so the window is moved to an empty
+/// virtual desktop on frame 0 (before tiling scripts like Polonium can split the
+/// user's active screen and before focus leaves the user's window).
+pub fn arm_kde_pre_spawn_catcher() {
+    if detect_linux_backend() != DisplayBackend::LinuxWaylandKde {
+        return;
+    }
+    let seq = KWIN_SCRIPT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let plugin = format!("rune_catch_{}_{}", std::process::id(), seq);
+    let preferred_id = {
+        crate::panic::lock(&AI_DESKTOP_ID)
+            .clone()
+            .unwrap_or_default()
+    };
+    let pref_lit = serde_json::to_string(&preferred_id).unwrap_or_else(|_| "\"\"".into());
+    let js = format!(
+        r#"
+var prefId = {pref_lit};
+var userDesk = workspace.currentDesktop;
+var prevActive = workspace.activeWindow;
+var existing = {{}};
+var initWins = workspace.windowList();
+for (var i = 0; i < initWins.length; i++) {{
+    existing[String(initWins[i].internalId)] = true;
+}}
+var desktops = workspace.desktops || [];
+var chosen = null;
+if (desktops.length > 1) {{
+    if (prefId) {{
+        for (var d = 0; d < desktops.length; d++) {{
+            if (String(desktops[d].id) === prefId && desktops[d] !== userDesk) {{
+                chosen = desktops[d];
+                break;
+            }}
+        }}
+    }}
+    if (!chosen) {{
+        for (var d = 0; d < desktops.length; d++) {{
+            var desk = desktops[d];
+            if (desk === userDesk) continue;
+            var busy = false;
+            for (var i = 0; i < initWins.length; i++) {{
+                var w = initWins[i];
+                if (w.desktopWindow || w.dock || w.onAllDesktops) continue;
+                var wds = w.desktops || [];
+                for (var j = 0; j < wds.length; j++) {{
+                    if (wds[j] === desk) {{ busy = true; break; }}
+                }}
+                if (busy) break;
+            }}
+            if (!busy) {{ chosen = desk; break; }}
+        }}
+    }}
+}}
+if (chosen) {{
+    var handled = false;
+    workspace.windowAdded.connect(function(w) {{
+        if (handled || !w || w.desktopWindow || w.dock || w.specialWindow) return;
+        var wid = String(w.internalId);
+        if (existing[wid]) return;
+        handled = true;
+        w.desktops = [chosen];
+        if (typeof w.setMaximize === "function") {{
+            w.setMaximize(true, true);
+        }}
+        if (prevActive && workspace.currentDesktop === userDesk) {{
+            workspace.activeWindow = prevActive;
+        }}
+    }});
+}}
+"#
+    );
+    let py = r#"
+import sys, os, tempfile, time, dbus
+js_code = sys.stdin.read()
+plugin = sys.argv[1]
+bus = dbus.SessionBus()
+fd, path = tempfile.mkstemp(prefix="rune-catch-", suffix=".js")
+os.write(fd, js_code.encode("utf-8"))
+os.close(fd)
+try:
+    kwin = bus.get_object("org.kde.KWin", "/Scripting")
+    sc = dbus.Interface(kwin, "org.kde.kwin.Scripting")
+    sid = sc.loadScript(path, plugin, signature="ss")
+    sobj = bus.get_object("org.kde.KWin", "/Scripting/Script" + str(sid))
+    dbus.Interface(sobj, "org.kde.kwin.Script").run()
+finally:
+    try:
+        os.unlink(path)
+    except Exception:
+        pass
+"#;
+    // Load synchronously in ~15ms so the KWin hook is guaranteed active BEFORE `spawn()`,
+    // then unload in a detached background thread after 8 seconds.
+    if run_cmd_with_stdin("python3", &["-c", py, &plugin], &js).is_ok() {
+        let unload_plugin = plugin;
+        let _ = std::thread::Builder::new()
+            .name("cu-kwin-unload".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_secs(8));
+                let un_py = "import sys, dbus; dbus.Interface(dbus.SessionBus().get_object('org.kde.KWin', '/Scripting'), 'org.kde.kwin.Scripting').unloadScript(sys.argv[1])";
+                let _ = run_cmd("python3", &["-c", un_py, &unload_plugin]);
+            });
+    }
+}
+
+pub fn restore_active_window_linux(backend: DisplayBackend, prev_handle: Option<&str>) {
+    let Some(prev) = prev_handle.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    match backend {
+        DisplayBackend::LinuxX11 => {
+            let _ = run_cmd("xdotool", &["windowactivate", prev]);
+        }
+        DisplayBackend::LinuxWaylandSway => {
+            let _ = run_cmd("swaymsg", &[&format!("[con_id={prev}] focus")]);
+        }
+        DisplayBackend::LinuxWaylandHyprland => {
+            let _ = run_cmd(
+                "hyprctl",
+                &["dispatch", "focuswindow", &format!("address:{prev}")],
+            );
+        }
+        DisplayBackend::LinuxWaylandKde => {
+            kde_restore_desktop_and_window(None, Some(prev));
+        }
+        _ => {}
+    }
+}
+
+fn window_looks_like_browser(handle: &str) -> bool {
+    find_matching_window(Some(handle)).is_some_and(|w| {
+        let a = w.app.to_ascii_lowercase();
+        let t = w.title.to_ascii_lowercase();
+        a.contains("chrome")
+            || a.contains("chromium")
+            || a.contains("brave")
+            || a.contains("edge")
+            || a.contains("vivaldi")
+            || t.contains("chrome")
+            || t.contains("chromium")
+    })
+}
+
+/// Silently move a window onto an empty virtual desktop (and maximize it there)
+/// WITHOUT switching the user's currently displayed virtual desktop, while
+/// restoring focus to `prev_active` if startup stole it.
+pub fn move_window_to_empty_desktop_silent(
+    backend: DisplayBackend,
+    handle: &str,
+    prev_active: Option<&str>,
+) -> Option<String> {
+    let target = handle.trim();
+    if target.is_empty() {
+        restore_active_window_linux(backend, prev_active);
+        return None;
+    }
+    let placed = match backend {
+        DisplayBackend::LinuxWaylandKde => move_window_to_empty_desktop_kde(target, prev_active),
+        DisplayBackend::LinuxX11 => move_window_to_empty_desktop_x11(target, prev_active),
+        DisplayBackend::LinuxWaylandSway => move_window_to_empty_desktop_sway(target, prev_active),
+        DisplayBackend::LinuxWaylandHyprland => {
+            move_window_to_empty_desktop_hyprland(target, prev_active)
+        }
+        _ => None,
+    };
+    if placed.is_none() {
+        restore_active_window_linux(backend, prev_active);
+    }
+    placed
+}
+
+fn move_window_to_empty_desktop_sway(handle: &str, prev_active: Option<&str>) -> Option<String> {
+    // On Sway, browser windows use CDP `Page.captureScreenshot` (independent of
+    // active output), so moving them to workspace 9 keeps the user's tiling layout
+    // untouched. For native apps on single-workspace headless Sway, only move if
+    // multiple workspaces already exist so `grim` region capture still sees them.
+    let ws_raw = run_cmd("swaymsg", &["-t", "get_workspaces"]).ok()?;
+    let ws_arr: Vec<Value> = serde_json::from_str(&ws_raw).ok()?;
+    let multi_ws = ws_arr.len() > 1;
+    if !window_looks_like_browser(handle) && !multi_ws {
+        restore_active_window_linux(DisplayBackend::LinuxWaylandSway, prev_active);
+        return None;
+    }
+    let active_name = ws_arr
+        .iter()
+        .find(|w| w["focused"].as_bool() == Some(true))
+        .and_then(|w| w["name"].as_str())
+        .unwrap_or("1");
+    let target_ws = if active_name == "9" { "8" } else { "9" };
+    run_cmd(
+        "swaymsg",
+        &[&format!(
+            "[con_id={handle}] move container to workspace number {target_ws}"
+        )],
+    )
+    .ok()?;
+    restore_active_window_linux(DisplayBackend::LinuxWaylandSway, prev_active);
+    super::invalidate_window_cache();
+    Some(format!("Workspace {target_ws}"))
+}
+
+fn move_window_to_empty_desktop_hyprland(
+    handle: &str,
+    prev_active: Option<&str>,
+) -> Option<String> {
+    if !window_looks_like_browser(handle) {
+        restore_active_window_linux(DisplayBackend::LinuxWaylandHyprland, prev_active);
+        return None;
+    }
+    run_cmd(
+        "hyprctl",
+        &[
+            "dispatch",
+            "movetoworkspacesilent",
+            &format!("9,address:{handle}"),
+        ],
+    )
+    .ok()?;
+    restore_active_window_linux(DisplayBackend::LinuxWaylandHyprland, prev_active);
+    super::invalidate_window_cache();
+    Some("Workspace 9".into())
+}
+
+fn move_window_to_empty_desktop_x11(handle: &str, prev_active: Option<&str>) -> Option<String> {
+    // Non-composited X11 WMs (such as Openbox) unmap windows on inactive desktops,
+    // which prevents `import -window` from reading native window pixels; CDP browsers
+    // render independently via Blink, so browsers always move to an empty desktop,
+    // while native X11 windows keep focus on `prev_active` and lower behind it.
+    if !window_looks_like_browser(handle) {
+        restore_active_window_linux(DisplayBackend::LinuxX11, prev_active);
+        return None;
+    }
+    if let Ok(desktops_raw) = run_cmd("wmctrl", &["-d"]) {
+        let mut active_idx: Option<usize> = None;
+        let mut all_desktops: Vec<(usize, String)> = Vec::new();
+        for line in desktops_raw.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() < 2 {
+                continue;
+            }
+            let Ok(idx) = parts[0].parse::<usize>() else {
+                continue;
+            };
+            let is_active = parts[1] == "*";
+            let name = parts
+                .last()
+                .copied()
+                .filter(|s| !s.is_empty() && *s != "N/A")
+                .map(String::from)
+                .unwrap_or_else(|| format!("Desktop {}", idx + 1));
+            if is_active {
+                active_idx = Some(idx);
+            }
+            all_desktops.push((idx, name));
+        }
+        if all_desktops.len() >= 2 {
+            let occupied_raw = run_cmd("wmctrl", &["-l"]).unwrap_or_default();
+            let mut occupied = std::collections::BTreeSet::new();
+            for line in occupied_raw.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 2 && parts[0] != handle {
+                    if let Ok(d) = parts[1].parse::<i32>() {
+                        if d >= 0 {
+                            occupied.insert(d as usize);
+                        }
+                    }
+                }
+            }
+            if let Some(chosen) = all_desktops
+                .iter()
+                .find(|(idx, _)| Some(*idx) != active_idx && !occupied.contains(idx))
+            {
+                let idx_str = chosen.0.to_string();
+                if run_cmd("wmctrl", &["-i", "-r", handle, "-t", &idx_str]).is_ok() {
+                    let _ = run_cmd(
+                        "wmctrl",
+                        &[
+                            "-i",
+                            "-r",
+                            handle,
+                            "-b",
+                            "add,maximized_vert,maximized_horz",
+                        ],
+                    );
+                    restore_active_window_linux(DisplayBackend::LinuxX11, prev_active);
+                    super::invalidate_window_cache();
+                    return Some(chosen.1.clone());
+                }
+            }
+        }
+    }
+    // Fallback via xdotool when `wmctrl` is not installed
+    if let (Ok(num_s), Ok(cur_s)) = (
+        run_cmd("xdotool", &["get_num_desktops"]),
+        run_cmd("xdotool", &["get_desktop"]),
+    ) {
+        let total = num_s.trim().parse::<usize>().unwrap_or(1);
+        let cur = cur_s.trim().parse::<usize>().unwrap_or(0);
+        if total >= 2 {
+            let target_idx = if cur == total - 1 { 0 } else { total - 1 };
+            let idx_str = target_idx.to_string();
+            if run_cmd("xdotool", &["set_desktop_for_window", handle, &idx_str]).is_ok() {
+                restore_active_window_linux(DisplayBackend::LinuxX11, prev_active);
+                super::invalidate_window_cache();
+                return Some(format!("Desktop {}", target_idx + 1));
+            }
+        }
+    }
+    restore_active_window_linux(DisplayBackend::LinuxX11, prev_active);
+    None
+}
+
+fn move_window_to_empty_desktop_kde(handle: &str, prev_active: Option<&str>) -> Option<String> {
     let seq = KWIN_SCRIPT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let svc = format!("org.rune.KWinPlace_{}_{}", std::process::id(), seq);
     let preferred_id = {
@@ -933,19 +1258,21 @@ fn move_window_to_empty_desktop_kde(handle: &str) -> Option<String> {
     };
     let target_lit = serde_json::to_string(handle).ok()?;
     let pref_lit = serde_json::to_string(&preferred_id).ok()?;
+    let prev_lit = serde_json::to_string(prev_active.unwrap_or("")).ok()?;
     let js = format!(
         r#"
 var target = {target_lit};
 var prefId = {pref_lit};
+var prevId = {prev_lit};
 var wins = workspace.windowList();
 var desktops = workspace.desktops || [];
 var cur = workspace.currentDesktop;
 var targetWin = null;
+var prevWin = null;
 for (var i = 0; i < wins.length; i++) {{
-    if (String(wins[i].internalId) === target) {{
-        targetWin = wins[i];
-        break;
-    }}
+    var wid = String(wins[i].internalId);
+    if (wid === target) targetWin = wins[i];
+    if (prevId && wid === prevId) prevWin = wins[i];
 }}
 var out = {{ ok: false }};
 if (targetWin && desktops.length > 1) {{
@@ -983,12 +1310,17 @@ if (targetWin && desktops.length > 1) {{
         if (typeof targetWin.setMaximize === "function") {{
             targetWin.setMaximize(true, true);
         }}
+        if (prevWin && prevWin !== targetWin) {{
+            workspace.activeWindow = prevWin;
+        }}
         out = {{
             ok: true,
             id: String(chosen.id || ""),
             name: String(chosen.name || ("Desktop " + (desktops.indexOf(chosen) + 1)))
         }};
     }}
+}} else if (prevWin && prevWin !== targetWin) {{
+    workspace.activeWindow = prevWin;
 }}
 callDBus("{svc}", "/Receiver", "org.rune.KWinPlace", "Report", JSON.stringify(out));
 "#

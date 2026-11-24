@@ -81,6 +81,9 @@ Field { key:"process_control.truncate_head_bytes", default:"1536", kind:Count(10
 Field { key:"process_control.truncate_tail_bytes", default:"1536", kind:Count(100,1000000), help:"Ending payload bytes preserved when truncated." },
 Field { key:"computer_use.enabled", default:"true", kind:Bool, help:"Enable desktop GUI and browser automation (`computer_use`) for the main agent. Enabled by default; requires image modality enabled in Alt+C." },
 Field { key:"computer_use.humanize_cursor", default:"true", kind:Bool, help:"Move the desktop pointer along a smooth curved trajectory instead of teleporting instantaneously." },
+Field { key:"computer_use.max_output_chars", default:"30000", kind:Count(100,10000000), help:"Maximum model-visible characters for computer_use results before truncation." },
+Field { key:"computer_use.truncate_head_bytes", default:"1536", kind:Count(100,1000000), help:"Beginning computer_use output bytes preserved when truncated." },
+Field { key:"computer_use.truncate_tail_bytes", default:"1536", kind:Count(100,1000000), help:"Ending computer_use output bytes preserved when truncated." },
 Field { key:"tools.max_actions_per_response", default:"20", kind:Count(1,100), help:"Maximum tool calls allowed per response." },
 Field { key:"scan.max_entries", default:"200000", kind:Count(1,10000000), help:"Most files one find_files or search_text call goes through, however many of them match; past it the search stops there. A limit on work, apart from the result limits (matches)." },
 Field { key:"scan.max_depth", default:"32", kind:Count(1,256), help:"Deepest folder level find_files and search_text descend into; folders below it are not searched." },
@@ -199,6 +202,10 @@ pub const FIXED: &[&str] = &[
     "checkpoint.diff.max_cells",
     // How many capability results one page returns.
     "discover_capabilities.page_size",
+    // Desktop/browser automation output truncation budgets.
+    "computer_use.max_output_chars",
+    "computer_use.truncate_head_bytes",
+    "computer_use.truncate_tail_bytes",
     // The output floor a reasoning auxiliary model is given.
     "auxiliary.mandatory_reasoning_output_tokens",
     // The screen: frame clock, key decoding, colour probe, panel split, footer
@@ -2572,6 +2579,7 @@ mod tests {
         for section in [
             "terminal",
             "process_control",
+            "computer_use",
             "discover_capabilities",
             "read_mcp_resource",
         ] {
@@ -2580,7 +2588,7 @@ mod tests {
                 "{section}"
             );
         }
-        for section in ["terminal", "process_control"] {
+        for section in ["terminal", "process_control", "computer_use"] {
             for key in ["truncate_head_bytes", "truncate_tail_bytes"] {
                 assert!(
                     field(&format!("{section}.{key}")).is_some(),

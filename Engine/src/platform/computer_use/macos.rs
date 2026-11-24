@@ -60,6 +60,11 @@ mod ffi {
     pub const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
     pub const K_CG_SCROLL_EVENT_UNIT_LINE: u32 = 1;
 
+    pub const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
+    pub const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
+    pub const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
+    pub const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         pub fn CFGetTypeID(cf: *const c_void) -> usize;
@@ -106,6 +111,17 @@ mod ffi {
             wheel_count: u32,
             wheel1: i32,
         ) -> *mut c_void;
+        pub fn CGEventCreateKeyboardEvent(
+            source: *const c_void,
+            virtual_key: u16,
+            key_down: bool,
+        ) -> *mut c_void;
+        pub fn CGEventKeyboardSetUnicodeString(
+            event: *mut c_void,
+            string_length: usize,
+            unicode_string: *const u16,
+        );
+        pub fn CGEventSetFlags(event: *mut c_void, flags: u64);
         pub fn CGEventPost(tap: u32, event: *mut c_void);
     }
 
@@ -950,8 +966,36 @@ pub fn pointer_scroll(delta: i32) -> Result<()> {
     }
 }
 
-fn macos_string(text: &str) -> String {
-    text.replace('\\', "\\\\").replace('"', "\\\"")
+#[cfg(target_os = "macos")]
+fn post_key_vk(vk: u16, flags: u64) {
+    unsafe {
+        for down in [true, false] {
+            let ev = ffi::CGEventCreateKeyboardEvent(std::ptr::null(), vk, down);
+            if !ev.is_null() {
+                if flags != 0 {
+                    ffi::CGEventSetFlags(ev, flags);
+                }
+                ffi::CGEventPost(ffi::K_CG_HID_EVENT_TAP, ev);
+                ffi::CFRelease(ev);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn post_unicode_char(ch: char) {
+    let mut utf16 = [0u16; 2];
+    let encoded = ch.encode_utf16(&mut utf16);
+    unsafe {
+        for down in [true, false] {
+            let ev = ffi::CGEventCreateKeyboardEvent(std::ptr::null(), 0, down);
+            if !ev.is_null() {
+                ffi::CGEventKeyboardSetUnicodeString(ev, encoded.len(), encoded.as_ptr());
+                ffi::CGEventPost(ffi::K_CG_HID_EVENT_TAP, ev);
+                ffi::CFRelease(ev);
+            }
+        }
+    }
 }
 
 pub fn type_text(text: &str) -> Result<()> {
@@ -961,39 +1005,24 @@ pub fn type_text(text: &str) -> Result<()> {
                 .into(),
         ));
     }
-    let mut lines = Vec::new();
-    let mut buf = String::new();
-    let flush = |buf: &mut String, lines: &mut Vec<String>| {
-        if !buf.is_empty() {
-            let escaped = macos_string(buf);
-            lines.push(format!("keystroke \"{escaped}\""));
-            buf.clear();
-        }
-    };
-    for ch in text.chars() {
-        match ch {
-            '\n' => {
-                flush(&mut buf, &mut lines);
-                lines.push("key code 36".into());
+    #[cfg(target_os = "macos")]
+    {
+        for ch in text.chars() {
+            match ch {
+                '\n' => post_key_vk(36, 0),
+                '\r' => {}
+                '\t' => post_key_vk(48, 0),
+                other => post_unicode_char(other),
             }
-            '\r' => {}
-            '\t' => {
-                flush(&mut buf, &mut lines);
-                lines.push("key code 48".into());
-            }
-            _ => buf.push(ch),
+            std::thread::sleep(Duration::from_millis(2));
         }
+        Ok(())
     }
-    flush(&mut buf, &mut lines);
-    if lines.is_empty() {
-        return Ok(());
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = text;
+        Err(Error::invalid("macOS type_text called on non-macOS"))
     }
-    let script = format!(
-        "tell application \"System Events\"\n{}\nend tell",
-        lines.join("\n")
-    );
-    run_cmd("osascript", &["-e", &script])?;
-    Ok(())
 }
 
 pub fn key_press(chord: &KeyChord) -> Result<()> {
@@ -1003,19 +1032,97 @@ pub fn key_press(chord: &KeyChord) -> Result<()> {
                 .into(),
         ));
     }
-    let script = format!(
-        "tell application \"System Events\" to {}",
-        chord.apple_script()
-    );
-    run_cmd("osascript", &["-e", &script])?;
-    Ok(())
+    #[cfg(target_os = "macos")]
+    {
+        let mut flags = 0u64;
+        if chord.shift {
+            flags |= ffi::K_CG_EVENT_FLAG_MASK_SHIFT;
+        }
+        if chord.ctrl {
+            flags |= ffi::K_CG_EVENT_FLAG_MASK_CONTROL;
+        }
+        if chord.alt {
+            flags |= ffi::K_CG_EVENT_FLAG_MASK_ALTERNATE;
+        }
+        if chord.meta {
+            flags |= ffi::K_CG_EVENT_FLAG_MASK_COMMAND;
+        }
+        if let Some(vk) = macos_key_code(&chord.key).map(|c| c as u16) {
+            post_key_vk(vk, flags);
+            return Ok(());
+        }
+        if flags == 0 && chord.key.chars().count() == 1 {
+            if let Some(ch) = chord.key.chars().next() {
+                post_unicode_char(ch);
+                return Ok(());
+            }
+        }
+        let script = format!(
+            "tell application \"System Events\" to {}",
+            chord.apple_script()
+        );
+        run_cmd("osascript", &["-e", &script])?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = chord;
+        Err(Error::invalid("macOS key_press called on non-macOS"))
+    }
 }
 
 pub fn macos_key_code(key: &str) -> Option<u32> {
     Some(match key {
+        "a" => 0,
+        "s" => 1,
+        "d" => 2,
+        "f" => 3,
+        "h" => 4,
+        "g" => 5,
+        "z" => 6,
+        "x" => 7,
+        "c" => 8,
+        "v" => 9,
+        "b" => 11,
+        "q" => 12,
+        "w" => 13,
+        "e" => 14,
+        "r" => 15,
+        "y" => 16,
+        "t" => 17,
+        "1" => 18,
+        "2" => 19,
+        "3" => 20,
+        "4" => 21,
+        "6" => 22,
+        "5" => 23,
+        "=" => 24,
+        "9" => 25,
+        "7" => 26,
+        "-" => 27,
+        "8" => 28,
+        "0" => 29,
+        "]" => 30,
+        "o" => 31,
+        "u" => 32,
+        "[" => 33,
+        "i" => 34,
+        "p" => 35,
         "return" => 36,
+        "l" => 37,
+        "j" => 38,
+        "'" => 39,
+        "k" => 40,
+        ";" => 41,
+        "\\" => 42,
+        "," => 43,
+        "/" => 44,
+        "n" => 45,
+        "m" => 46,
+        "." => 47,
         "tab" => 48,
         "space" => 49,
+        "`" => 50,
         "backspace" => 51,
         "escape" => 53,
         "delete" => 117,

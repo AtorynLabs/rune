@@ -102,6 +102,7 @@ jobs:
             export WAYLAND_DISPLAY=$(basename $(ls "$XDG_RUNTIME_DIR"/wayland-* | grep -v lock | head -1))
             export SWAYSOCK=$(ls "$XDG_RUNTIME_DIR"/sway-ipc.* | head -1)
             cargo test -p runeengine --test computer_use_gui_e2e --locked -- --ignored --nocapture
+            cargo test -p runeengine --test computer_use_exhaustive_e2e --locked -- --ignored --nocapture
           '
 
       - name: Run real GUI & Browser E2E on Windows (WinForms + UIA + PrintWindow + Chrome/Edge CDP)
