@@ -1094,19 +1094,40 @@ $form.Add_Shown({{
     }
 
     // 5. Native Win32 `SendInput` foreground pixel click + Unicode typing batch
-    let shot_w = shot_detail["width"].as_u64().unwrap_or(dims.0 as u64) as i32;
-    let entry_x = shot_w / 2;
-    let entry_y = 44;
-    let btn_x = shot_w / 2;
-    let btn_y = 100;
+    let win_info = cu::find_matching_window(Some(&handle)).expect("WinForms window info");
+    let edit_el = elems
+        .iter()
+        .find(|e| e["editable"].as_bool() == Some(true))
+        .expect("editable Edit element in UIA tree");
+    let apply_el = elems
+        .iter()
+        .find(|e| e["name"].as_str().unwrap_or("").contains("ApplyFix"))
+        .expect("ApplyFix Button element in UIA tree");
+    let shot_w = shot_detail["width"].as_u64().unwrap_or(dims.0 as u64) as f64;
+    let shot_h = shot_detail["height"].as_u64().unwrap_or(dims.1 as u64) as f64;
+    let to_img = |el: &Value| -> (i32, i32) {
+        let cx =
+            el["x"].as_i64().unwrap_or(0) as f64 + el["width"].as_u64().unwrap_or(0) as f64 / 2.0;
+        let cy =
+            el["y"].as_i64().unwrap_or(0) as f64 + el["height"].as_u64().unwrap_or(0) as f64 / 2.0;
+        let ix =
+            ((cx - win_info.x as f64) * shot_w / (win_info.width.max(1) as f64)).round() as i32;
+        let iy =
+            ((cy - win_info.y as f64) * shot_h / (win_info.height.max(1) as f64)).round() as i32;
+        (ix, iy)
+    };
+    let (entry_x, entry_y) = to_img(edit_el);
+    let (btn_x, btn_y) = to_img(apply_el);
     let (ok_fg, sum_fg, cont_fg, _) = h.invoke(json!({
         "operation": "batch",
         "window_handle": handle,
         "actions": [
             { "operation": "click", "x": entry_x, "y": entry_y },
+            { "operation": "wait", "wait_ms": 60 },
             { "operation": "key_press", "key": "ctrl+a" },
             { "operation": "key_press", "key": "BackSpace" },
             { "operation": "type_text", "text": "WinSendInputFFI" },
+            { "operation": "wait", "wait_ms": 60 },
             { "operation": "click", "x": btn_x, "y": btn_y }
         ]
     }));
