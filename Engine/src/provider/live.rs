@@ -1916,7 +1916,9 @@ mod tests {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let server = std::thread::spawn(move || {
+            let mut held_stalled = None;
             for n in 0..3 {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket
@@ -1955,14 +1957,17 @@ mod tests {
                         .unwrap();
                     }
                     1 => {
-                        // Attempt 2: server opens SSE and stalls past stream_idle_timeout.
+                        // Attempt 2: server opens SSE and stays silent past
+                        // stream_idle_timeout; keep the socket open in the
+                        // background so `listener.accept()` is immediately ready
+                        // for Attempt 3 the instant the client retries.
                         write!(
                             socket,
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: keep-alive\r\n\r\n"
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
                         )
                         .unwrap();
                         socket.flush().unwrap();
-                        std::thread::sleep(Duration::from_millis(120));
+                        held_stalled = Some(socket);
                     }
                     _ => {
                         // Attempt 3: clean answer.
@@ -1976,6 +1981,8 @@ mod tests {
                     }
                 }
             }
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            drop(held_stalled);
         });
 
         let mut cfg = preset("9router").unwrap().build("");
@@ -1988,7 +1995,7 @@ mod tests {
         settings.config.store(
             crate::settings::configuration::Configuration::from_values(serde_json::json!({
                 "retry": { "max_attempts": 3, "initial_delay": "1ms", "max_delay": "2ms" },
-                "network": { "stream_idle_timeout": "50ms", "catalog_ttl": "1h" }
+                "network": { "stream_idle_timeout": "300ms", "catalog_ttl": "1h" }
             }))
             .unwrap(),
         );
@@ -2014,11 +2021,16 @@ mod tests {
             Flow::Continue
         })
         .unwrap();
+        let _ = release_tx.send(());
         server.join().unwrap();
         assert_eq!(answer, "recovered");
         assert!(
-            retries.len() >= 2,
-            "both thought-only drop and stall must retry: {retries:?}"
+            retries.iter().any(|r| r.contains("Abnormal end stream")),
+            "thought-only drop must retry: {retries:?}"
+        );
+        assert!(
+            retries.iter().any(|r| r.contains("Stream stalled")),
+            "idle stall must retry: {retries:?}"
         );
     }
 }
