@@ -209,7 +209,7 @@ fn search(
                     w.wait.as_secs(),
                     if w.rotated { " with the next key" } else { "" }
                 ),
-                detail(json!({ "attempt": w.attempt, "reason": w.reason })),
+                detail(json!({ "attempt": w.attempt, "reason": w.reason, "raw": w.raw_error })),
             );
         }
         crate::retry::Go::On
@@ -253,7 +253,7 @@ fn search(
             LogLevel::Error,
             "search_failed",
             format!("{} · {e}", route.name),
-            detail(json!({ "error": e.code(), "ms": ms })),
+            detail(json!({ "error": e.code(), "ms": ms, "raw": e.raw_log_payload() })),
         ),
     }
     result

@@ -62,6 +62,7 @@ fn found(response: &Response) -> Result<Read> {
         return Err(Error::Rejected {
             status,
             message: format!("serpstack: {why}"),
+            raw_body: serde_json::to_string_pretty(data).ok(),
         });
     }
     Ok(Read::Found(Found {

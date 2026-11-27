@@ -34,6 +34,7 @@ pub fn publish(rt: &Runtime, session: i64) {
             spend: usage.spend,
             priced: usage.priced_calls,
             unpriced: usage.unpriced_calls,
+            unpriced_models: usage.unpriced_models,
         });
     }
 }

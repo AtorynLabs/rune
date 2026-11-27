@@ -740,6 +740,38 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
         left_w
     };
 
+    let top_pad = footer.first().is_some_and(|l| l.is_empty());
+    let panel_extra = usize::from(split && top_pad);
+
+    // Build the slash palette before laying out the chat viewport so `/ option`
+    // lives in-flow as part of the user input area rather than painting over
+    // the conversation:
+    //   - When at the bottom (`scroll == 0`), the chat shifts upward above the
+    //     1-row padding gap + palette so the newest chat line stays visible.
+    //   - When scrolled mid-transcript (`scroll > 0`), `scroll_anchor` keeps
+    //     the reader's current line anchored without jumping, and the reader
+    //     can scroll all the way down to reveal every row above the 1-row gap.
+    //   - The right-hand sidebar keeps its full `content_rows + panel_extra`
+    //     height untouched.
+    let mut palette_sink = Sink::default();
+    if app.searching() {
+        let max_palette = if app.panel == Panel::None {
+            content_rows.saturating_sub(1)
+        } else {
+            content_rows + usize::from(top_pad)
+        };
+        if max_palette > 0 {
+            palette(app, text_w, text_w, max_palette, &mut palette_sink);
+        }
+    }
+    let palette_n = palette_sink.lines.len();
+    let in_flow_palette = palette_n > 0 && app.panel == Panel::None;
+    let chat_rows = if in_flow_palette {
+        content_rows.saturating_sub(palette_n).max(1)
+    } else {
+        content_rows
+    };
+
     // The transcript is kept, not rebuilt. A reader who has scrolled up is
     // asking for history, so the whole of it is laid out at once (`whole` —
     // without it the anchor this frame must find can sit in a part of the
@@ -778,7 +810,12 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
     // conversation each keep their own place (`PanelView`): the one covered is
     // left exactly where its reader left it.
     let total = left_lines.len();
-    let max_top = total.saturating_sub(content_rows);
+    let viewport_rows = if panel_sink.is_some() {
+        content_rows
+    } else {
+        chat_rows
+    };
+    let max_top = total.saturating_sub(viewport_rows);
     let top = if let Some(doc) = &panel_sink {
         app.panel_view.top(app.panel, doc, text_w, content_rows)
     } else {
@@ -787,14 +824,14 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
         let top = chat_top(app, tx, max_top);
         app.scroll = max_top.saturating_sub(top);
         app.drawn_rows = total;
-        app.drawn_viewport = content_rows;
+        app.drawn_viewport = chat_rows;
         app.scroll_anchor = (app.scroll > 0)
-            .then(|| anchor_at(tx, top, content_rows))
+            .then(|| anchor_at(tx, top, chat_rows))
             .flatten();
         top
     };
     let visible: &[String] = if top < left_lines.len() {
-        let end = (top + content_rows).min(left_lines.len());
+        let end = (top + viewport_rows).min(left_lines.len());
         &left_lines[top..end]
     } else {
         &[]
@@ -804,14 +841,14 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
     let mut hits: Vec<Hit> = left_owner
         .iter()
         .skip(top)
-        .take(content_rows)
+        .take(viewport_rows)
         .copied()
         .collect();
     hits.resize(content_rows, Hit::None);
     let mut copy: Vec<Vec<Span>> = left_copy
         .iter()
         .skip(top)
-        .take(content_rows)
+        .take(viewport_rows)
         .cloned()
         .collect();
     copy.resize(content_rows, Vec::new());
@@ -830,11 +867,6 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
     }
 
     let mut lines: Vec<String> = Vec::with_capacity(rows);
-    // The blank row above the composer separates the chat from the input box;
-    // it is not the panel's to lose (owner, 2026-11-13). In a split frame the
-    // panel runs on through it down to the composer's top border.
-    let top_pad = footer.first().is_some_and(|l| l.is_empty());
-    let panel_extra = usize::from(split && top_pad);
     let right = if split {
         // The panel gets the content rows minus the heading it draws above the
         // plan, and it is told its height so it can decide what to hide and say
@@ -869,7 +901,11 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
         // single frame row: an embedded newline causes the terminal's hardware
         // cursor to jump down a row, leaving the current row's right border and
         // split divider stranded on the line below.
-        let raw_l = visible.get(i).map(|s| s.as_str()).unwrap_or("");
+        let raw_l = if i < viewport_rows {
+            visible.get(i).map(|s| s.as_str()).unwrap_or("")
+        } else {
+            ""
+        };
         let safe_l = if raw_l.contains('\n') || raw_l.contains('\r') {
             raw_l.replace(['\r', '\n'], " ")
         } else {
@@ -902,7 +938,7 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
     }
     app.jump_hint = None;
     let hint = jump_hint(app, text_w);
-    if top_pad {
+    if top_pad && !in_flow_palette {
         // The padding row: the jump hint (when up) on the chat side, directly
         // above the input box, and the panel's own row beside it.
         let left_pad = hint
@@ -929,10 +965,46 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
         } else {
             footer[0] = left_pad;
         }
+    } else if top_pad && split {
+        // Keep the sidebar row beside `footer[0]` intact; the palette loop
+        // below places the last palette line in the left column of `footer[0]`.
+        let raw_r = right
+            .lines
+            .get(content_rows)
+            .map(|s| s.replace(['\r', '\n'], " "))
+            .unwrap_or_default();
+        footer[0] = beside("", left_w, &ansi::tame(&raw_r), right_w);
+        if let (Some(row), Some(right_spans)) =
+            (footer_copy.first_mut(), right.copy.get(content_rows))
+        {
+            let first = left_w + 2;
+            row.extend(right_spans.iter().map(|span| Span {
+                columns: first + span.columns.start..(first + span.columns.end).min(cols),
+                region: Region::Sidebar,
+                source: span.source.clone(),
+            }));
+        }
     }
     if let Some((label, first)) = hint {
         let width = ansi::width(JUMP_HINT) as u16;
-        if top_pad {
+        if top_pad && in_flow_palette && chat_rows < content_rows {
+            // Place the jump hint cleanly in the 1-row gap above the in-flow
+            // slash palette so it neither covers chat rows nor collides with
+            // palette entries.
+            let at = chat_rows;
+            let row = ansi::overlay("", first as usize - 1, &label);
+            let right_row = right
+                .lines
+                .get(at)
+                .map(|r| ansi::tame(&r.replace(['\r', '\n'], " ")));
+            lines[at] = match &right_row {
+                Some(r) if split => beside(&row, left_w, r, right_w),
+                _ if split => beside(&row, left_w, "", right_w),
+                _ => row,
+            };
+            let screen_row = at as u16 + 1;
+            app.jump_hint = Some((screen_row, first + 1, first + width));
+        } else if top_pad && !in_flow_palette {
             let screen_row = content_rows as u16 + 1;
             app.jump_hint = Some((screen_row, first + 1, first + width));
         } else {
@@ -940,7 +1012,7 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
             // own columns and one blank on each side (owner, 2026-10-09): the rest
             // of that row stays readable and clickable, and the side panel beside
             // it keeps its row.
-            let at = content_rows - 1;
+            let at = viewport_rows.saturating_sub(1);
             let row = ansi::overlay(&lefts[at], first as usize - 1, &label);
             let right_row = right
                 .lines
@@ -957,66 +1029,53 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
     }
     hits.extend(footer_hits);
     hits.resize(lines.len() + footer.len(), Hit::None);
-    // The slash palette floats above the content instead of taking rows from
-    // the frame. It used to be stacked into the footer, which shrank the
-    // content area — and with it the side panel, whose bottom rows were cut
-    // for as long as the palette was open (`/` made the whole screen jump).
-    // An overlay takes no rows from anything: what it covers is painted over,
-    // and comes back the moment it closes. In a split frame it covers the
-    // **left column only** — the panel beside it keeps every row, divider
-    // included, rebuilt here from the same `right` rows the frame used.
-    //
-    // Where a top padding row separates the chat from the composer, the
-    // palette extends through it to sit directly against the composer's top
-    // border (owner, 2026-11-13). There is no blank gap between the palette
-    // and the input box; when the palette closes, the padding row returns.
-    if app.searching() {
-        let mut palette_sink = Sink::default();
+    // Place the slash palette flush against the composer's top border. When
+    // viewing the main chat (`app.panel == Panel::None`), `chat_rows` already
+    // reserved exact space above the 1-row gap (`lines[chat_rows]`), so the
+    // palette never obscures chat rows while the sidebar keeps every row.
+    if palette_n > 0 {
         let avail_palette = content_rows + usize::from(top_pad);
-        palette(app, text_w, cols, avail_palette, &mut palette_sink);
-        let n = palette_sink.lines.len();
-        if n > 0 && n <= avail_palette {
-            let base = avail_palette - n;
-            for (i, line) in palette_sink.lines.into_iter().enumerate() {
-                let at = base + i;
-                let covered = if split {
-                    let raw_r = right.lines.get(at).map(|s| s.as_str()).unwrap_or("");
-                    let safe_r = if raw_r.contains('\n') || raw_r.contains('\r') {
-                        raw_r.replace(['\r', '\n'], " ")
-                    } else {
-                        raw_r.to_string()
-                    };
-                    beside(
-                        &ansi::truncate(&line, text_w),
-                        left_w,
-                        &ansi::tame(&safe_r),
-                        right_w,
-                    )
+        let n = palette_n.min(avail_palette);
+        let base = avail_palette - n;
+        for (i, line) in palette_sink.lines.into_iter().take(n).enumerate() {
+            let at = base + i;
+            let covered = if split {
+                let raw_r = right.lines.get(at).map(|s| s.as_str()).unwrap_or("");
+                let safe_r = if raw_r.contains('\n') || raw_r.contains('\r') {
+                    raw_r.replace(['\r', '\n'], " ")
                 } else {
-                    line
+                    raw_r.to_string()
                 };
-                if at < content_rows {
-                    lines[at] = ansi::truncate(&covered, cols);
-                    hits[at] = palette_sink.owner[i];
-                    copy[at].retain(|span| span.region == Region::Sidebar);
-                    copy[at].extend(palette_sink.copy[i].iter().cloned().filter_map(|mut span| {
-                        span.columns.end = span.columns.end.min(text_w);
-                        (span.columns.start < span.columns.end).then_some(span)
-                    }));
-                } else {
-                    // at == content_rows: paints directly over the composer top padding row,
-                    // sitting flush against the composer border without an empty padding gap.
-                    footer[0] = ansi::truncate(&covered, cols);
-                    hits[content_rows] = palette_sink.owner[i];
-                    if let Some(target_spans) = footer_copy.first_mut() {
-                        target_spans.retain(|span| span.region == Region::Sidebar);
-                        target_spans.extend(palette_sink.copy[i].iter().cloned().filter_map(
-                            |mut span| {
-                                span.columns.end = span.columns.end.min(text_w);
-                                (span.columns.start < span.columns.end).then_some(span)
-                            },
-                        ));
-                    }
+                beside(
+                    &ansi::truncate(&line, text_w),
+                    left_w,
+                    &ansi::tame(&safe_r),
+                    right_w,
+                )
+            } else {
+                line
+            };
+            if at < content_rows {
+                lines[at] = ansi::truncate(&covered, cols);
+                hits[at] = palette_sink.owner[i];
+                copy[at].retain(|span| span.region == Region::Sidebar);
+                copy[at].extend(palette_sink.copy[i].iter().cloned().filter_map(|mut span| {
+                    span.columns.end = span.columns.end.min(text_w);
+                    (span.columns.start < span.columns.end).then_some(span)
+                }));
+            } else {
+                // at == content_rows: sits flush against the composer border
+                // without an empty gap between palette and input box.
+                footer[0] = ansi::truncate(&covered, cols);
+                hits[content_rows] = palette_sink.owner[i];
+                if let Some(target_spans) = footer_copy.first_mut() {
+                    target_spans.retain(|span| span.region == Region::Sidebar);
+                    target_spans.extend(palette_sink.copy[i].iter().cloned().filter_map(
+                        |mut span| {
+                            span.columns.end = span.columns.end.min(text_w);
+                            (span.columns.start < span.columns.end).then_some(span)
+                        },
+                    ));
                 }
             }
         }
@@ -1048,8 +1107,7 @@ fn jump_hint(app: &App, text_w: usize) -> Option<(String, u16)> {
     let covered = app.panel != Panel::None
         || app.pending.is_some()
         || app.questions.is_some()
-        || app.mcp_input.is_some()
-        || app.searching();
+        || app.mcp_input.is_some();
     if app.scroll == 0 || covered {
         return None;
     }
@@ -3137,11 +3195,13 @@ fn draw_step(app: &App, at: usize, tool: &Tool, is_last: bool, inner: usize, sin
                 Hit::Block(at),
                 vec![Span::new(first..inner + 2)],
             );
-            // A write that failed says so strictly by its red bullet and its
-            // counts — never leaking model-facing failure notices under the
-            // path (owner, 2026-10-08 & 2026-11-20). A patch that ran and found
-            // no single match still shows its attempted diff box.
-            if is_write && !bullet.ok {
+            // A write that failed, or a read whose path was not found, says so
+            // cleanly via its red bullet — never leaking model-facing
+            // `<tool_notice>` path hints into a giant yellow box under the path.
+            let is_clean_not_found = tool.name == "inspect_file"
+                && !bullet.ok
+                && tool.detail.as_ref().and_then(|d| d["code"].as_str()) == Some("not_found");
+            if (is_write && !bullet.ok) || is_clean_not_found {
                 if let Some(body @ steps::Body::Patch { .. }) = &bullet.body {
                     if tool.state.finished() {
                         draw_file_body(body, &bullet.target, open, is_last, inner, sink, at);
@@ -3297,7 +3357,7 @@ fn draw_sub_agents_step(
         }
         let item_open = open || tool.open_items.contains(&idx);
         let hit = Hit::SubAgentStep(at, idx);
-        let arrow = if item_open { "▾" } else { "▸" };
+        let bullet = "•";
         let mut meta = String::new();
         if !model.is_empty() {
             meta.push_str(&format!("  {FAINT}·{RESET} {MUTED}{model}{RESET}"));
@@ -3305,7 +3365,7 @@ fn draw_sub_agents_step(
         if !mode.is_empty() {
             meta.push_str(&format!(" {FAINT}· {mode}{RESET}"));
         }
-        let header = format!("{ACCENT}{arrow} {name}{RESET}{meta}");
+        let header = format!("{ACCENT}{bullet} {name}{RESET}{meta}");
         sink.content(&spine, &ansi::truncate(&header, room), "", hit);
 
         let wrapped: Vec<String> = if item_open {
@@ -4323,6 +4383,26 @@ fn stats(app: &App, width: usize) -> Sink {
             ),
             ansi::RESET
         ));
+    }
+    if !app.unpriced_models.is_empty() {
+        let val_w = width.saturating_sub(12).max(8);
+        for (i, model) in app.unpriced_models.iter().enumerate() {
+            if i == 0 {
+                out.push(format!(
+                    "{MUTED}Not Priced:{} {TEXT}{}{}",
+                    ansi::RESET,
+                    ansi::truncate(model, val_w),
+                    ansi::RESET
+                ));
+            } else {
+                out.push(format!(
+                    "{:<12}{TEXT}{}{}",
+                    "",
+                    ansi::truncate(model, val_w),
+                    ansi::RESET
+                ));
+            }
+        }
     }
     out
 }
@@ -11584,10 +11664,15 @@ mod tests {
             spend: 0.0,
             priced: 0,
             unpriced: 2,
+            unpriced_models: vec!["9router:ag/gemini-unpriced".into()],
         });
         let text = shown(&mut app);
         assert!(
             text.contains("not priced") && !text.contains("$0"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Not Priced: 9router:ag/gemini-unpriced"),
             "{text}"
         );
         assert!(!text.contains("requests not priced"), "{text}");
@@ -11598,10 +11683,22 @@ mod tests {
             spend: 0.0123,
             priced: 1,
             unpriced: 2,
+            unpriced_models: vec![
+                "9router:ag/gemini-unpriced".into(),
+                "TokenHarbor:deepseek-test".into(),
+            ],
         });
         let text = shown(&mut app);
         assert!(text.contains("$0.0123"), "{text}");
         assert!(text.contains("2 requests not priced"), "{text}");
+        assert!(
+            text.contains("Not Priced: 9router:ag/gemini-unpriced"),
+            "{text}"
+        );
+        assert!(
+            text.contains("            TokenHarbor:deepseek-test"),
+            "{text}"
+        );
 
         // The first model's price filled in: every request has one.
         app.on_event(runeengine::Event::Spend {
@@ -11609,10 +11706,12 @@ mod tests {
             spend: 0.0456,
             priced: 3,
             unpriced: 0,
+            unpriced_models: Vec::new(),
         });
         let text = shown(&mut app);
         assert!(text.contains("$0.0456"), "{text}");
         assert!(!text.contains("not priced"), "{text}");
+        assert!(!text.contains("Not Priced:"), "{text}");
 
         // A request's own usage never adds to it: the engine's total does.
         app.on_event(runeengine::Event::Usage {
@@ -11630,6 +11729,7 @@ mod tests {
                 spend: 0.5,
                 priced: 1,
                 unpriced: 12_345,
+                unpriced_models: vec!["9router:very-long-model-identifier-for-width-check".into()],
             });
             assert!(sidebar(&mut app, width, 1000)
                 .iter()
@@ -14983,7 +15083,7 @@ mod tests {
             "action": "Spawn 2 workers",
             "agents": [
                 {"name": "worker-a", "model": "p:m1", "mode": "read_only", "task": "Line A1\nLine A2\nLine A3\nLine A4\nLine A5"},
-                {"name": "worker-b", "model": "p:m2", "mode": "read_only", "task": "Line B1\nLine B2\nLine B3\nLine B4\nLine B5"}
+                {"name": "worker-b", "model": "p:m2", "mode": "read_only", "task": "Worker B detailed audit instructions spanning multiple lines so that when collapsed to two rows it clearly folds the final line B5_HIDDEN_WHEN_FOLDED out of view across eighty columns."}
             ]
         }));
         t.state = ToolState::Ok;
@@ -15007,8 +15107,17 @@ mod tests {
             "each worker must have its own Hit::SubAgentStep target"
         );
         assert!(
-            rendered.contains("▾ worker-a") && rendered.contains("▸ worker-b"),
-            "only clicked worker should show expanded marker: {rendered}"
+            rendered.contains("• worker-a") && rendered.contains("• worker-b"),
+            "sub-agent workers should use standard compact bullets instead of chevrons: {rendered}"
+        );
+        assert!(
+            !rendered.contains('▾') && !rendered.contains('▸'),
+            "chevrons must not be used for sub-agent workers: {rendered}"
+        );
+        assert!(
+            rendered.contains("more line(s) · click to expand")
+                && !rendered.contains("across eighty columns."),
+            "worker 1 must stay folded while worker 0 is expanded: {rendered}"
         );
     }
 
@@ -15032,5 +15141,103 @@ mod tests {
         );
         assert_eq!(tool.progress.removed, 2);
         assert_eq!(tool.progress.added, 3);
+    }
+
+    #[test]
+    fn slash_palette_is_in_flow_preserving_last_chat_line_at_bottom_and_anchor_when_scrolled() {
+        let mut app = test_app();
+        app.sidebar = true;
+        for n in 0..40 {
+            app.blocks.push(Block::Notice {
+                text: format!("CHAT_ROW_{n:02}"),
+                bad: false,
+            });
+        }
+        // At bottom (`scroll == 0`), opening `/` must push chat upward so the
+        // newest row `CHAT_ROW_39` remains visible above the 1-row gap and palette.
+        let before = frame_text(&mut app, 30, 120);
+        assert!(before.contains("CHAT_ROW_39"), "{before}");
+        app.input = "/".into();
+        app.cursor = 1;
+        let open_bottom = frame_text(&mut app, 30, 120);
+        assert!(
+            open_bottom.contains("CHAT_ROW_39"),
+            "in-flow palette must not overwrite newest chat row when at bottom:\n{open_bottom}"
+        );
+        // Verify 1 blank gap row separates chat area from the first palette row.
+        let lines: Vec<String> = open_bottom.lines().map(str::to_string).collect();
+        let last_chat = lines
+            .iter()
+            .position(|l| l.contains("CHAT_ROW_39"))
+            .expect("last chat row");
+        let first_palette = lines
+            .iter()
+            .position(|l| l.contains("/attach") || l.contains("/compact") || l.contains("/help"))
+            .expect("palette row");
+        assert!(
+            first_palette > last_chat + 1
+                || lines[first_palette - 1]
+                    .split('│')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .is_empty(),
+            "a 1-row gap must separate chat from the in-flow palette:\n{open_bottom}"
+        );
+
+        // When scrolled mid-chat (`scroll > 0`), opening `/` keeps current reading
+        // position anchored without jumping to the bottom, and user can scroll down
+        // to see `CHAT_ROW_39`.
+        app.input.clear();
+        app.cursor = 0;
+        let _ = frame_text(&mut app, 30, 120);
+        app.scroll_by(true, 12);
+        let mid_before = frame_text(&mut app, 30, 120);
+        assert!(!mid_before.contains("CHAT_ROW_39"), "{mid_before}");
+        let anchor_before = app.scroll_anchor.clone().expect("anchored mid-chat");
+        app.input = "/".into();
+        app.cursor = 1;
+        let mid_open = frame_text(&mut app, 30, 120);
+        assert!(
+            !mid_open.contains("CHAT_ROW_39"),
+            "opening `/` while reading mid-chat must not jump to bottom:\n{mid_open}"
+        );
+        assert!(
+            mid_open.contains(&anchor_before.text),
+            "reading anchor must stay visible: {mid_open}"
+        );
+        app.scroll_by(false, 40);
+        let scrolled_down = frame_text(&mut app, 30, 120);
+        assert!(
+            scrolled_down.contains("CHAT_ROW_39"),
+            "user must be able to scroll down to reveal newest row above palette:\n{scrolled_down}"
+        );
+    }
+
+    #[test]
+    fn inspect_file_not_found_renders_clean_red_bullet_without_tool_notice_box() {
+        let app = test_app();
+        let mut t = tool("inspect_file", ToolState::Failed);
+        t.settle(&json!({
+            "action": "Read missing file",
+            "path": "/tmp/wm/ColorLockTaskController.java"
+        }));
+        t.content = "<tool_notice>This call was not executed (not found: /tmp/wm/ColorLockTaskController.java — check the path or search with find_files. Closest matches in /tmp/wm: ColorLockController.java). Nothing ran.</tool_notice>".into();
+        t.detail = Some(json!({"status": "not_executed", "code": "not_found"}));
+        let mut sink = Sink::default();
+        draw_step(&app, 0, &t, true, 100, &mut sink);
+        let rendered = plain_of(&sink);
+        assert!(
+            rendered.contains("ColorLockTaskController.java"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("<tool_notice>"),
+            "inspect_file not_found must not dump raw <tool_notice> box in UI: {rendered}"
+        );
+        assert!(
+            !rendered.contains("Closest matches"),
+            "model-facing fuzzy hints must stay out of user UI: {rendered}"
+        );
     }
 }

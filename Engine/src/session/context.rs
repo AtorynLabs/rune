@@ -1000,7 +1000,11 @@ mod tests {
 
     fn compaction(context: &str) -> CompactionRecord {
         CompactionRecord {
+            id: "cmp_1".into(),
             through_id: 10,
+            through_turn: 1,
+            created_turn: 2,
+            after_message_id: 10,
             summary: "s".into(),
             created_at: 0,
             context: context.into(),

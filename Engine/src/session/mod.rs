@@ -273,6 +273,7 @@ pub struct SessionState {
     /// and classifier tickets were last brought up to (`turn.rs`): another
     /// reader taking the change in first must not make the session skip it.
     pub configuration_seen: std::sync::atomic::AtomicU64,
+    compaction_seq: std::sync::atomic::AtomicU64,
 }
 
 /// What a session needs to exist. A struct rather than nine arguments.
@@ -381,6 +382,7 @@ impl SessionState {
             },
             sub_agents: sub_agent::SubAgentManager::new(n.id, sub_agent_log_dir),
             configuration_seen: std::sync::atomic::AtomicU64::new(n.config.generation()),
+            compaction_seq: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -644,6 +646,34 @@ impl SessionState {
         self.busy.load(Ordering::Relaxed)
     }
 
+    /// Allocate a unique, monotonically increasing compaction identifier for
+    /// this session (`cmp_1`, `cmp_2`, ...), seeded above any stored record so
+    /// repeated cancelled attempts in the same turn never collide.
+    pub fn next_compaction_id(&self) -> String {
+        let floor = panic::lock(&self.db)
+            .jsonl
+            .read_compactions(self.id)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.id.strip_prefix("cmp_")?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0);
+        let mut cur = self.compaction_seq.load(Ordering::Acquire);
+        loop {
+            let next = cur.max(floor) + 1;
+            match self.compaction_seq.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return format!("cmp_{next}"),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     pub fn request_cancel(&self) {
         self.request_cancel_because("the stop key");
     }
@@ -794,6 +824,23 @@ impl SessionState {
             .iter()
             .position(|queued| queued.manual_shell)
             .unwrap_or(admission.queue.len());
+        admission.queue.drain(..count).collect()
+    }
+
+    /// Take queued entries in strict FIFO order up to and including the first
+    /// manual shell command (if any). Anything queued after that manual shell
+    /// stays in the queue until the model has responded to the manual result,
+    /// keeping UI and Engine ordering 1:1.
+    pub fn take_queued_through_manual(&self) -> Vec<Queued> {
+        let mut admission = panic::lock(&self.admission);
+        let count = match admission
+            .queue
+            .iter()
+            .position(|queued| queued.manual_shell)
+        {
+            Some(at) => at + 1,
+            None => admission.queue.len(),
+        };
         admission.queue.drain(..count).collect()
     }
 

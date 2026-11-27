@@ -1299,6 +1299,8 @@ pub enum Event {
         spend: f64,
         priced: u64,
         unpriced: u64,
+        #[serde(default)]
+        unpriced_models: Vec<String>,
     },
 
     /// The provider call was refused or never landed, and is being opened again.
@@ -1347,6 +1349,8 @@ pub enum Event {
     #[serde(rename = "compacting")]
     Compacting {
         session: i64,
+        #[serde(default)]
+        id: String,
         active: bool,
         at: i64,
         #[serde(default)]
@@ -1361,6 +1365,8 @@ pub enum Event {
     #[serde(rename = "compacted")]
     Compacted {
         session: i64,
+        #[serde(default)]
+        id: String,
         through_turn: i64,
         kept_turns: usize,
         summary: String,

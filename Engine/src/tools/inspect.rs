@@ -114,7 +114,7 @@ fn one(
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(crate::Error::NotFound(format!(
-                    "{rel} — check the path or search with find_files{}",
+                    "{rel} — check the path or search with find_files.{}",
                     nearby(ctx, &path)
                 )));
             }
@@ -228,24 +228,160 @@ fn one(
 /// person's own project files — the same names `find_files` would show — so the
 /// model can correct the path instead of guessing again.
 fn nearby(ctx: &ToolCtx<'_>, path: &std::path::Path) -> String {
-    let Some((dir, shown, more)) = nearest_folder(path) else {
+    let Some((dir, shown, more, direct_parent)) = nearest_folder(path) else {
         return String::new();
     };
-    format!(
-        "\nThe nearest folder that exists, {}, holds: {shown}{}",
-        ctx.jail.display(&dir),
-        if more { ", and more" } else { "" }
-    )
+    if direct_parent {
+        format!(
+            "\nClosest matches in {}: {shown}{}",
+            ctx.jail.display(&dir),
+            if more { ", and more" } else { "" }
+        )
+    } else {
+        format!(
+            "\nThe nearest folder that exists, {}, holds: {shown}{}",
+            ctx.jail.display(&dir),
+            if more { ", and more" } else { "" }
+        )
+    }
 }
 
-/// The closest ancestor of `path` that exists, with its entries: folders first
-/// marked with `/`, hidden ones left out, at most [`SHOWN`].
-fn nearest_folder(path: &std::path::Path) -> Option<(std::path::PathBuf, String, bool)> {
-    /// Enough to show the shape of a folder without turning an error into a listing.
-    const SHOWN: usize = 12;
-    let mut dir = path.parent();
+/// Similarity score between a requested file/segment name and an actual entry
+/// in the folder (higher is better). Case-insensitive exact match, prefix,
+/// substring, and token overlap rank ahead of unrelated synthetic names (such
+/// as JADX `$$Lambda$...` classes) so the model receives accurate auto-correct
+/// candidates instead of alphabetical compiler noise.
+fn entry_relevance(target: &str, candidate: &str) -> u32 {
+    let t = target.trim_end_matches('/').to_ascii_lowercase();
+    let c = candidate.trim_end_matches('/').to_ascii_lowercase();
+    if t.is_empty() || c.is_empty() {
+        return 0;
+    }
+    let synthetic = c.starts_with("$$") || c.contains("$$lambda$");
+    if synthetic && !t.contains('$') {
+        return 0;
+    }
+    if t == c {
+        return 10_000;
+    }
+    let t_stem = t.rsplit_once('.').map_or(t.as_str(), |(s, _)| s);
+    let c_stem = c.rsplit_once('.').map_or(c.as_str(), |(s, _)| s);
+    let mut score = 0u32;
+    if t_stem == c_stem {
+        score += 5_000;
+    }
+    if c.starts_with(&t) || t.starts_with(&c) {
+        score += 2_000;
+    } else if c_stem.starts_with(t_stem) || t_stem.starts_with(c_stem) {
+        score += 1_500;
+    } else if c.contains(&t) || t.contains(&c) {
+        score += 1_000;
+    }
+    let split_tokens = |s: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        for ch in s.chars() {
+            if !ch.is_ascii_alphanumeric() {
+                if cur.len() >= 2 {
+                    out.push(std::mem::take(&mut cur));
+                } else {
+                    cur.clear();
+                }
+            } else {
+                cur.push(ch.to_ascii_lowercase());
+            }
+        }
+        if cur.len() >= 2 {
+            out.push(cur);
+        }
+        out
+    };
+    let split_camel = |s: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        for ch in s.chars() {
+            if !ch.is_ascii_alphanumeric() {
+                if cur.len() >= 2 {
+                    out.push(std::mem::take(&mut cur));
+                } else {
+                    cur.clear();
+                }
+            } else if ch.is_ascii_uppercase() && !cur.is_empty() {
+                if cur.len() >= 2 {
+                    out.push(std::mem::take(&mut cur));
+                } else {
+                    cur.clear();
+                }
+                cur.push(ch.to_ascii_lowercase());
+            } else {
+                cur.push(ch.to_ascii_lowercase());
+            }
+        }
+        if cur.len() >= 2 {
+            out.push(cur);
+        }
+        out
+    };
+    let mut t_tokens = split_camel(target);
+    t_tokens.extend(split_tokens(&t));
+    t_tokens.sort();
+    t_tokens.dedup();
+    let c_lower = candidate.to_ascii_lowercase();
+    for tok in &t_tokens {
+        if tok.len() >= 3 && c_lower.contains(tok.as_str()) {
+            score += 250 + (tok.len() as u32 * 10);
+        }
+    }
+    // Bounded Levenshtein bonus for small typos (e.g. `ColorLockTaskControler.java`).
+    if t_stem.len() <= 64 && c_stem.len() <= 64 {
+        let dist = levenshtein_bounded(t_stem, c_stem, 4);
+        if dist <= 3 {
+            score += (4 - dist as u32) * 400;
+        }
+    }
+    score
+}
+
+fn levenshtein_bounded(a: &str, b: &str, limit: usize) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.len().abs_diff(b.len()) > limit {
+        return limit + 1;
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        let mut row_min = curr[0];
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+            row_min = row_min.min(curr[j + 1]);
+        }
+        if row_min > limit {
+            return limit + 1;
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+/// The closest ancestor of `path` that exists, with its entries ranked by
+/// similarity to the missing target (falling back to non-synthetic folders and
+/// files), hidden entries left out, at most [`SHOWN`].
+fn nearest_folder(path: &std::path::Path) -> Option<(std::path::PathBuf, String, bool, bool)> {
+    /// Enough to correct a mistyped path without turning an error into a dump.
+    const SHOWN: usize = 6;
+    let direct_parent_path = path.parent();
+    let target_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut dir = direct_parent_path;
+    let mut child_segment = target_name.clone();
     while let Some(current) = dir {
         if current.is_dir() {
+            let is_direct = direct_parent_path.is_some_and(|p| p == current);
             let entries = std::fs::read_dir(current).ok()?;
             let mut names: Vec<String> = entries
                 .flatten()
@@ -264,10 +400,33 @@ fn nearest_folder(path: &std::path::Path) -> Option<(std::path::PathBuf, String,
             if names.is_empty() {
                 return None;
             }
-            names.sort();
-            let more = names.len() > SHOWN;
-            names.truncate(SHOWN);
-            return Some((current.to_path_buf(), names.join(", "), more));
+            let query = if is_direct {
+                target_name.as_str()
+            } else {
+                child_segment.as_str()
+            };
+            let target_wants_dollar = query.contains('$');
+            let is_synthetic = |name: &str| {
+                !target_wants_dollar && (name.starts_with("$$") || name.contains("$$Lambda$"))
+            };
+            let total = names.len();
+            if names.iter().any(|n| !is_synthetic(n)) {
+                names.retain(|n| !is_synthetic(n));
+            }
+            names.sort_by(|a, b| {
+                let sa = entry_relevance(query, a);
+                let sb = entry_relevance(query, b);
+                sb.cmp(&sa)
+                    .then_with(|| b.ends_with('/').cmp(&a.ends_with('/')))
+                    .then_with(|| a.cmp(b))
+            });
+            let limit = if is_direct { SHOWN } else { 12 };
+            let more = total > names.len().min(limit);
+            names.truncate(limit);
+            return Some((current.to_path_buf(), names.join(", "), more, is_direct));
+        }
+        if let Some(seg) = current.file_name() {
+            child_segment = seg.to_string_lossy().into_owned();
         }
         dir = current.parent();
     }
@@ -287,11 +446,42 @@ mod tests {
         std::fs::create_dir_all(project.join("Engine/src")).unwrap();
         std::fs::write(project.join("Cargo.toml"), "").unwrap();
         std::fs::write(project.join(".hidden"), "").unwrap();
-        let (dir, shown, _) = nearest_folder(&project.join("Application/Studio/x.rs")).unwrap();
+        let (dir, shown, _, direct) =
+            nearest_folder(&project.join("Application/Studio/x.rs")).unwrap();
         assert_eq!(dir, project);
+        assert!(!direct);
         assert!(shown.contains("Engine/"), "{shown}");
         assert!(shown.contains("Cargo.toml"), "{shown}");
         assert!(!shown.contains(".hidden"), "{shown}");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn missing_file_in_existing_folder_prefers_fuzzy_matches_over_synthetic_lambda_noise() {
+        let base = std::env::temp_dir().join(format!("rune-fuzzy-{}", std::process::id()));
+        let wm = base.join("wm");
+        std::fs::create_dir_all(&wm).unwrap();
+        for i in 0..10 {
+            std::fs::write(wm.join(format!("$$Lambda$Noise{i}Generated.java")), "").unwrap();
+        }
+        std::fs::write(wm.join("ActivityDisplay.java"), "").unwrap();
+        std::fs::write(wm.join("ColorLockController.java"), "").unwrap();
+        std::fs::write(wm.join("TaskLockController.java"), "").unwrap();
+
+        let (dir, shown, more, direct) =
+            nearest_folder(&wm.join("ColorLockTaskController.java")).unwrap();
+        assert_eq!(dir, wm);
+        assert!(direct);
+        assert!(more);
+        assert!(
+            shown.starts_with("ColorLockController.java"),
+            "closest fuzzy match must rank first: {shown}"
+        );
+        assert!(shown.contains("TaskLockController.java"), "{shown}");
+        assert!(
+            !shown.contains("$$Lambda$"),
+            "synthetic $$Lambda$ noise must not crowd out relevant matches: {shown}"
+        );
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

@@ -11777,13 +11777,18 @@ fn reads_of_one_response_run_together_and_are_recorded_in_the_models_order() {
     );
     let ids = ["s1", "s2", "s3", "w1", "s4", "s5"];
     let results = tool_results(&events);
-    assert_eq!(
-        results
-            .iter()
-            .map(|(id, _, _)| id.as_str())
-            .collect::<Vec<_>>(),
-        ids
-    );
+    let result_ids: Vec<&str> = results.iter().map(|(id, _, _)| id.as_str()).collect();
+    // Parallel batches emit ToolResult live as each worker completes (never
+    // blocking fast reads behind slower siblings), while each batch still
+    // respects the serial write boundary and records Role::Tool rows in exact
+    // model order.
+    let mut first_batch = result_ids[0..3].to_vec();
+    first_batch.sort_unstable();
+    assert_eq!(first_batch, ["s1", "s2", "s3"]);
+    assert_eq!(result_ids[3], "w1");
+    let mut second_batch = result_ids[4..6].to_vec();
+    second_batch.sort_unstable();
+    assert_eq!(second_batch, ["s4", "s5"]);
     assert!(results.iter().all(|(_, ok, _)| *ok), "{results:?}");
     assert_eq!(recorded_results(&h), ids);
 
@@ -11795,11 +11800,15 @@ fn reads_of_one_response_run_together_and_are_recorded_in_the_models_order() {
             .unwrap()
     };
     // All three reads started before any of them ended.
-    assert!(at("call", "s3") < at("result", "s1"), "{order:?}");
-    // The write ran alone: after every read before it, before every read after.
-    assert!(at("result", "s3") < at("call", "w1"), "{order:?}");
+    for id in ["s1", "s2", "s3"] {
+        assert!(at("call", "s3") < at("result", id), "{order:?}");
+        // The write ran alone: after every read before it.
+        assert!(at("result", id) < at("call", "w1"), "{order:?}");
+    }
     assert!(at("result", "w1") < at("call", "s4"), "{order:?}");
-    assert!(at("call", "s5") < at("result", "s4"), "{order:?}");
+    for id in ["s4", "s5"] {
+        assert!(at("call", "s5") < at("result", id), "{order:?}");
+    }
     assert_eq!(
         std::fs::read_to_string(h.project.join("notes.txt")).unwrap(),
         "noted"
@@ -11933,13 +11942,14 @@ fn web_search_and_web_fetch_execute_as_separate_tools_through_the_same_gate() {
     let events = prompt(&mut h, "search for this URL, then read it", Decision::Deny);
     assert_eq!(stop_of(&events), StopReason::End);
     let results = tool_results(&events);
-    assert_eq!(
-        results
-            .iter()
-            .map(|(id, ok, _)| (id.as_str(), *ok))
-            .collect::<Vec<_>>(),
-        [("s1", true), ("f1", false), ("old", false)]
-    );
+    let mut got_parallel: Vec<(&str, bool)> = results[..2]
+        .iter()
+        .map(|(id, ok, _)| (id.as_str(), *ok))
+        .collect();
+    got_parallel.sort_unstable();
+    assert_eq!(got_parallel, [("f1", false), ("s1", true)]);
+    assert_eq!((results[2].0.as_str(), results[2].1), ("old", false));
+    assert_eq!(recorded_results(&h), ["s1", "f1", "old"]);
     assert!(!events
         .iter()
         .any(|e| matches!(e, Event::PermissionRequest { .. })));
@@ -17027,6 +17037,274 @@ fn sub_agent_obeys_tool_truncation_limits() {
         results[0].contains("output limit 150 characters"),
         "sub-agent inspect_file must obey max_output_chars=150: {}",
         results[0]
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn fast_parallel_tool_emits_tool_result_before_slower_sibling_finishes_while_keeping_db_order() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let release_slow = Arc::new((Mutex::new(false), Condvar::new()));
+    let release_srv = Arc::clone(&release_slow);
+    std::thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok((mut socket, _)) = listener.accept() else {
+                break;
+            };
+            let release = Arc::clone(&release_srv);
+            std::thread::spawn(move || {
+                let _ = socket.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut raw = Vec::new();
+                let mut b = [0u8; 1];
+                while !raw.ends_with(b"\r\n\r\n") {
+                    if socket.read_exact(&mut b).is_err() {
+                        break;
+                    }
+                    raw.push(b[0]);
+                }
+                let head = String::from_utf8_lossy(&raw).to_string();
+                let content_len: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse().ok())
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    let _ = socket.read_exact(&mut body);
+                }
+                let req = format!("{head}{}", String::from_utf8_lossy(&body));
+                if req.contains("SLOW_QUERY") {
+                    let (lock, cv) = &*release;
+                    let guard = lock.lock().unwrap();
+                    let _ =
+                        cv.wait_timeout_while(guard, std::time::Duration::from_secs(10), |go| !*go);
+                }
+                let reply =
+                    r#"{"organic":[{"title":"Hit","link":"https://example.com/","snippet":"ok"}]}"#;
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+            });
+        }
+    });
+
+    let fixture = json!({
+        "responses": [
+            { "chunks": [
+                search("slow_1", "SLOW_QUERY"),
+                search("fast_2", "FAST_QUERY")
+            ]},
+            { "chunks": [ { "text": "Both done." } ]}
+        ]
+    });
+    let mut h = harness("parallel-live-streaming", fixture);
+    search_at(&mut h, &url);
+    h.engine.handle(Command::Prompt {
+        id: 1,
+        session: h.session,
+        text: "run slow and fast".into(),
+        attach: Vec::new(),
+    });
+
+    let mut result_order = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let ev = h
+            .events
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .expect("expected events");
+        match ev {
+            Event::ToolResult { id, .. } => {
+                result_order.push(id.clone());
+                if id == "fast_2" {
+                    // Only release slow_1 AFTER fast_2 has already reached the UI!
+                    let (lock, cv) = &*release_slow;
+                    *lock.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+            }
+            Event::Done { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        result_order,
+        vec!["fast_2", "slow_1"],
+        "fast parallel tool must reach UI before slower sibling finishes"
+    );
+    assert_eq!(
+        recorded_results(&h),
+        vec!["slow_1", "fast_2"],
+        "database Role::Tool rows must remain in exact model order"
+    );
+}
+
+#[test]
+fn sub_agent_handles_invalid_tool_call_and_never_exits_silently_on_empty_output() {
+    use runeengine::provider::{Chunk, Flow, Provider, Request};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SubErrorProvider {
+        main_calls: AtomicUsize,
+        sub_calls: AtomicUsize,
+        sub_tool_results: std::sync::Mutex<Vec<String>>,
+    }
+    impl Provider for SubErrorProvider {
+        fn name(&self) -> &str {
+            "sub-error-provider"
+        }
+        fn stream(
+            &self,
+            req: &Request,
+            sink: &mut dyn FnMut(Chunk) -> Flow,
+        ) -> runeengine::Result<()> {
+            if req.control.role == Some("sub_agent") {
+                let n = self.sub_calls.fetch_add(1, Ordering::SeqCst);
+                for m in &req.messages {
+                    if m.role == runeengine::store::sessions::Role::Tool {
+                        self.sub_tool_results
+                            .lock()
+                            .unwrap()
+                            .push(m.content.clone());
+                    }
+                }
+                match n {
+                    0 => {
+                        // First step: malformed JSON tool call must be fed back,
+                        // NOT silently dropped into a fake `"done"` status.
+                        sink(Chunk::InvalidToolCall {
+                            id: "bad_call_1".into(),
+                            name: "inspect_file".into(),
+                            reason: "malformed JSON arguments".into(),
+                        });
+                    }
+                    _ => {
+                        // Subsequent steps return thinking only with zero visible text.
+                        sink(Chunk::Thinking("still pondering...".into()));
+                    }
+                }
+                return Ok(());
+            }
+            let m = self.main_calls.fetch_add(1, Ordering::SeqCst);
+            if m == 0 {
+                sink(Chunk::ToolCall {
+                    id: "sp_err".into(),
+                    name: "spawn_sub_agent".into(),
+                    args: json!({
+                        "action": "Spawn error-test worker",
+                        "agents": [{
+                            "name": "silent-check",
+                            "model": "p:m",
+                            "mode": "read_only",
+                            "task": "Verify error propagation"
+                        }]
+                    }),
+                });
+            } else {
+                sink(Chunk::Text("Main received wake.".into()));
+            }
+            Ok(())
+        }
+    }
+
+    let base = std::env::temp_dir().join(format!(
+        "rune-subagent-err-{}-{}",
+        std::process::id(),
+        runeengine::store::now_ms()
+    ));
+    let project = base.join("proj");
+    let data_dir = base.join("data");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let mut pcfg = runeengine::settings::providers::preset("compatible")
+        .unwrap()
+        .build("");
+    pcfg.name = "p".into();
+    pcfg.base_url = "http://127.0.0.1:9/v1".into();
+    pcfg.secret = None;
+    pcfg.models =
+        vec![
+            runeengine::settings::manage::catalogue_entry_for_test(&json!({ "id": "m" })).unwrap(),
+        ];
+    configure_providers(&data_dir, json!({ "list": [pcfg] }));
+    runeengine::settings::configuration::Configuration::edit(
+        &data_dir,
+        Some("sub_agent.models"),
+        Some(json!([{ "provider": "p", "id": "m", "enabled": true }])),
+        false,
+        None,
+    )
+    .unwrap();
+    runeengine::settings::configuration::Configuration::edit(
+        &data_dir,
+        Some("sanitizer.enabled"),
+        Some(json!(false)),
+        false,
+        None,
+    )
+    .unwrap();
+
+    let provider = Arc::new(SubErrorProvider {
+        main_calls: AtomicUsize::new(0),
+        sub_calls: AtomicUsize::new(0),
+        sub_tool_results: std::sync::Mutex::new(Vec::new()),
+    });
+    let cfg = Config::at(
+        base.join("rune.db"),
+        data_dir,
+        Arc::clone(&provider) as Arc<dyn Provider>,
+    )
+    .unwrap();
+    let (mut engine, events) = Engine::start(cfg).unwrap();
+    let session = engine.open(project.to_str().unwrap()).unwrap().id();
+    engine.handle(Command::Prompt {
+        id: 1,
+        session,
+        text: "run check".into(),
+        attach: Vec::new(),
+    });
+
+    let mut worker_error: Option<String> = None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline && worker_error.is_none() {
+        if let Ok(ev) = events.recv_timeout(std::time::Duration::from_millis(200)) {
+            match ev {
+                Event::PermissionRequest { req, .. } => {
+                    engine.handle(Command::PermissionReply {
+                        id: 2,
+                        req,
+                        decision: Decision::AllowOnce,
+                    });
+                }
+                Event::SubAgents { agents, .. } => {
+                    if let Some(a) = agents.iter().find(|a| a.status == "error") {
+                        worker_error = a.error.clone();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    engine.shutdown();
+    let err =
+        worker_error.expect("sub-agent with empty output must end as error, never silent done");
+    assert!(err.contains("no tool calls and no visible text"), "{err}");
+    let tool_results = provider.sub_tool_results.lock().unwrap();
+    assert!(
+        tool_results
+            .iter()
+            .any(|r| r.contains("malformed JSON arguments")),
+        "InvalidToolCall must be fed back to sub-agent: {tool_results:?}"
     );
     let _ = std::fs::remove_dir_all(&base);
 }

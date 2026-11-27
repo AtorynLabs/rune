@@ -21,6 +21,10 @@ pub struct SessionUsage {
     /// Measured requests that have no price yet: their model had none when
     /// they ran and has none now.
     pub unpriced_calls: u64,
+    /// Distinct `provider:model` identifiers with at least one unpriced call in
+    /// this session, in first-seen order.
+    #[serde(default)]
+    pub unpriced_models: Vec<String>,
     /// Measured requests with a price — charged when they ran, or priced
     /// since by their model's current rates.
     #[serde(default)]
@@ -207,7 +211,18 @@ impl Db {
                     usage.spend += cost;
                     usage.priced_calls += 1;
                 }
-                None => usage.unpriced_calls += 1,
+                None => {
+                    usage.unpriced_calls += 1;
+                    let label = match (provider.trim(), model.trim()) {
+                        ("", "") => String::new(),
+                        ("", m) => m.to_string(),
+                        (p, "") => p.to_string(),
+                        (p, m) => format!("{p}:{m}"),
+                    };
+                    if !label.is_empty() && !usage.unpriced_models.contains(&label) {
+                        usage.unpriced_models.push(label);
+                    }
+                }
             }
         }
         usage.priced_calls += self.conn.query_row(
@@ -334,6 +349,34 @@ mod tests {
         assert_eq!(
             estimated, 0,
             "the retired historical column never receives a fabricated count"
+        );
+    }
+
+    #[test]
+    fn unpriced_models_lists_distinct_provider_model_pairs_in_order() {
+        let db = Db::memory().unwrap();
+        let s = db.create_session("/test").unwrap();
+        let details = crate::provider::UsageDetails {
+            input_known: true,
+            output_known: true,
+            ..Default::default()
+        };
+        for (prov, model) in [
+            ("9router", "ag/gemini-unpriced"),
+            ("9router", "ag/gemini-unpriced"),
+            ("TokenHarbor", "deepseek-v4.1-flash"),
+        ] {
+            db.record_usage_role(s.id, 1, 100, 20, 0, None, prov, model, "agent", &details)
+                .unwrap();
+        }
+        let u = db.session_usage(s.id, &Default::default()).unwrap();
+        assert_eq!(u.unpriced_calls, 3);
+        assert_eq!(
+            u.unpriced_models,
+            vec![
+                "9router:ag/gemini-unpriced".to_string(),
+                "TokenHarbor:deepseek-v4.1-flash".to_string()
+            ]
         );
     }
 }

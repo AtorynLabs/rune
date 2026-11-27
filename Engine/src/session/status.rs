@@ -376,7 +376,11 @@ mod tests {
     #[test]
     fn the_newest_value_of_each_name_is_what_the_model_holds() {
         let mut compaction = CompactionRecord {
+            id: "cmp_1".into(),
             through_id: 0,
+            through_turn: 0,
+            created_turn: 0,
+            after_message_id: 0,
             summary: String::new(),
             created_at: 0,
             context: String::new(),

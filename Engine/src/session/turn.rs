@@ -480,13 +480,16 @@ fn report_turn_error(rt: &Runtime, st: &SessionState, turn: i64, e: &Error) {
     // words reach the conversation, and `/logs error` is the other place a
     // person looks — it used to hold nothing but the retry's category, so the
     // cause itself was nowhere in the log. One line, tags neutralized, because
-    // a provider's body can run over several.
-    super::log::error(
+    // a provider's body can run over several; raw upstream body sits in `detail.raw`.
+    let raw = e.raw_log_payload();
+    super::log::record(
         rt,
         st.id,
+        crate::proto::LogLevel::Error,
         "turn",
         e.code(),
         crate::tools::notice::quote(&e.to_string()),
+        (!raw.trim().is_empty()).then(|| serde_json::json!({ "raw": raw })),
     );
     emit(
         rt,
@@ -789,18 +792,18 @@ fn persist_queued(rt: &Runtime, st: &SessionState, queued: &super::Queued) -> Re
     }
 }
 
-/// Persists every queued message as its own turn, each with its own
-/// `TurnStart`, and returns the last turn allocated. The single consumer of the
-/// queue inside the loop; `None` means the queue was empty and the turn may end.
-///
-/// One model call still follows, not one per message: they are separate in
-/// history, so the next request carries all of them in order and the model
-/// answers them together. A steer is a message, not an interruption.
+/// Drain queued messages up through the first `!` manual shell (if any),
+/// persisting each turn in FIFO order and executing that manual shell right
+/// here before the next API call. Returns the latest turn allocated, or `None`
+/// when nothing is waiting.
 fn take_steer_turn(rt: &Runtime, st: &SessionState) -> Result<Option<i64>> {
     let mut last = None;
-    for queued in speakable(st, st.take_steers()) {
+    for queued in speakable(st, st.take_queued_through_manual()) {
         // `persist_queued` announces the turn as it stores it.
         let turn = persist_queued(rt, st, &queued)?;
+        if queued.manual_shell {
+            super::manual_shell::execute(rt, st, turn, &queued.text)?;
+        }
         last = Some(turn);
     }
     Ok(last)
@@ -1267,19 +1270,25 @@ fn drive(rt: &Runtime, st: &SessionState, mut turn: i64) -> Result<(StopReason, 
                         rotated,
                         reason,
                         error,
+                        raw_error,
                         per_key,
                         key,
                         keys,
                         label,
                         total,
                     } => {
-                        // Once per attempt: the countdown repeats this chunk ten
-                        // times a second, and the log is not a clock.
-                        if logged_attempt != Some(attempt) {
-                            logged_attempt = Some(attempt);
-                            // The message is the failure itself; the short reason a
-                            // frontend shows as a status stays beside it, so a
-                            // person reading `/logs` reads the provider's words.
+                        // Once per overall attempt: the countdown repeats this
+                        // chunk ten times a second, and `attempt` resets to 1
+                        // on key rotation while `total` is strictly monotonic.
+                        if logged_attempt != Some(total) {
+                            logged_attempt = Some(total);
+                            // The message is the failure itself; the raw upstream
+                            // payload is kept in `detail.raw` so `/logs` Enter
+                            // shows the real response instead of a synthetic object.
+                            let raw_body = raw_error
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or(error.as_str());
                             super::log::record(
                                 rt,
                                 st.id,
@@ -1296,7 +1305,10 @@ fn drive(rt: &Runtime, st: &SessionState, mut turn: i64) -> Result<(StopReason, 
                                     wait_ms.div_ceil(1000),
                                     if rotated { " with the next API key" } else { "" }
                                 ),
-                                Some(serde_json::json!({ "reason": reason })),
+                                Some(serde_json::json!({
+                                    "reason": reason,
+                                    "raw": raw_body,
+                                })),
                             );
                         }
                         // A countdown sends this ten times a second; the selection —
@@ -1637,59 +1649,46 @@ fn drive(rt: &Runtime, st: &SessionState, mut turn: i64) -> Result<(StopReason, 
             let end = together(rt, st, &calls, next);
             let batch = &mut calls[next..end];
             next += batch.len();
-            let results = match batch {
-                [call] => vec![call::run(
-                    rt,
-                    st,
-                    turn,
-                    &call.id,
-                    &call.name,
-                    &call.args,
-                    call.refusal.take(),
-                )],
-                _ => run_together(rt, st, turn, batch),
-            };
-            for (call, result) in batch.iter().zip(results) {
-                let abandoned = matches!(&result, Err(e) if call::turn_was_cancelled(st, e));
-                let mut finished = match result {
-                    // Stopped, not failed — and whether that was this one call or the
-                    // whole turn is decided below, after both have been recorded.
-                    Err(Error::Cancelled) => Finished::stopped(),
-                    // Everything else, success or failure, reaches the model in the
-                    // same shape: a failed tool result it can read and correct.
-                    other => Finished::for_call(st, &call.name, other),
-                };
-                // The same call again and again is a loop, not progress:
-                // tracked per exact call, warning emitted via <system_notice>
-                // on Cadence B (3, 6, 9, 12, 18, 24, 33, 42, 54, 66, 81, 96, ...)
-                // so tool results remain completely pure and unpolluted.
+            // Pre-compute each call's repetition count in model order so parallel
+            // workers can report `Event::ToolResult` immediately upon completion
+            // without waiting for slower siblings while keeping deterministic counts.
+            let mut batch_times = Vec::with_capacity(batch.len());
+            for call in batch.iter() {
                 let times = made
                     .entry(same_call(&call.name, &call.args))
                     .or_insert(0usize);
                 *times += 1;
-                if is_loop_warning_cadence(*times) {
-                    let firm = *times >= 6;
+                batch_times.push(*times);
+            }
+            let settled_batch = match batch {
+                [call] => {
+                    let result = call::run(
+                        rt,
+                        st,
+                        turn,
+                        &call.id,
+                        &call.name,
+                        &call.args,
+                        call.refusal.take(),
+                    );
+                    vec![settle_and_report_call(rt, st, call, batch_times[0], result)]
+                }
+                _ => run_together(rt, st, turn, batch, &batch_times),
+            };
+            for ((call, times), settled) in batch.iter().zip(batch_times).zip(settled_batch) {
+                let SettledCall {
+                    abandoned,
+                    mut finished,
+                    reported,
+                } = settled;
+                if is_loop_warning_cadence(times) {
+                    let firm = times >= 6;
                     // A repeated process_control is not a report being polled:
                     // there is no report left to ask for, only a wake to await.
                     let is_bg_poll = call.name == "process_control";
-                    pending_loop_warnings.push((call.name.clone(), *times, firm, is_bg_poll));
+                    pending_loop_warnings.push((call.name.clone(), times, firm, is_bg_poll));
                 }
-                // The kind is a label beside the call, never text the model
-                // reads: only a failure carries one.
-                if !finished.ok && *times >= 3 {
-                    let status = crate::tools::notice::status::REPEATED_FAILURE;
-                    finished.status = Some(status.to_string());
-                    if let Some(detail) = finished
-                        .detail
-                        .as_mut()
-                        .and_then(serde_json::Value::as_object_mut)
-                    {
-                        detail.insert("status".into(), serde_json::json!(status));
-                    }
-                }
-
-                finished.explain_terminal_recovery(st, &call.name);
-                call::report(rt, st, &call.id, &finished)?;
+                reported?;
 
                 // Advance the plan reminder clock per completed tool call.
                 // The notice itself is emitted at the round boundary after all
@@ -1808,20 +1807,67 @@ fn together(rt: &Runtime, st: &SessionState, calls: &[PlannedCall], from: usize)
         .map_or(calls.len(), |offset| from + 1 + offset)
 }
 
-/// Run `batch` — calls [`together`] let in — all at the same time, and hand
-/// back their results in the batch's order. A panic is one failed call, as it
-/// is for a call on its own. There is no width of its own to configure (owner,
-/// 2026-10-11): a batch is part of one response, so
-/// `tools.max_actions_per_response` already bounds it.
+struct SettledCall {
+    abandoned: bool,
+    finished: Finished,
+    reported: Result<()>,
+}
+
+fn settle_and_report_call(
+    rt: &Runtime,
+    st: &SessionState,
+    call: &PlannedCall,
+    times: usize,
+    result: Result<crate::tools::Outcome>,
+) -> SettledCall {
+    let abandoned = matches!(&result, Err(e) if call::turn_was_cancelled(st, e));
+    let mut finished = match result {
+        Err(Error::Cancelled) => Finished::stopped(),
+        other => Finished::for_call(st, &call.name, other),
+    };
+    if !finished.ok && times >= 3 {
+        let status = crate::tools::notice::status::REPEATED_FAILURE;
+        finished.status = Some(status.to_string());
+        if let Some(detail) = finished
+            .detail
+            .as_mut()
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            detail.insert("status".into(), serde_json::json!(status));
+        }
+    }
+    finished.explain_terminal_recovery(st, &call.name);
+    let reported = call::report(rt, st, &call.id, &finished);
+    SettledCall {
+        abandoned,
+        finished,
+        reported,
+    }
+}
+
+/// Run `batch` — calls [`together`] let in — all at the same time. Each member
+/// is announced in model order before threads begin and emits `Event::ToolResult`
+/// immediately when its own execution finishes so the UI updates live without
+/// blocking behind slower siblings, while the caller records `Role::Tool`
+/// history rows in exact model order once the batch finishes.
 fn run_together(
     rt: &Runtime,
     st: &SessionState,
     turn: i64,
     batch: &[PlannedCall],
-) -> Vec<Result<crate::tools::Outcome>> {
+    batch_times: &[usize],
+) -> Vec<SettledCall> {
     let width = batch.len();
+    let announced: Vec<std::sync::Mutex<Option<Result<call::PreAnnounced<'_>>>>> = batch
+        .iter()
+        .map(|call| {
+            std::sync::Mutex::new(Some(call::announce_for_batch(
+                rt, st, turn, &call.id, &call.name, &call.args,
+            )))
+        })
+        .collect();
     let taken = std::sync::atomic::AtomicUsize::new(0);
-    let slots: Vec<std::sync::Mutex<Option<Result<crate::tools::Outcome>>>> =
+    let slots: Vec<std::sync::Mutex<Option<SettledCall>>> =
         batch.iter().map(|_| std::sync::Mutex::new(None)).collect();
     std::thread::scope(|scope| {
         for _ in 0..width {
@@ -1830,20 +1876,37 @@ fn run_together(
                 let Some(call) = batch.get(index) else {
                     break;
                 };
-                let result = panic::catch(&call.name, || {
-                    call::run_alongside(rt, st, turn, &call.id, &call.name, &call.args)
-                })
-                .unwrap_or_else(Err);
-                *panic::lock(&slots[index]) = Some(result);
+                let pre = panic::lock(&announced[index]).take();
+                let result = match pre {
+                    Some(Ok(pre)) => panic::catch(&call.name, || {
+                        call::run_announced_alongside(
+                            rt, st, turn, &call.id, &call.name, &call.args, pre,
+                        )
+                    })
+                    .unwrap_or_else(Err),
+                    Some(Err(e)) => Err(e),
+                    None => Err(Error::Internal("the call never started".into())),
+                };
+                let settled = settle_and_report_call(rt, st, call, batch_times[index], result);
+                *panic::lock(&slots[index]) = Some(settled);
             });
         }
     });
     slots
         .into_iter()
-        .map(|slot| {
+        .enumerate()
+        .map(|(index, slot)| {
             slot.into_inner()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .unwrap_or_else(|| Err(Error::Internal("the call never finished".into())))
+                .unwrap_or_else(|| {
+                    settle_and_report_call(
+                        rt,
+                        st,
+                        &batch[index],
+                        batch_times[index],
+                        Err(Error::Internal("the call never finished".into())),
+                    )
+                })
         })
         .collect()
 }
@@ -1920,8 +1983,17 @@ fn history(
         Message {
             role: m.role,
             content: if m.manual_shell {
-                crate::frame::block("manual_shell", &[("kind", "user_submission")], &format!("The person's submitted shell script; execution is recorded separately.\nscript: {}", serde_json::to_string(&m.content).unwrap_or_default()))
-            } else { m.content },
+                crate::frame::block(
+                    "manual_shell",
+                    &[("origin", "user"), ("kind", "user_submission")],
+                    &format!(
+                        "User-submitted `!` shell script (initiated by the person, not a `terminal_use` call made by you); its execution result follows separately.\nscript: {}",
+                        serde_json::to_string(&m.content).unwrap_or_default()
+                    ),
+                )
+            } else {
+                m.content
+            },
             tool_call_id: m.tool_call_id,
             tool_name: m.tool_name,
             // A row written before this column existed simply has no calls; an

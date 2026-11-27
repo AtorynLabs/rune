@@ -2296,9 +2296,10 @@ impl App {
                 ))
         {
             if key == Key::Esc {
-                self.input.clear();
-                self.cursor = 0;
-                self.input_editor.reset();
+                self.palette_dismissed = Some((self.input.clone(), self.cursor));
+                self.palette_row = 0;
+                self.palette_picked = false;
+                self.palette_scroll = 0;
             } else {
                 self.compose(key, d);
             }
@@ -2569,6 +2570,7 @@ impl App {
             }
             Click::Press => {
                 self.selection_cancelled = false;
+                self.selection_far = false;
                 let point = super::draw::Point {
                     row: m.row,
                     col: m.col,
@@ -2586,9 +2588,15 @@ impl App {
                         col: m.col,
                     };
                     selection.moved |= selection.head != selection.anchor;
+                    if selection.head.row != selection.anchor.row
+                        || selection.head.col.abs_diff(selection.anchor.col) > 1
+                    {
+                        self.selection_far = true;
+                    }
                 }
             }
             Click::Release => {
+                let dragged_far = std::mem::take(&mut self.selection_far);
                 if std::mem::take(&mut self.selection_cancelled) {
                     self.selection = None;
                     return;
@@ -2624,8 +2632,9 @@ impl App {
                     return;
                 }
 
-                // A one-cell release jitter over navigation is still one
-                // click, not a clipboard selection. Real drags keep selecting.
+                // A one-cell hand jitter over clickable controls or navigation
+                // rows is still a click, not a clipboard selection. Real drags
+                // (moving > 1 column or across rows) keep selecting text.
                 let navigation = matches!(
                     hit_anchor,
                     super::draw::Hit::Settings(
@@ -2639,13 +2648,16 @@ impl App {
                             | super::settings::Target::Choice(_)
                     ) | super::draw::Hit::Log(_)
                         | super::draw::Hit::Shell(_)
+                        | super::draw::Hit::SubAgent(_)
+                        | super::draw::Hit::SubAgentStep(_, _)
+                        | super::draw::Hit::Rewind(_)
                         | super::draw::Hit::Questions(_)
                         | super::draw::Hit::Palette(_)
                         | super::draw::Hit::UndoFile { .. }
                         | super::draw::Hit::McpSubmit { .. }
                 );
                 if navigation
-                    && !selection.moved
+                    && !dragged_far
                     && selection.anchor.row == m.row
                     && selection.anchor.col.abs_diff(m.col) <= 1
                 {
@@ -2739,7 +2751,31 @@ impl App {
             super::draw::Hit::Block(at) => self.open_block(at),
             super::draw::Hit::SubAgentStep(at, worker) => {
                 if let Some(Block::Tool(tool)) = self.blocks.get_mut(at) {
-                    if !tool.open_items.remove(&worker) {
+                    if tool.open {
+                        // Block-level expand (`tool.open == true`) previously
+                        // locked every worker open even when clicked again.
+                        // Convert to per-worker state with the clicked worker
+                        // collapsed so every click always toggles cleanly.
+                        let parsed_raw: Option<serde_json::Value> = if tool.args.is_none() {
+                            serde_json::from_str(&tool.raw).ok()
+                        } else {
+                            None
+                        };
+                        let count = tool
+                            .args
+                            .as_ref()
+                            .or(parsed_raw.as_ref())
+                            .and_then(|v| v.get("agents"))
+                            .and_then(|v| v.as_array())
+                            .map_or(0, Vec::len);
+                        tool.open = false;
+                        tool.open_items.clear();
+                        for idx in 0..count {
+                            if idx != worker {
+                                tool.open_items.insert(idx);
+                            }
+                        }
+                    } else if !tool.open_items.remove(&worker) {
                         tool.open_items.insert(worker);
                     }
                     self.transcript_dirty = true;
@@ -2842,7 +2878,16 @@ impl App {
             // "click" and answering nothing: a control that names a gesture and
             // then ignores it is worse than no control at all.
             Some(Block::Tool(tool)) if tool.state.finished() || (tool.name != "patch_file") => {
-                tool.open = !tool.open;
+                if tool.name == "spawn_sub_agent" {
+                    if tool.open || !tool.open_items.is_empty() {
+                        tool.open = false;
+                        tool.open_items.clear();
+                    } else {
+                        tool.open = true;
+                    }
+                } else {
+                    tool.open = !tool.open;
+                }
             }
             _ => {}
         }
@@ -3469,7 +3514,17 @@ impl App {
 
     /// Whether the composer is searching for a command right now.
     pub fn searching(&self) -> bool {
-        self.composer_visible() && !self.current_palette_items().is_empty()
+        if !self.composer_visible() {
+            return false;
+        }
+        if self
+            .palette_dismissed
+            .as_ref()
+            .is_some_and(|(text, cursor)| text == &self.input && *cursor == self.cursor)
+        {
+            return false;
+        }
+        !self.current_palette_items().is_empty()
     }
 
     /// The command the palette has under its cursor, written out in full.
@@ -3745,6 +3800,9 @@ impl App {
         };
         self.composition.submitted = Some(composer);
         let attach: Vec<String> = media.iter().map(|a| a.path.clone()).collect();
+        if manual_shell && self.working() {
+            self.note("Queued manual command — runs after current step.");
+        }
         if !manual_shell {
             let user_idx = self.blocks.len();
             self.blocks.push(Block::user_timed(
@@ -8687,6 +8745,98 @@ mod tests {
             app.on_key(key, &mut d);
         }
         assert_eq!(app.scroll, 0, "a click on the hint did not jump");
+        d.engine.shutdown();
+    }
+
+    #[test]
+    fn esc_dismisses_slash_palette_without_erasing_user_input() {
+        let mut d = test_driver("esc-palette-keep");
+        let mut app = App::for_test();
+        app.input = "tolong cek /com".into();
+        app.cursor = app.input.len();
+        assert!(app.searching(), "mid-sentence slash query opens palette");
+        app.on_key(Key::Esc, &mut d);
+        assert_eq!(
+            app.input, "tolong cek /com",
+            "Esc must never wipe user input text"
+        );
+        assert!(!app.searching(), "Esc must close the slash palette");
+        // Typing another character clears the dismissal and resumes normal editing.
+        app.on_key(Key::Char('p'), &mut d);
+        assert_eq!(app.input, "tolong cek /comp");
+        assert!(app.searching(), "typing re-enables slash palette");
+        d.engine.shutdown();
+    }
+
+    #[test]
+    fn clicking_sub_agent_worker_toggles_even_after_block_open_or_one_cell_jitter() {
+        use crate::ui::input::{Click, Modifiers, Mouse};
+        let mut d = test_driver("subagent-click-jitter");
+        let mut app = App::for_test();
+        app.sidebar = false;
+        let mut tool = crate::ui::Tool::new(
+            "sa_call".into(),
+            "spawn_sub_agent".into(),
+            "Spawn 2 auditors".into(),
+        );
+        tool.settle(&serde_json::json!({
+            "action": "Spawn 2 auditors",
+            "agents": [
+                {"name": "auditor-a", "model": "p:m1", "mode": "read_only", "task": "A1\nA2\nA3\nA4\nA5"},
+                {"name": "auditor-b", "model": "p:m2", "mode": "read_only", "task": "B1\nB2\nB3\nB4\nB5"}
+            ]
+        }));
+        tool.state = crate::ui::ToolState::Ok;
+        // Simulate accidental click on parent header that previously locked all workers open.
+        tool.open = true;
+        app.blocks.push(Block::of(tool));
+        let _ = crate::ui::draw::compose_for_test(&mut app, 30, 100);
+        let worker0_row = app
+            .hits
+            .iter()
+            .position(|h| *h == crate::ui::draw::Hit::SubAgentStep(0, 0))
+            .expect("worker 0 hit row") as u16
+            + 1;
+        // Simulate click with 1-column hand jitter drag.
+        app.on_key(
+            Key::Mouse(Mouse {
+                kind: Click::Press,
+                row: worker0_row,
+                col: 10,
+                modifiers: Modifiers::NONE,
+            }),
+            &mut d,
+        );
+        app.on_key(
+            Key::Mouse(Mouse {
+                kind: Click::Drag,
+                row: worker0_row,
+                col: 11,
+                modifiers: Modifiers::NONE,
+            }),
+            &mut d,
+        );
+        app.on_key(
+            Key::Mouse(Mouse {
+                kind: Click::Release,
+                row: worker0_row,
+                col: 11,
+                modifiers: Modifiers::NONE,
+            }),
+            &mut d,
+        );
+        let Block::Tool(t) = &app.blocks[0] else {
+            panic!("expected tool");
+        };
+        assert!(!t.open, "worker click unlocks block-level tool.open");
+        assert!(
+            !t.open_items.contains(&0),
+            "clicked worker 0 must collapse cleanly"
+        );
+        assert!(
+            t.open_items.contains(&1),
+            "sibling worker 1 stays open independently"
+        );
         d.engine.shutdown();
     }
 }

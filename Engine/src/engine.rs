@@ -790,15 +790,19 @@ impl Engine {
                 let Some(guard) = s.state.compact_or_begin() else {
                     return Ok(Some(json!({ "status": "queued", "session": session })));
                 };
+                self.reap(&[]);
                 let rt = self.rt.clone();
                 let state = s.state.clone();
-                self.catalogues.push(std::thread::spawn(move || {
+                let handle = std::thread::spawn(move || {
                     let mut guard = Some(guard);
                     let result = panic::catch("manual compaction", || {
                         let settings = state.settings();
-                        crate::session::compact::compact_then_release(&rt, &state, &settings, || {
-                            drop(guard.take())
-                        })
+                        crate::session::compact::compact_then_release(
+                            &rt,
+                            &state,
+                            &settings,
+                            || drop(guard.take()),
+                        )
                     })
                     .and_then(|r| r);
                     drop(guard);
@@ -821,7 +825,8 @@ impl Engine {
                             format!("Could not compact history: {e}"),
                         ),
                     }
-                }));
+                });
+                self.running.insert(session, handle);
                 Ok(Some(json!({ "status": "started", "session": session })))
             }
 
@@ -2324,21 +2329,6 @@ impl Engine {
         }
         if text.trim().is_empty() && attach.is_empty() {
             return Err(Error::invalid("prompt text is empty"));
-        }
-        if manual_shell && s.state.is_busy() {
-            let rt = self.rt.clone();
-            let state = Arc::clone(&s.state);
-            let cmd_text = text.clone();
-            let _ = std::thread::Builder::new()
-                .name(format!("manual-shell-{}", session))
-                .spawn(move || {
-                    let _ =
-                        crate::session::manual_shell::execute_concurrent(&rt, &state, &cmd_text);
-                });
-            let composer = panic::lock(&self.rt.db).jsonl.composer(session)?;
-            return Ok(Some(
-                json!({"composer": composer, "concurrent_manual_shell": true}),
-            ));
         }
         let media: Vec<crate::media::Attachment> = attach
             .iter()

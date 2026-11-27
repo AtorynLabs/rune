@@ -34,6 +34,8 @@ pub enum Error {
     Protocol(String),
     /// The model provider failed or produced something unusable.
     Provider(String),
+    /// Mid-stream error frame from a provider, retaining the raw wire event.
+    ProviderStream { message: String, raw_body: String },
     /// The provider was never reached: DNS, TCP, TLS, or a timeout.
     ///
     /// Its own variant because it is the one failure where **nothing was sent,
@@ -55,10 +57,18 @@ pub enum Error {
     /// one, 400 must be reported untouched, and a string is a terrible place to
     /// keep a number that decides control flow. A server's `Retry-After` is
     /// not carried: Rune's own curve decides every wait (`crate::retry`).
-    Rejected { status: u16, message: String },
+    Rejected {
+        status: u16,
+        message: String,
+        raw_body: Option<String>,
+    },
     /// An API explicitly identifies an output parameter and its numeric ceiling.
     /// Never inferred from prose, a network failure, or an input-context error.
-    OutputLimit { limit: u64, message: String },
+    OutputLimit {
+        limit: u64,
+        message: String,
+        raw_body: Option<String>,
+    },
     /// The model stopped before it finished: its output limit, or an end the
     /// provider gave no reason for. Deterministic for the same request, so it
     /// is reported, never retried; what was written is kept.
@@ -91,7 +101,7 @@ impl Error {
             Error::Classifier(Supervision::Undecided { code, .. }) => code,
             Error::Tool(_) => "tool",
             Error::Protocol(_) => "protocol",
-            Error::Provider(_) => "provider",
+            Error::Provider(_) | Error::ProviderStream { .. } => "provider",
             // The same code on purpose: a frontend switching on this cares that
             // the provider failed, not which half of the failure it was.
             Error::Unreachable(_) => "provider",
@@ -112,6 +122,48 @@ impl Error {
 
     pub fn tool<S: Into<String>>(msg: S) -> Error {
         Error::Tool(msg.into())
+    }
+
+    pub fn provider_stream(message: impl Into<String>, raw_body: impl Into<String>) -> Error {
+        Error::ProviderStream {
+            message: message.into(),
+            raw_body: raw_body.into(),
+        }
+    }
+
+    /// Raw upstream response or wire payload as received (redacted), kept for
+    /// `/logs` detail expansion so readers inspect the real failure body rather
+    /// than a synthetic summary object.
+    pub fn raw_log_payload(&self) -> String {
+        let body = match self {
+            Error::Rejected {
+                status,
+                message,
+                raw_body,
+            } => raw_body
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("HTTP {status}\n{message}")),
+            Error::OutputLimit {
+                limit,
+                message,
+                raw_body,
+            } => raw_body
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("Output limit {limit}\n{message}")),
+            Error::ProviderStream {
+                message, raw_body, ..
+            } => {
+                if raw_body.trim().is_empty() {
+                    message.clone()
+                } else {
+                    raw_body.clone()
+                }
+            }
+            _ => self.raw(),
+        };
+        crate::net::redact::scrub(&body).into_owned()
     }
 }
 
@@ -136,14 +188,18 @@ impl Error {
             Error::Classifier(s) => format!("denied: {}", s.reason()),
             Error::Tool(m) => m.clone(),
             Error::Protocol(m) => format!("protocol: {m}"),
-            Error::Provider(m) => format!("provider: {m}"),
+            Error::Provider(m) | Error::ProviderStream { message: m, .. } => {
+                format!("provider: {m}")
+            }
             Error::Unreachable(m) => format!("could not reach the provider: {m}"),
             Error::Stalled(silence) => format!(
                 "provider: nothing arrived for {}s; the request was abandoned",
                 silence.as_secs().max(1)
             ),
-            Error::Rejected { status, message } => format!("provider: HTTP {status}: {message}"),
-            Error::OutputLimit { limit, message } => {
+            Error::Rejected {
+                status, message, ..
+            } => format!("provider: HTTP {status}: {message}"),
+            Error::OutputLimit { limit, message, .. } => {
                 format!("provider: output limit {limit}: {message}")
             }
             Error::Incomplete(m) => format!("the answer was cut off: {m}"),

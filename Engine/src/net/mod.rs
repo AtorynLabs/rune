@@ -281,6 +281,19 @@ impl Http {
     }
 }
 
+/// Preserve the verbatim HTTP status and response body (bounded to 16K chars)
+/// so `/logs` detail expansion displays the actual upstream payload rather than
+/// a synthetic summary.
+pub fn format_raw_http_body(status: u16, text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        format!("HTTP {status} (no response body)")
+    } else {
+        let capped: String = trimmed.chars().take(16_384).collect();
+        format!("HTTP {status}\n{capped}")
+    }
+}
+
 /// Turn a rejection body into the clearest sentence available.
 ///
 /// Providers bury the useful line at different depths — `error.message`,
@@ -290,6 +303,7 @@ impl Http {
 pub fn rejected(status: u16, text: &str) -> Error {
     let parsed: Value = serde_json::from_str(text).unwrap_or(Value::Null);
     let message = extract_rejection_message(&parsed, text);
+    let raw_body = Some(format_raw_http_body(status, text));
     if matches!(status, 400 | 422) {
         let error = parsed.get("error").unwrap_or(&parsed);
         let parameter = error["param"]
@@ -302,7 +316,11 @@ pub fn rejected(status: u16, text: &str) -> Error {
             ["max_tokens", "max_completion_tokens", "max_output_tokens"].contains(&p)
         }) {
             if let Some(limit) = limit.filter(|v| *v > 0) {
-                return Error::OutputLimit { limit, message };
+                return Error::OutputLimit {
+                    limit,
+                    message,
+                    raw_body,
+                };
             }
         }
     }
@@ -321,6 +339,7 @@ pub fn rejected(status: u16, text: &str) -> Error {
     Error::Rejected {
         status,
         message: format!("{message}{hint}"),
+        raw_body,
     }
 }
 
@@ -337,6 +356,27 @@ fn context_overflow(status: u16, message: &str) -> bool {
         return false;
     }
     let lower = message.to_ascii_lowercase();
+    // Explicit "reduce your message size" (including HTTP 413 where a single
+    // request exceeds an endpoint's entire ITPM cap) cannot succeed on retry.
+    if lower.contains("reduce your message size") {
+        return true;
+    }
+    // Generic throughput rate-limits ("rate limit", "tokens per minute" without
+    // a single-request size reduction demand) are transient throttling and must
+    // retry on backoff instead of triggering premature compaction.
+    if [
+        "per minute",
+        "per second",
+        "per hour",
+        "per day",
+        "rate limit",
+        "rate_limit",
+    ]
+    .iter()
+    .any(|rate_phrase| lower.contains(rate_phrase))
+    {
+        return false;
+    }
     [
         "context length",
         "context_length",
@@ -346,9 +386,6 @@ fn context_overflow(status: u16, message: &str) -> bool {
         "input is too long",
         "too many tokens",
         "exceeds the context",
-        "reduce your message size",
-        "input tokens per minute",
-        "tokens per minute",
     ]
     .iter()
     .any(|phrase| lower.contains(phrase))
@@ -618,6 +655,14 @@ mod tests {
                 Error::ContextOverflow(_)
             ));
         }
+        // Throughput rate-limits ("tokens per minute") must retry as Rejected,
+        // never trigger emergency history compaction on a 100k/800k turn.
+        let tpm = rejected(
+            400,
+            r#"{"error":{"message":"Request too large for model: Limit 100000 input tokens per minute, Requested 112000."}}"#,
+        );
+        assert!(matches!(tpm, Error::Rejected { status: 400, .. }));
+        assert!(tpm.raw_log_payload().contains("HTTP 400\n{\"error\":"));
     }
 
     #[test]

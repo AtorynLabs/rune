@@ -1162,17 +1162,15 @@ fn logs_document(app: &App, width: usize) -> super::panel_view::Document {
             ansi::RESET,
             ansi::RESET
         );
-        for (k, line) in ansi::wrap(&ansi::plain(&ansi::tame(&entry.message)), text_width)
-            .iter()
-            .enumerate()
-        {
-            if k == 0 {
-                out.push(format!("{head}{TEXT}{line}{}", ansi::RESET));
-            } else {
-                out.push(format!("{}{TEXT}{line}{}", " ".repeat(indent), ansi::RESET));
-            }
-        }
+        let plain_msg = ansi::plain(&ansi::tame(&entry.message));
         if app.log_open == Some(i) {
+            for (k, line) in ansi::wrap(&plain_msg, text_width).iter().enumerate() {
+                if k == 0 {
+                    out.push(format!("{head}{TEXT}{line}{}", ansi::RESET));
+                } else {
+                    out.push(format!("{}{TEXT}{line}{}", " ".repeat(indent), ansi::RESET));
+                }
+            }
             let pad = " ".repeat(indent);
             let mut facts = vec![format!("code {}", entry.code)];
             if let Some(turn) = entry.turn {
@@ -1180,29 +1178,50 @@ fn logs_document(app: &App, width: usize) -> super::panel_view::Document {
             }
             out.push(format!("{pad}{FAINT}{}{}", facts.join(" · "), ansi::RESET));
             if let Some(detail) = &entry.detail {
-                // The text a line was built from — the context the model was
-                // given, a status update — is shown as the text it is, line by
-                // line; only the numbers beside it are shown as data.
-                if let Some(text) = detail["text"].as_str() {
-                    for line in text.lines() {
+                if let Some(raw) = detail["raw"].as_str().filter(|s| !s.trim().is_empty()) {
+                    // Display the verbatim upstream error body / wire payload
+                    // rather than a synthetic `{"reason": ...}` wrapper object.
+                    for line in raw.lines() {
                         for wrapped in ansi::wrap(&ansi::plain(&ansi::tame(line)), text_width) {
-                            out.push(format!("{pad}{FAINT}{wrapped}{}", ansi::RESET));
+                            out.push(format!("{pad}{TEXT}{wrapped}{}", ansi::RESET));
                         }
                     }
-                }
-                let mut numbers = detail.clone();
-                if let Some(map) = numbers.as_object_mut() {
-                    map.remove("text");
-                }
-                if numbers.as_object().is_none_or(|map| !map.is_empty()) {
-                    let pretty = serde_json::to_string_pretty(&numbers).unwrap_or_default();
-                    for line in pretty.lines() {
-                        for wrapped in ansi::wrap(line, text_width) {
-                            out.push(format!("{pad}{FAINT}{wrapped}{}", ansi::RESET));
+                } else {
+                    // The text a line was built from — the context the model was
+                    // given, a status update — is shown as the text it is, line by
+                    // line; only the numbers beside it are shown as data.
+                    if let Some(text) = detail["text"].as_str() {
+                        for line in text.lines() {
+                            for wrapped in ansi::wrap(&ansi::plain(&ansi::tame(line)), text_width) {
+                                out.push(format!("{pad}{FAINT}{wrapped}{}", ansi::RESET));
+                            }
+                        }
+                    }
+                    let mut numbers = detail.clone();
+                    if let Some(map) = numbers.as_object_mut() {
+                        map.remove("text");
+                        map.remove("raw");
+                        // Never render a synthetic `{"reason": "..."}` summary
+                        // wrapper on retry/error rows.
+                        if map.len() == 1 && map.contains_key("reason") {
+                            map.clear();
+                        }
+                    }
+                    if numbers.as_object().is_none_or(|map| !map.is_empty()) {
+                        let pretty = serde_json::to_string_pretty(&numbers).unwrap_or_default();
+                        for line in pretty.lines() {
+                            for wrapped in ansi::wrap(line, text_width) {
+                                out.push(format!("{pad}{FAINT}{wrapped}{}", ansi::RESET));
+                            }
                         }
                     }
                 }
             }
+        } else {
+            // Collapsed default: strictly one compact summary line per log entry.
+            let one_line = plain_msg.split_whitespace().collect::<Vec<_>>().join(" ");
+            let summary = ansi::truncate(&one_line, text_width);
+            out.push(format!("{head}{TEXT}{summary}{}", ansi::RESET));
         }
         let range = doc.append_at(
             format!("log:{}:{}:{i}", entry.at, entry.code),
@@ -2452,5 +2471,53 @@ mod tests {
             .join("\n");
         assert!(rendered.contains("CURRENT INPUT · 10 CHAR"), "{rendered}");
         assert!(!rendered.contains("SYNCED WORKSPACE DRAFT"), "{rendered}");
+    }
+
+    #[test]
+    fn logs_collapse_to_one_line_and_open_to_raw_upstream_error_without_synthetic_reason_json() {
+        use runeengine::proto::LogLevel;
+        let mut app = configured();
+        let mut retry_entry = entry(
+            1_000,
+            LogLevel::Warn,
+            "retry",
+            "The request failed: provider: HTTP 404: model not found — very long explanation that should truncate to one single line when collapsed",
+        );
+        retry_entry.code = "retrying".into();
+        retry_entry.detail = Some(serde_json::json!({
+            "reason": "Endpoint not found (HTTP 404)",
+            "raw": "HTTP 404\n{\"error\":{\"type\":\"not_found_error\",\"message\":\"raw upstream 404 payload\"}}"
+        }));
+        app.logs = vec![retry_entry];
+        app.panel = Panel::Logs;
+        app.panel_row = 0;
+
+        // Collapsed: strictly one line for the log entry itself.
+        let collapsed_doc = logs_document(&app, 70);
+        let entry_lines: Vec<String> = collapsed_doc
+            .sink
+            .lines
+            .iter()
+            .zip(collapsed_doc.sink.owner.iter())
+            .filter(|(_, hit)| **hit == crate::ui::draw::Hit::Log(0))
+            .map(|(line, _)| ansi::plain(line))
+            .collect();
+        assert_eq!(
+            entry_lines.len(),
+            1,
+            "collapsed log entry must occupy strictly 1 row: {entry_lines:?}"
+        );
+
+        // Opened (Enter): displays raw upstream body, never synthetic `{"reason": ...}` JSON.
+        app.log_open = Some(0);
+        let open_text = text(render(&app, 120).lines);
+        assert!(
+            open_text.contains("HTTP 404") && open_text.contains("raw upstream 404 payload"),
+            "opened log must display verbatim raw payload: {open_text}"
+        );
+        assert!(
+            !open_text.contains("\"reason\":"),
+            "opened log must not render synthetic reason JSON wrapper: {open_text}"
+        );
     }
 }

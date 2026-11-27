@@ -766,20 +766,36 @@ impl Db {
         name: &str,
         args: &str,
     ) -> Result<()> {
-        // JSONL-only: a pending call is runtime state, held in memory until it ends.
-        // Nothing is written to the audit trail yet — a call is not history until it
-        // has an outcome.
+        let started_at = now_ms();
+        let action = action_of(args);
         let pending = crate::store::PendingCall {
             shell: None,
             turn,
             name: name.to_string(),
             args: args.to_string(),
-            started_at: now_ms(),
+            started_at,
         };
         self.pending_toolcalls
             .lock()
             .map_err(|_| Error::invalid("toolcall pending lock poisoned"))?
             .insert((session, id.to_string()), pending);
+        // Write-ahead durability: record the started call on disk immediately so
+        // an abrupt power loss or host crash before `end_toolcall` preserves its
+        // identity and started state across restarts.
+        let started = ToolCall {
+            shell: None,
+            id: id.to_string(),
+            turn,
+            name: name.to_string(),
+            action,
+            ok: None,
+            status: None,
+            code: None,
+            summary: None,
+            started_at,
+            ended_at: None,
+        };
+        let _ = self.jsonl.append_toolcall(session, &started);
         Ok(())
     }
 
@@ -789,14 +805,32 @@ impl Db {
         id: &str,
         shell: crate::shell::ShellInfo,
     ) -> Result<()> {
-        let mut pending = self
-            .pending_toolcalls
-            .lock()
-            .map_err(|_| Error::invalid("toolcall pending lock poisoned"))?;
-        let call = pending
-            .get_mut(&(session, id.into()))
-            .ok_or_else(|| Error::invalid("terminal call is not registered"))?;
-        call.shell = Some(shell);
+        let started = {
+            let mut pending = self
+                .pending_toolcalls
+                .lock()
+                .map_err(|_| Error::invalid("toolcall pending lock poisoned"))?;
+            let call = pending
+                .get_mut(&(session, id.into()))
+                .ok_or_else(|| Error::invalid("terminal call is not registered"))?;
+            call.shell = Some(shell.clone());
+            ToolCall {
+                shell: Some(shell),
+                id: id.to_string(),
+                turn: call.turn,
+                name: call.name.clone(),
+                action: action_of(&call.args),
+                ok: None,
+                status: None,
+                code: None,
+                summary: None,
+                started_at: call.started_at,
+                ended_at: None,
+            }
+        };
+        // Persist the pinned shell (`$`, `PS>`, `>`) before spawning the child
+        // process so a power cut mid-command never degrades `$ cmd` to `> cmd`.
+        let _ = self.jsonl.append_toolcall(session, &started);
         Ok(())
     }
 
@@ -852,7 +886,11 @@ impl Db {
         // the most recently recorded call wins. That keeps the listing
         // deterministic no matter how fast the calls land.
         let calls = self.jsonl.read_toolcalls(session)?;
-        let mut v: Vec<(usize, ToolCall)> = calls.into_iter().enumerate().collect();
+        let mut v: Vec<(usize, ToolCall)> = calls
+            .into_iter()
+            .filter(|c| c.ended_at.is_some())
+            .enumerate()
+            .collect();
         v.sort_by(|(ai, a), (bi, b)| {
             b.started_at
                 .cmp(&a.started_at)
@@ -865,7 +903,12 @@ impl Db {
     }
 
     pub fn count_toolcalls(&self, session: i64) -> Result<i64> {
-        Ok(self.jsonl.read_toolcalls(session)?.len() as i64)
+        Ok(self
+            .jsonl
+            .read_toolcalls(session)?
+            .into_iter()
+            .filter(|c| c.ended_at.is_some())
+            .count() as i64)
     }
 
     /// Highest turn number reached in this session, or 0 if no messages exist.
@@ -1045,7 +1088,11 @@ impl Db {
         let compactions = self.jsonl.read_compactions(session)?;
         let kept_comp: Vec<super::jsonl::CompactionRecord> = compactions
             .into_iter()
-            .filter(|c| c.through_id <= max_kept_id)
+            .filter(|c| {
+                c.through_id <= max_kept_id
+                    && c.created_turn <= target_turn
+                    && c.after_message_id <= max_kept_id
+            })
             .collect();
         self.jsonl.write_compactions(session, &kept_comp)?;
 
@@ -1166,7 +1213,11 @@ mod tests {
 
         assert!(db.compaction(s.id).unwrap().is_none());
         let record = |through_id, summary: &str| crate::store::jsonl::CompactionRecord {
+            id: format!("cmp_{through_id}"),
             through_id,
+            through_turn: 1,
+            created_turn: 1,
+            after_message_id: through_id,
             summary: summary.into(),
             created_at: 0,
             context: String::new(),
@@ -1551,5 +1602,90 @@ mod tests {
         assert_eq!(db.history(s.id).unwrap().len(), 6);
         db.activate_branch(s.id, None).unwrap();
         assert_eq!(db.history(s.id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn write_ahead_toolcall_preserves_pinned_shell_across_crash_and_collapses_on_end() {
+        let db = Db::memory().unwrap();
+        let s = db.create_session("/tmp/proj").unwrap();
+        db.begin_toolcall(
+            "tc-1",
+            s.id,
+            1,
+            "terminal_use",
+            r#"{"action":"run","command":"ls"}"#,
+        )
+        .unwrap();
+        let bash = crate::shell::ShellInfo::new(std::path::Path::new("/usr/bin/bash"));
+        db.set_toolcall_shell(s.id, "tc-1", bash.clone()).unwrap();
+
+        // Simulate abrupt power cut before end_toolcall: read_toolcalls still sees
+        // one collapsed entry holding the pinned shell and ended_at == None.
+        let mid_crash = db.jsonl.read_toolcalls(s.id).unwrap();
+        assert_eq!(mid_crash.len(), 1);
+        assert_eq!(mid_crash[0].shell.as_ref(), Some(&bash));
+        assert!(mid_crash[0].ended_at.is_none());
+
+        // Normal completion collapses cleanly onto the same single entry.
+        db.end_toolcall(s.id, "tc-1", true, None, None, "ok")
+            .unwrap();
+        let settled = db.jsonl.read_toolcalls(s.id).unwrap();
+        assert_eq!(settled.len(), 1);
+        assert_eq!(settled[0].shell.as_ref(), Some(&bash));
+        assert!(settled[0].ended_at.is_some());
+        assert_eq!(settled[0].ok, Some(true));
+    }
+
+    #[test]
+    fn rewind_filters_compactions_by_created_turn_and_keeps_earlier_compactions() {
+        let db = Db::memory().unwrap();
+        let s = db.create_session("/tmp/proj").unwrap();
+        let id1 = db
+            .append_message(s.id, NewMessage::plain(1, Role::User, "t1"))
+            .unwrap();
+        let id2 = db
+            .append_message(s.id, NewMessage::plain(2, Role::User, "t2"))
+            .unwrap();
+        let id3 = db
+            .append_message(s.id, NewMessage::plain(3, Role::User, "t3"))
+            .unwrap();
+        // Compaction cmp_1 created during turn 2 (summarised turn 1)
+        db.add_compaction(
+            s.id,
+            &crate::store::jsonl::CompactionRecord {
+                id: "cmp_1".into(),
+                through_id: id1,
+                through_turn: 1,
+                created_turn: 2,
+                after_message_id: id2,
+                summary: "sum 1".into(),
+                created_at: 100,
+                context: String::new(),
+                status: Default::default(),
+                sources: Default::default(),
+            },
+        )
+        .unwrap();
+        // Compaction cmp_2 created later during turn 3 (even though through_id is id2)
+        db.add_compaction(
+            s.id,
+            &crate::store::jsonl::CompactionRecord {
+                id: "cmp_2".into(),
+                through_id: id2,
+                through_turn: 2,
+                created_turn: 3,
+                after_message_id: id3,
+                summary: "sum 2".into(),
+                created_at: 200,
+                context: String::new(),
+                status: Default::default(),
+                sources: Default::default(),
+            },
+        )
+        .unwrap();
+        db.create_safe_branch_and_rewind(s.id, 2).unwrap();
+        let remaining = db.jsonl.read_compactions(s.id).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "cmp_1");
     }
 }

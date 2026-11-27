@@ -462,7 +462,7 @@ pub struct State {
     pub(crate) usage: Option<Chunk>,
     pub(crate) completion: Option<super::Completion>,
     pub(crate) blocks: BTreeMap<u32, Value>,
-    open_blocks: std::collections::BTreeSet<u32>,
+    pub(crate) open_blocks: std::collections::BTreeSet<u32>,
     partial_inputs: BTreeMap<u32, String>,
     details: super::UsageDetails,
     /// The request asked Anthropic to count the thinking
@@ -566,7 +566,8 @@ pub(crate) fn absorb(value: &Value, state: &mut State) -> Result<Vec<Chunk>> {
                 .pointer("/error/message")
                 .and_then(|m| m.as_str())
                 .unwrap_or("the provider reported an error mid-stream");
-            return Err(Error::Provider(message.to_string()));
+            let raw = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+            return Err(Error::provider_stream(message.to_string(), raw));
         }
         "message_start" => {
             state.details.request_id = value

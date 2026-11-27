@@ -50,7 +50,10 @@ pub(crate) struct State {
     pub continuation: Map<String, Value>,
     pub request_id: Option<String>,
     pub(crate) thought_markup: String,
-    pub(crate) inside_thought: bool,
+    pub(crate) inside_thought_close: Option<&'static str>,
+    pub(crate) had_inline_thought: bool,
+    pub(crate) answer_started: bool,
+    pub(crate) has_native_reasoning: bool,
 }
 
 impl State {
@@ -62,41 +65,103 @@ impl State {
         !self.calls.is_empty()
     }
 
-    /// Separate provider-emitted `<thought>` framing from visible answer text.
-    /// The delimiter can be split across arbitrary stream chunks, so unmatched
-    /// suffix bytes remain buffered until a later chunk resolves them.
+    pub fn has_unclosed_thought(&self) -> bool {
+        self.inside_thought_close.is_some()
+    }
+
+    /// Separate provider-emitted `<thought>` / `<think>` framing at the head of
+    /// `content` from visible answer text.
+    ///
+    /// Reasoning markup is only valid at the start of the streamed content
+    /// (preceded only by whitespace or an earlier closed thought block), and
+    /// never when native reasoning fields are already in use. Once visible
+    /// answer prose has started, literal `<thought>` or `<think>` text inside
+    /// sentences, backticks, or code blocks is preserved verbatim as `Text`.
     fn absorb_text(&mut self, text: &str) -> Vec<Chunk> {
-        const OPEN: &str = "<thought>";
-        const CLOSE: &str = "</thought>";
+        const TAGS: [(&str, &str); 2] = [("<thought>", "</thought>"), ("<think>", "</think>")];
+        if text.is_empty() {
+            return Vec::new();
+        }
+        if self.answer_started || (self.has_native_reasoning && self.inside_thought_close.is_none())
+        {
+            self.answer_started = true;
+            return vec![Chunk::Text(text.to_string())];
+        }
         self.thought_markup.push_str(text);
         let mut out = Vec::new();
         loop {
-            let marker = if self.inside_thought { CLOSE } else { OPEN };
-            if let Some(at) = self.thought_markup.find(marker) {
-                if at > 0 {
-                    let value = self.thought_markup[..at].to_string();
-                    out.push(if self.inside_thought {
-                        Chunk::Thinking(value)
-                    } else {
-                        Chunk::Text(value)
-                    });
+            if let Some(close) = self.inside_thought_close {
+                if let Some(at) = self.thought_markup.find(close) {
+                    if at > 0 {
+                        let value = self.thought_markup[..at].to_string();
+                        out.push(Chunk::Thinking(value));
+                    }
+                    self.thought_markup.drain(..at + close.len());
+                    self.inside_thought_close = None;
+                    continue;
                 }
-                self.thought_markup.drain(..at + marker.len());
-                self.inside_thought = !self.inside_thought;
+                let retain = (1..close.len())
+                    .rev()
+                    .find(|count| self.thought_markup.ends_with(&close[..*count]))
+                    .unwrap_or(0);
+                let emit = self.thought_markup.len().saturating_sub(retain);
+                if emit > 0 {
+                    let value: String = self.thought_markup.drain(..emit).collect();
+                    out.push(Chunk::Thinking(value));
+                }
+                break;
+            }
+
+            let ws_len = self
+                .thought_markup
+                .find(|c: char| !c.is_whitespace())
+                .unwrap_or(self.thought_markup.len());
+            if ws_len == self.thought_markup.len() {
+                if self.thought_markup.len() > 64 {
+                    if self.had_inline_thought {
+                        self.thought_markup.clear();
+                    } else {
+                        let value = std::mem::take(&mut self.thought_markup);
+                        self.answer_started = true;
+                        out.push(Chunk::Text(value));
+                    }
+                }
+                break;
+            }
+
+            let rest = &self.thought_markup[ws_len..];
+            if let Some((open, close)) = TAGS
+                .iter()
+                .copied()
+                .find(|(open, _)| rest.starts_with(open))
+            {
+                self.thought_markup.drain(..ws_len + open.len());
+                self.inside_thought_close = Some(close);
+                self.had_inline_thought = true;
                 continue;
             }
-            let retain = (1..marker.len())
-                .rev()
-                .find(|count| self.thought_markup.ends_with(&marker[..*count]))
-                .unwrap_or(0);
-            let emit = self.thought_markup.len().saturating_sub(retain);
-            if emit > 0 {
-                let value: String = self.thought_markup.drain(..emit).collect();
-                out.push(if self.inside_thought {
-                    Chunk::Thinking(value)
-                } else {
-                    Chunk::Text(value)
-                });
+            if TAGS
+                .iter()
+                .any(|(open, _)| open.len() > rest.len() && open.starts_with(rest))
+            {
+                // Partial `<tho` / `<thi` at the very head of the stream; wait
+                // for the next chunk to disambiguate.
+                break;
+            }
+
+            // Visible answer prose has begun; never scan later prose for tags.
+            if self.had_inline_thought && ws_len > 0 {
+                // Trim only newline separators between closing `</think>` and
+                // the start of the answer, keeping ordinary inline text clean.
+                let trim_nl = self.thought_markup[..ws_len]
+                    .rfind(['\n', '\r'])
+                    .map_or(ws_len, |idx| idx + 1);
+                self.thought_markup.drain(..trim_nl);
+            }
+            self.answer_started = true;
+            if !self.thought_markup.is_empty() {
+                let value = std::mem::take(&mut self.thought_markup);
+                out.push(Chunk::Text(value));
             }
             break;
         }
@@ -107,14 +172,11 @@ impl State {
         let mut out = self.calls.finish()?;
         if !self.thought_markup.is_empty() {
             let value = std::mem::take(&mut self.thought_markup);
-            out.insert(
-                0,
-                if self.inside_thought {
-                    Chunk::Thinking(value)
-                } else {
-                    Chunk::Text(value)
-                },
-            );
+            if self.inside_thought_close.is_some() {
+                out.insert(0, Chunk::Thinking(value));
+            } else if !(self.had_inline_thought && value.trim().is_empty()) {
+                out.insert(0, Chunk::Text(value));
+            }
         }
         if let Some(u) = self.usage.take() {
             out.push(u);
@@ -194,7 +256,8 @@ pub(crate) fn absorb(value: &Value, state: &mut State) -> Result<Vec<Chunk>> {
         state.usage = usage_of(&json!({"id":state.request_id,"usage":merged}));
     }
     if let Some(message) = stream_error(value) {
-        return Err(Error::Provider(message));
+        let raw = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+        return Err(Error::provider_stream(message, raw));
     }
 
     if let Some(reason) = value
@@ -241,10 +304,19 @@ pub(crate) fn absorb(value: &Value, state: &mut State) -> Result<Vec<Chunk>> {
     // gateway or provider batches the transition boundary into a single frame
     // carrying both the final thought token and the first answer token, evaluating
     // reasoning before content guarantees thoughts are emitted before answer text.
-    let thought = str_field(delta, "reasoning_content").or_else(|| str_field(delta, "reasoning"));
-    if let Some(thought) = thought {
+    let thought_pair = [
+        "reasoning_content",
+        "reasoning",
+        "thinking",
+        "thinking_content",
+    ]
+    .into_iter()
+    .find_map(|key| str_field(delta, key).map(|val| (key, val)));
+    let thought = thought_pair.map(|(_, val)| val);
+    if let Some((raw_field, thought)) = thought_pair {
+        state.has_native_reasoning = true;
         out.push(Chunk::Thinking(thought.to_string()));
-        let field = if str_field(delta, "reasoning_content").is_some() {
+        let field = if raw_field == "reasoning_content" {
             "reasoning_content"
         } else {
             "reasoning"
@@ -259,6 +331,7 @@ pub(crate) fn absorb(value: &Value, state: &mut State) -> Result<Vec<Chunk>> {
         state.continuation.insert(field.into(), json!(text));
     }
     if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
+        state.has_native_reasoning = true;
         let entries = state
             .continuation
             .entry("reasoning_details")
@@ -959,30 +1032,73 @@ mod tests {
     }
 
     #[test]
-    fn streamed_thought_markup_is_separated_even_when_tags_cross_chunk_boundaries() {
+    fn streamed_thought_and_think_markup_at_head_are_separated_across_chunk_boundaries() {
+        for (open_a, open_b, close_a, close_b) in [
+            ("\n<tho", "ught>reason", "ing</tho", "ught>\nafter"),
+            ("  <thi", "nk>reason", "ing</thi", "nk>\n\nafter"),
+        ] {
+            let mut state = State::default();
+            let first = absorb(
+                &json!({"choices":[{"delta":{"content":open_a}}]}),
+                &mut state,
+            )
+            .unwrap();
+            assert!(first.is_empty(), "{first:?}");
+            let second = absorb(
+                &json!({"choices":[{"delta":{"content":open_b}}]}),
+                &mut state,
+            )
+            .unwrap();
+            assert_eq!(second, vec![Chunk::Thinking("reason".into())]);
+            let third = absorb(
+                &json!({"choices":[{"delta":{"content":close_a}}]}),
+                &mut state,
+            )
+            .unwrap();
+            assert_eq!(third, vec![Chunk::Thinking("ing".into())]);
+            let fourth = absorb(
+                &json!({"choices":[{"delta":{"content":close_b},"finish_reason":"stop"}]}),
+                &mut state,
+            )
+            .unwrap();
+            assert_eq!(fourth, vec![Chunk::Text("after".into())]);
+            assert!(state
+                .finish()
+                .unwrap()
+                .iter()
+                .any(|chunk| matches!(chunk, Chunk::Finished(_))));
+        }
+    }
+
+    #[test]
+    fn literal_thought_or_think_tags_inside_answer_prose_never_split_response_into_thinking() {
         let mut state = State::default();
         let first = absorb(
-            &json!({"choices":[{"delta":{"content":"before <tho"}}]}),
+            &json!({"choices":[{"delta":{"content":"- `absorb_text()` hanya memisahkan tag `<tho"}}]}),
             &mut state,
         )
         .unwrap();
-        assert_eq!(first, vec![Chunk::Text("before ".into())]);
         let second = absorb(
-            &json!({"choices":[{"delta":{"content":"ught>reason"}}]}),
+            &json!({"choices":[{"delta":{"content":"ught>...</thought>`, belum `<think>...</think>`."},"finish_reason":"stop"}]}),
             &mut state,
         )
         .unwrap();
-        assert_eq!(second, vec![Chunk::Thinking("reason".into())]);
-        let third = absorb(&json!({"choices":[{"delta":{"content":"ing</thought> after"},"finish_reason":"stop"}]}), &mut state).unwrap();
+        let mut combined = String::new();
+        for chunk in first
+            .into_iter()
+            .chain(second)
+            .chain(state.finish().unwrap())
+        {
+            match chunk {
+                Chunk::Thinking(t) => panic!("literal tag in prose leaked into Thinking: {t:?}"),
+                Chunk::Text(t) => combined.push_str(&t),
+                _ => {}
+            }
+        }
         assert_eq!(
-            third,
-            vec![Chunk::Thinking("ing".into()), Chunk::Text(" after".into())]
+            combined,
+            "- `absorb_text()` hanya memisahkan tag `<thought>...</thought>`, belum `<think>...</think>`."
         );
-        assert!(state
-            .finish()
-            .unwrap()
-            .iter()
-            .any(|chunk| matches!(chunk, Chunk::Finished(_))));
     }
 
     /// The bug this file was doubling: OpenRouter sends `reasoning` *and* a
@@ -1550,7 +1666,7 @@ mod tests {
             assert!(
                 matches!(
                     absorb(&value, &mut State::default()),
-                    Err(Error::Provider(_))
+                    Err(Error::Provider(_) | Error::ProviderStream { .. })
                 ),
                 "{value}"
             );
@@ -1577,20 +1693,32 @@ mod tests {
             &json!({"type":"error","error":{"message":"overloaded"}}),
             &mut state,
         );
-        assert!(matches!(err1, Err(Error::Provider(m)) if m.contains("overloaded")));
+        assert!(matches!(
+            err1,
+            Err(Error::Provider(m) | Error::ProviderStream { message: m, .. })
+                if m.contains("overloaded")
+        ));
 
         let mut state2 = State::default();
         let err2 = absorb(
             &json!({"type":"error","message":"rate limit exceeded"}),
             &mut state2,
         );
-        assert!(matches!(err2, Err(Error::Provider(m)) if m.contains("rate limit exceeded")));
+        assert!(matches!(
+            err2,
+            Err(Error::Provider(m) | Error::ProviderStream { message: m, .. })
+                if m.contains("rate limit exceeded")
+        ));
 
         let mut state3 = State::default();
         let err3 = absorb(
             &json!({"type":"response.failed","error":{"message":"gateway timeout"}}),
             &mut state3,
         );
-        assert!(matches!(err3, Err(Error::Provider(m)) if m.contains("gateway timeout")));
+        assert!(matches!(
+            err3,
+            Err(Error::Provider(m) | Error::ProviderStream { message: m, .. })
+                if m.contains("gateway timeout")
+        ));
     }
 }

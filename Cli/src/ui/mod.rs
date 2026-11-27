@@ -308,6 +308,9 @@ pub struct App {
     pub queued_prompt: Option<QueuedPrompt>,
     /// A summary can be working while no inference turn runs.
     pub compacting: Option<Instant>,
+    /// Active compaction attempt identifier (`cmp_N`), so an earlier cancelled
+    /// attempt finishing late cannot clear a newer attempt's indicator.
+    pub compacting_id: Option<String>,
     pending_model_selection: Option<(Option<i64>, String, String)>,
     pub mcp_input: Option<mcp_input::Form>,
     pub capability_view: Value,
@@ -447,6 +450,9 @@ pub struct App {
     pub selection_rows: Vec<selection::Row>,
     pub selection_size: Option<(u16, u16)>,
     pub selection_cancelled: bool,
+    /// True once a mouse drag moved beyond 1 cell of its press anchor, so a
+    /// tiny 1-cell hand jitter over clickable controls still registers as click.
+    pub selection_far: bool,
     /// Which command the `/` palette has under its cursor. Reset by every
     /// keystroke that changes what is being searched for.
     pub palette_row: usize,
@@ -456,6 +462,9 @@ pub struct App {
     pub palette_picked: bool,
     /// The top visible item index in the `/` palette, maintaining scroll margin.
     pub palette_scroll: usize,
+    /// Snapshot `(input, cursor)` at which the user dismissed the slash palette
+    /// with `Esc` without erasing their typed message.
+    pub palette_dismissed: Option<(String, usize)>,
     palette_cache: std::sync::Mutex<Option<keys::PaletteCache>>,
     /// Which answer the permission card has under its cursor.
     pub ask_choice: usize,
@@ -497,6 +506,8 @@ pub struct App {
     /// What this session has cost so far, in US dollars — accumulated per call.
     pub cost: f64,
     pub unpriced_calls: u64,
+    /// Distinct `provider:model` names that still lack pricing in this session.
+    pub unpriced_models: Vec<String>,
     /// Requests with a price, from the engine's [`Event::Spend`].
     pub priced_calls: u64,
     /// The model's request now streaming, counted in this window: one more
@@ -1695,6 +1706,7 @@ impl App {
             told_newer_build: false,
             queued_prompt: None,
             compacting: None,
+            compacting_id: None,
             pending_model_selection: None,
             blocks: Vec::new(),
             input: String::new(),
@@ -1735,9 +1747,11 @@ impl App {
             selection_rows: Vec::new(),
             selection_size: None,
             selection_cancelled: false,
+            selection_far: false,
             palette_row: 0,
             palette_picked: false,
             palette_scroll: 0,
+            palette_dismissed: None,
             palette_cache: std::sync::Mutex::new(None),
             ask_choice: 0,
             permission: permission::State::default(),
@@ -1766,6 +1780,7 @@ impl App {
             cache_in: 0,
             cost: 0.0,
             unpriced_calls: 0,
+            unpriced_models: Vec::new(),
             priced_calls: 0,
             round: 0,
             // Read from `~/.rune/rune.toml`, which the sandbox does not grant
@@ -2365,6 +2380,16 @@ impl App {
             .get("unpriced_calls")
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        self.unpriced_models = usage
+            .get("unpriced_models")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
         self.priced_calls = usage
             .get("priced_calls")
             .and_then(Value::as_u64)
@@ -2518,6 +2543,7 @@ impl App {
         self.context_used = 0;
         self.cost = 0.0;
         self.unpriced_calls = 0;
+        self.unpriced_models.clear();
         self.priced_calls = 0;
         if !view["usage"].is_null() {
             self.restore_usage(&view["usage"]);
@@ -2542,6 +2568,7 @@ impl App {
         self.history_index = None;
         self.queued_prompt = None;
         self.compacting = None;
+        self.compacting_id = None;
         self.busy = false;
         self.turn_started = None;
         self.label.clear();
@@ -2552,11 +2579,12 @@ impl App {
         self.reset_footer_for_view();
         self.tasks.clear();
         let empty = Vec::new();
-        self.load_history(
+        self.load_history_with_compactions(
             view["history"].as_array().unwrap_or(&empty),
             view["toolcalls"].as_array().unwrap_or(&empty),
             &view["tasks"],
             view["turn_usage"].as_array().unwrap_or(&empty),
+            view["compactions"].as_array().unwrap_or(&empty),
         );
         for event in view["live"]["events"].as_array().unwrap_or(&empty) {
             if let Ok(event) = serde_json::from_value::<Event>(event.clone()) {
@@ -2625,12 +2653,41 @@ impl App {
         }
     }
 
+    fn is_sub_agent_notification(text: &str) -> bool {
+        let inner = text
+            .trim()
+            .strip_prefix("<system_notification>")
+            .unwrap_or(text.trim())
+            .trim_start();
+        inner.starts_with("Sub-agent ")
+    }
+
+    fn compaction_divider_text(id: &str, through_turn: i64) -> String {
+        if id.trim().is_empty() {
+            format!("history summarised through turn {through_turn}")
+        } else {
+            format!("history summarised through turn {through_turn} ({id})")
+        }
+    }
+
+    #[cfg(test)]
     fn load_history(
         &mut self,
         messages: &[Value],
         toolcalls: &[Value],
         tasks: &Value,
         turn_usage: &[Value],
+    ) {
+        self.load_history_with_compactions(messages, toolcalls, tasks, turn_usage, &[]);
+    }
+
+    fn load_history_with_compactions(
+        &mut self,
+        messages: &[Value],
+        toolcalls: &[Value],
+        tasks: &Value,
+        turn_usage: &[Value],
+        compactions: &[Value],
     ) {
         let mut usage_by_turn = std::collections::HashMap::<i64, (u64, u64, i64)>::new();
         for item in turn_usage {
@@ -2643,17 +2700,20 @@ impl App {
         }
         let mut tool_durations =
             std::collections::HashMap::<_, std::collections::VecDeque<_>>::new();
+        let mut unfinished_calls = std::collections::HashSet::<(String, i64)>::new();
         for item in toolcalls {
-            if let (Some(id), Some(start), Some(end)) = (
-                item["id"].as_str(),
-                item["started_at"].as_i64(),
-                item["ended_at"].as_i64(),
-            ) {
+            let Some(id) = item["id"].as_str() else {
+                continue;
+            };
+            let turn = item["turn"].as_i64().unwrap_or(0);
+            if let (Some(start), Some(end)) =
+                (item["started_at"].as_i64(), item["ended_at"].as_i64())
+            {
                 let diff_ms = end.saturating_sub(start).max(0) as u64;
                 let summary = item["summary"].as_str().map(String::from);
                 let status = item["status"].as_str().map(String::from);
                 tool_durations
-                    .entry((id.to_string(), item["turn"].as_i64().unwrap_or(0)))
+                    .entry((id.to_string(), turn))
                     .or_default()
                     .push_front((
                         std::time::Duration::from_millis(diff_ms),
@@ -2662,6 +2722,64 @@ impl App {
                         status,
                         item["code"].as_str().map(String::from),
                     ));
+            } else {
+                // Write-ahead entry left unfinished by an abrupt crash / power cut.
+                unfinished_calls.insert((id.to_string(), turn));
+            }
+        }
+        let answered_tool_ids: std::collections::HashSet<&str> = messages
+            .iter()
+            .filter(|m| m["role"].as_str() == Some("tool"))
+            .filter_map(|m| m["tool_call_id"].as_str())
+            .collect();
+
+        // Map each stored compaction to the message/turn boundary where it was
+        // created so both resume and rewind reconstruct the exact divider rows.
+        let mut compactions_after_msg: std::collections::HashMap<i64, Vec<(String, i64)>> =
+            std::collections::HashMap::new();
+        let mut compactions_after_turn: std::collections::HashMap<i64, Vec<(String, i64)>> =
+            std::collections::HashMap::new();
+        let known_msg_ids: std::collections::HashSet<i64> =
+            messages.iter().filter_map(|m| m["id"].as_i64()).collect();
+        let mut ordered_comp: Vec<&Value> = compactions.iter().collect();
+        ordered_comp.sort_by_key(|c| {
+            (
+                c["created_at"].as_i64().unwrap_or(0),
+                c["through_id"].as_i64().unwrap_or(0),
+            )
+        });
+        for c in ordered_comp {
+            let cid = c["id"].as_str().unwrap_or("").to_string();
+            let through_id = c["through_id"].as_i64().unwrap_or(0);
+            let through_turn = c["through_turn"]
+                .as_i64()
+                .filter(|&t| t > 0)
+                .unwrap_or_else(|| {
+                    messages
+                        .iter()
+                        .filter(|m| m["id"].as_i64().unwrap_or(0) <= through_id)
+                        .filter_map(|m| m["turn"].as_i64())
+                        .max()
+                        .unwrap_or(0)
+                });
+            if through_turn <= 0 {
+                continue;
+            }
+            let after_id = c["after_message_id"].as_i64().unwrap_or(0);
+            if after_id > 0 && known_msg_ids.contains(&after_id) {
+                compactions_after_msg
+                    .entry(after_id)
+                    .or_default()
+                    .push((cid, through_turn));
+            } else {
+                let anchor_turn = c["created_turn"]
+                    .as_i64()
+                    .filter(|&t| t > 0)
+                    .unwrap_or(through_turn);
+                compactions_after_turn
+                    .entry(anchor_turn)
+                    .or_default()
+                    .push((cid, through_turn));
             }
         }
 
@@ -2720,7 +2838,9 @@ impl App {
                 // index, a memory notice, a restore — is not drawn (owner,
                 // 2026-10-09): it is still sent, and `/context` and `/logs`
                 // show it. A background task's notification is drawn: it is
-                // why the model speaks unasked.
+                // why the model speaks unasked. Sub-agent internal wakes stay
+                // hidden from the main chat transcript (shown via sub-agent
+                // tool steps and `/sub-agent`).
                 "context" => {
                     let name = m["context"]["name"].as_str().unwrap_or("");
                     let kind = m["context"]["kind"].as_str().unwrap_or("");
@@ -2734,9 +2854,19 @@ impl App {
                                 let mut tool = Tool::new(
                                     id.clone(),
                                     "terminal_use".into(),
-                                    "Running your manual shell command".into(),
+                                    runeengine::session::manual_shell::USER_COMMAND_ACTION.into(),
                                 );
-                                tool.settle(&note["args"]);
+                                let mut args = note["args"].clone();
+                                if let Some(obj) = args.as_object_mut() {
+                                    obj.insert(
+                                        "action".into(),
+                                        Value::String(
+                                            runeengine::session::manual_shell::USER_COMMAND_ACTION
+                                                .into(),
+                                        ),
+                                    );
+                                }
+                                tool.settle(&args);
                                 tool.shell = serde_json::from_value(note["shell"].clone()).ok();
                                 tool.state = if note["detail"]["status"] == "backgrounded" {
                                     ToolState::Backgrounded
@@ -2760,14 +2890,18 @@ impl App {
                                 self.blocks.push(Block::of(tool));
                             }
                         }
-                        "notification" => self.blocks.push(Block::Notification {
-                            text,
-                            time: m["created_at"]
-                                .as_i64()
-                                .map(term::epoch_hm)
-                                .filter(|t| !t.is_empty()),
-                            open: false,
-                        }),
+                        "notification" => {
+                            if !Self::is_sub_agent_notification(&text) {
+                                self.blocks.push(Block::Notification {
+                                    text,
+                                    time: m["created_at"]
+                                        .as_i64()
+                                        .map(term::epoch_hm)
+                                        .filter(|t| !t.is_empty()),
+                                    open: false,
+                                });
+                            }
+                        }
                         "skill" => self.blocks.push(Block::Notice {
                             text: format!("Skill {name} activated for this conversation."),
                             bad: false,
@@ -2808,8 +2942,11 @@ impl App {
                         let mut tool = Tool::new(id.clone(), name, String::new());
                         tool.shell = toolcalls
                             .iter()
+                            .rev()
                             .find(|item| {
-                                item["id"].as_str() == Some(&id) && item["turn"] == m["turn"]
+                                item["id"].as_str() == Some(&id)
+                                    && item["turn"] == m["turn"]
+                                    && !item["shell"].is_null()
                             })
                             .and_then(|item| serde_json::from_value(item["shell"].clone()).ok());
                         if let Some(raw) = call["args"].as_str() {
@@ -2822,12 +2959,13 @@ impl App {
                             tool.absorb(&val.to_string());
                             tool.settle(&val);
                         }
-                        tool.state = ToolState::Ok;
+                        let call_turn = m["turn"].as_i64().unwrap_or(0);
                         tool.ended = Some(Instant::now());
                         if let Some((dur, ok, summary, status, code)) = tool_durations
-                            .get_mut(&(id.clone(), m["turn"].as_i64().unwrap_or(0)))
+                            .get_mut(&(id.clone(), call_turn))
                             .and_then(|list| list.pop_front())
                         {
+                            tool.state = ToolState::Ok;
                             tool.duration = Some(dur);
                             if ok == Some(false) {
                                 tool.state = ToolState::Failed;
@@ -2845,6 +2983,18 @@ impl App {
                                 tool.detail =
                                     Some(serde_json::json!({ "status": status, "code": code }));
                             }
+                        } else if unfinished_calls.contains(&(id.clone(), call_turn))
+                            || !answered_tool_ids.contains(id.as_str())
+                        {
+                            // Interrupted mid-execution (e.g. abrupt power loss):
+                            // never falsely show a green completed bullet, while
+                            // preserving the write-ahead pinned shell (`$`, `PS>`, `>`).
+                            tool.state = ToolState::Stopped;
+                            if tool.summary.is_empty() {
+                                tool.summary = "interrupted before completion".into();
+                            }
+                        } else {
+                            tool.state = ToolState::Ok;
                         }
                         tool.snap_counters();
                         self.blocks.push(Block::of(tool));
@@ -2877,8 +3027,24 @@ impl App {
                 }
                 _ => {}
             }
+            if let Some(msg_id) = m["id"].as_i64() {
+                if let Some(items) = compactions_after_msg.remove(&msg_id) {
+                    for (cid, through_turn) in items {
+                        self.blocks.push(Block::Divider {
+                            text: Self::compaction_divider_text(&cid, through_turn),
+                        });
+                    }
+                }
+            }
             let next_turn = messages.get(idx + 1).and_then(|next| next["turn"].as_i64());
             if turn > 0 && next_turn != Some(turn) {
+                if let Some(items) = compactions_after_turn.remove(&turn) {
+                    for (cid, through_turn) in items {
+                        self.blocks.push(Block::Divider {
+                            text: Self::compaction_divider_text(&cid, through_turn),
+                        });
+                    }
+                }
                 let start_idx = turn_start_block.min(self.blocks.len());
                 let steps = self.blocks[start_idx..]
                     .iter()
@@ -3756,11 +3922,13 @@ impl App {
                     term::now_hm()
                 };
                 self.notified.push(text.clone());
-                self.push_block(Block::Notification {
-                    text,
-                    time: Some(time).filter(|t| !t.is_empty()),
-                    open: false,
-                });
+                if !Self::is_sub_agent_notification(&text) {
+                    self.push_block(Block::Notification {
+                        text,
+                        time: Some(time).filter(|t| !t.is_empty()),
+                        open: false,
+                    });
+                }
             }
             // What Rune told the model behind the conversation draws nothing:
             // it stays in `/context` and `/logs` (the replay above agrees).
@@ -3808,7 +3976,7 @@ impl App {
                     // a notification shown when it was raised is the same one.
                     if let Some(at) = self.notified.iter().position(|shown| shown == t) {
                         self.notified.remove(at);
-                    } else {
+                    } else if !Self::is_sub_agent_notification(t) {
                         self.blocks.push(Block::Notification {
                             text: t.clone(),
                             time: Some(time),
@@ -4101,11 +4269,13 @@ impl App {
                 spend,
                 priced,
                 unpriced,
+                unpriced_models,
                 ..
             } => {
                 self.cost = spend;
                 self.priced_calls = priced;
                 self.unpriced_calls = unpriced;
+                self.unpriced_models = unpriced_models;
                 self.check_spend();
             }
             Event::Completion { .. } => {}
@@ -4161,31 +4331,46 @@ impl App {
                     .collect();
             }
             Event::Compacting {
+                id,
                 active,
                 at,
                 batch,
                 remaining,
                 ..
             } => {
-                self.compacting = active.then(|| Self::instant_at(at));
-                if active && batch > 0 {
-                    // A batched summary can run for minutes; the count is the
-                    // difference between "working" and "hung" (owner,
-                    // 2026-11-07).
-                    self.set_retry_status(Some(format!(
-                        "Compacting · batch {batch} · {remaining} source{} left",
-                        if remaining == 1 { "" } else { "s" }
-                    )));
-                }
-                if !active {
+                if active {
+                    self.compacting = Some(Self::instant_at(at));
+                    self.compacting_id = (!id.is_empty()).then_some(id.clone());
+                    if batch > 0 {
+                        // A batched summary can run for minutes; the count is the
+                        // difference between "working" and "hung" (owner,
+                        // 2026-11-07).
+                        let tag = if id.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({id})")
+                        };
+                        self.set_retry_status(Some(format!(
+                            "Compacting{tag} · batch {batch} · {remaining} source{} left",
+                            if remaining == 1 { "" } else { "s" }
+                        )));
+                    }
+                } else if id.is_empty()
+                    || self.compacting_id.is_none()
+                    || self.compacting_id.as_deref() == Some(id.as_str())
+                {
+                    self.compacting = None;
+                    self.compacting_id = None;
                     self.retry_status = None;
                 }
             }
             // One thin line where the summary took over; what it summarised and
             // what it cost are in the log.
-            Event::Compacted { through_turn, .. } => {
+            Event::Compacted {
+                id, through_turn, ..
+            } => {
                 self.push_block(Block::Divider {
-                    text: format!("history summarised through turn {through_turn}"),
+                    text: Self::compaction_divider_text(&id, through_turn),
                 });
             }
             Event::Done { stop, .. } => {
@@ -4684,6 +4869,7 @@ impl App {
                     self.mode = data["mode"].as_str().unwrap_or("ask").to_string();
                     self.busy = false;
                     self.compacting = None;
+                    self.compacting_id = None;
                     self.label.clear();
                     self.queued_prompt = None;
                     self.pending_model_selection = None;
@@ -4731,6 +4917,7 @@ impl App {
                     self.cache_in = 0;
                     self.cost = 0.0;
                     self.unpriced_calls = 0;
+                    self.unpriced_models.clear();
                     self.priced_calls = 0;
                     self.title = data.get("title").and_then(|v| v.as_str()).map(String::from);
                     self.started_at = 0;
@@ -5299,6 +5486,7 @@ mod animation_tests {
         ));
         app.on_event(Event::Compacted {
             session,
+            id: "cmp_1".into(),
             through_turn: 2,
             kept_turns: 1,
             summary: "s".into(),
@@ -6498,5 +6686,95 @@ mod wheel_tests {
 
         app.recount();
         assert_eq!(app.turns, 1, "manual_shell tool counts as 1 turn");
+    }
+
+    #[test]
+    fn sub_agent_notifications_stay_hidden_while_background_shell_notifications_render() {
+        let mut app = App::for_test();
+        let session = app.session.unwrap();
+        app.on_event(Event::Notification {
+            session,
+            text: "<system_notification>\nSub-agent auditor (p:m, id sa_1) requires your approval via sub_agent_approval (request_id: sap_sa_1_1)\n</system_notification>".into(),
+            at: 1000,
+        });
+        assert!(
+            app.blocks.is_empty(),
+            "sub-agent approval notification must not clutter main chat"
+        );
+        app.on_event(Event::Notification {
+            session,
+            text: "<system_notification>\nBackground task bg_1 (PID 10) exited with code 0.\n</system_notification>".into(),
+            at: 2000,
+        });
+        assert_eq!(app.blocks.len(), 1);
+        assert!(matches!(app.blocks[0], Block::Notification { .. }));
+    }
+
+    #[test]
+    fn load_history_reconstructs_compaction_dividers_and_preserves_crashed_terminal_shell() {
+        let mut app = App::for_test();
+        let history = vec![
+            serde_json::json!({ "id": 1, "turn": 1, "role": "user", "content": "hi", "created_at": 1000, "media": [] }),
+            serde_json::json!({
+                "id": 2,
+                "turn": 1,
+                "role": "assistant",
+                "content": "",
+                "created_at": 1010,
+                "tool_calls": [{
+                    "id": "call_crash",
+                    "name": "terminal_use",
+                    "args": r#"{"action":"Run test","command":"sleep 60"}"#
+                }]
+            }),
+        ];
+        // Write-ahead entry recorded pinned `/usr/bin/bash` before power cut (ended_at = null).
+        let toolcalls = vec![serde_json::json!({
+            "id": "call_crash",
+            "turn": 1,
+            "name": "terminal_use",
+            "action": "Run test",
+            "shell": { "program": "/usr/bin/bash" },
+            "started_at": 1011,
+            "ended_at": null
+        })];
+        let compactions = vec![serde_json::json!({
+            "id": "cmp_3",
+            "through_id": 2,
+            "through_turn": 1,
+            "created_turn": 1,
+            "after_message_id": 2,
+            "summary": "summary",
+            "created_at": 1020
+        })];
+        app.load_history_with_compactions(
+            &history,
+            &toolcalls,
+            &serde_json::json!([]),
+            &[],
+            &compactions,
+        );
+        let crashed_tool = app
+            .blocks
+            .iter()
+            .find_map(Block::tool)
+            .expect("terminal tool block");
+        assert_eq!(
+            crashed_tool.shell.as_ref().map(|s| s.prompt()),
+            Some("$"),
+            "abruptly interrupted Linux command must keep `$` prompt instead of degrading to `>`"
+        );
+        assert_eq!(
+            crashed_tool.state,
+            ToolState::Stopped,
+            "interrupted tool call must not render as succeeded"
+        );
+        assert!(
+            app.blocks.iter().any(|b| matches!(
+                b,
+                Block::Divider { text } if text.contains("turn 1") && text.contains("cmp_3")
+            )),
+            "compaction divider with compaction_id must survive rewind/resume reload"
+        );
     }
 }

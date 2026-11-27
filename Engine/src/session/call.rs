@@ -235,33 +235,105 @@ pub fn run_alongside(
     )
 }
 
+/// Register and announce a batch member before worker threads start, so every
+/// `Event::ToolCall` in a parallel batch reaches the UI in deterministic order
+/// before any fast worker emits its `Event::ToolResult`.
+pub(super) struct PreAnnounced<'a> {
+    running: Running<'a>,
+}
+
+pub(super) fn announce_for_batch<'a>(
+    rt: &Runtime,
+    st: &'a SessionState,
+    turn: i64,
+    id: &str,
+    name: &str,
+    args: &Value,
+) -> Result<PreAnnounced<'a>> {
+    let called = st.registry.get(name);
+    let action = crate::tools::action_of(args).to_string();
+    let running = Running::new(st, id);
+    emit(
+        rt,
+        Event::ToolCall {
+            session: st.id,
+            id: id.to_string(),
+            name: name.to_string(),
+            action,
+            args: args.clone(),
+            at: crate::store::now_ms(),
+        },
+    );
+    {
+        let db = panic::lock(&rt.db);
+        let audit = if called
+            .as_ref()
+            .is_ok_and(|tool| tool.is_external() || tool.name() == crate::tools::call_mcp::NAME)
+        {
+            serde_json::json!({"external":true,"argument_fields":args.as_object().map(|m|m.keys().collect::<Vec<_>>())})
+        } else {
+            args.clone()
+        };
+        db.begin_toolcall(
+            id,
+            st.id,
+            turn,
+            name,
+            &crate::net::redact::scrub(&audit.to_string()),
+        )?;
+    }
+    Ok(PreAnnounced { running })
+}
+
+pub(super) fn run_announced_alongside(
+    rt: &Runtime,
+    st: &SessionState,
+    turn: i64,
+    id: &str,
+    name: &str,
+    args: &Value,
+    announced: PreAnnounced<'_>,
+) -> Result<Outcome> {
+    let cancel = announced.running.flag();
+    let _running = announced.running;
+    let called = st.registry.get(name)?;
+    if args.to_string().len() > crate::limits::MAX_TOOL_ARG_BYTES {
+        return Err(Error::invalid("tool arguments exceed configured limit"));
+    }
+    called.validate(args)?;
+    let (tool, target, target_args) = st.registry.target(name, args)?;
+    if target != name {
+        tool.validate(&target_args)?;
+    }
+    let made = (name, args);
+    let (name, args) = (target.as_str(), &target_args);
+    if cancel.load(std::sync::atomic::Ordering::Relaxed)
+        || st.cancel.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Err(Error::Cancelled);
+    }
+    execute(
+        rt,
+        st,
+        turn,
+        id,
+        &tool,
+        name,
+        args,
+        made,
+        &cancel,
+        Company::Alongside,
+        crate::tools::Reader::Model,
+        None,
+    )
+}
+
 pub(super) fn run_manual_shell(
     rt: &Runtime,
     st: &SessionState,
     turn: i64,
     id: &str,
     args: &Value,
-) -> Result<Outcome> {
-    run_manual_shell_with(rt, st, turn, id, args, Company::Alone)
-}
-
-pub(super) fn run_manual_shell_concurrent(
-    rt: &Runtime,
-    st: &SessionState,
-    turn: i64,
-    id: &str,
-    args: &Value,
-) -> Result<Outcome> {
-    run_manual_shell_with(rt, st, turn, id, args, Company::Alongside)
-}
-
-fn run_manual_shell_with(
-    rt: &Runtime,
-    st: &SessionState,
-    turn: i64,
-    id: &str,
-    args: &Value,
-    company: Company,
 ) -> Result<Outcome> {
     let command = crate::tools::field_str(args, "command")?;
     let submission = crate::perm::manual_shell(command);
@@ -273,7 +345,7 @@ fn run_manual_shell_with(
         "terminal_use",
         args,
         None,
-        company,
+        Company::Alone,
         crate::tools::Reader::Model,
         Some(&submission),
     )

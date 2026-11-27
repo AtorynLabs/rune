@@ -51,7 +51,11 @@ pub fn pretty(value: &impl Serialize) -> crate::error::Result<Vec<u8>> {
 /// has it empty; the session's next turn then opens with fresh context instead.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompactionRecord {
+    pub id: String,
     pub through_id: i64,
+    pub through_turn: i64,
+    pub created_turn: i64,
+    pub after_message_id: i64,
     pub summary: String,
     pub created_at: i64,
     #[serde(default)]
@@ -417,7 +421,35 @@ impl JsonlStore {
     }
 
     pub fn read_toolcalls(&self, session_id: i64) -> Result<Vec<ToolCall>> {
-        self.read_lines(session_id, "toolcalls.jsonl")
+        let raw: Vec<ToolCall> = self.read_lines(session_id, "toolcalls.jsonl")?;
+        // Write-ahead durability: `begin_toolcall` / `set_toolcall_shell` may
+        // write an in-flight entry (`ok: None`, `ended_at: None`) before the
+        // tool executes so a power loss mid-call still preserves its pinned
+        // shell (`$`, `PS>`, `>`) and Interrupted state; `end_toolcall` appends
+        // the settled entry under the same `(turn, id)`. Collapse in-place to
+        // the latest state while keeping original start order.
+        let mut out: Vec<ToolCall> = Vec::with_capacity(raw.len());
+        let mut index_by_key: std::collections::HashMap<(i64, String), usize> =
+            std::collections::HashMap::new();
+        for mut item in raw {
+            let key = (item.turn, item.id.clone());
+            if let Some(&idx) = index_by_key.get(&key) {
+                if item.shell.is_none() {
+                    item.shell = out[idx].shell.clone();
+                }
+                if item.action.is_empty() && !out[idx].action.is_empty() {
+                    item.action = out[idx].action.clone();
+                }
+                if item.name.is_empty() && !out[idx].name.is_empty() {
+                    item.name = out[idx].name.clone();
+                }
+                out[idx] = item;
+            } else {
+                index_by_key.insert(key, out.len());
+                out.push(item);
+            }
+        }
+        Ok(out)
     }
 
     // ── The session's log (`/logs`) ──────────────────────────────────────────
@@ -1136,7 +1168,11 @@ mod tests {
         s.append_compaction(
             1,
             &CompactionRecord {
+                id: "cmp_1".into(),
                 through_id: 10,
+                through_turn: 1,
+                created_turn: 2,
+                after_message_id: 12,
                 summary: "first".into(),
                 created_at: 100,
                 context: String::new(),
@@ -1148,7 +1184,11 @@ mod tests {
         s.append_compaction(
             1,
             &CompactionRecord {
+                id: "cmp_2".into(),
                 through_id: 40,
+                through_turn: 3,
+                created_turn: 5,
+                after_message_id: 45,
                 summary: "second".into(),
                 created_at: 200,
                 context: String::new(),

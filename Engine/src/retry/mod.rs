@@ -78,6 +78,9 @@ pub struct Waiting {
     /// person reading `/logs` is told what actually happened and not the
     /// category `reason` names it by.
     pub error: String,
+    /// Verbatim upstream response body or wire error frame (redacted), for
+    /// `/logs` detail expansion.
+    pub raw_error: String,
 }
 
 /// Whether repeating this failure cannot change its answer.
@@ -147,6 +150,7 @@ pub fn run<T>(
         // Built once, not once per countdown tick: the sentence the log keeps
         // is the provider's own, never a category standing in for it.
         let failure = one_line(&error.to_string());
+        let raw_failure = error.raw_log_payload();
         let (used, _, keys) = front(settings, secret);
         let count = spent.entry(used.clone().unwrap_or_default()).or_insert(0);
         *count += 1;
@@ -181,6 +185,7 @@ pub fn run<T>(
                 rotated,
                 reason: reason.clone(),
                 error: failure.clone(),
+                raw_error: raw_failure.clone(),
             }) {
                 Go::On => None,
                 Go::Cancel => Some(Error::Cancelled),
@@ -268,7 +273,7 @@ pub fn reason_for(e: &Error) -> String {
                 silence.as_secs().max(1)
             )
         }
-        Error::Provider(msg) => {
+        Error::Provider(msg) | Error::ProviderStream { message: msg, .. } => {
             if msg.contains("closed prematurely") || msg.contains("ended badly") {
                 "Abnormal end stream".into()
             } else {
@@ -588,6 +593,7 @@ mod tests {
         Error::Rejected {
             status,
             message: "no".into(),
+            raw_body: None,
         }
     }
 

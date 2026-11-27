@@ -654,21 +654,13 @@ fn a_manual_submission_waits_behind_an_active_turn_and_preserves_later_prompt_or
         text: format!("! echo concurrent > '{}'", marker.display()),
         submission: "fixture-manual-token-502".into(),
     });
-    // Manual `!` must run immediately while the AI turn is still held/streaming.
-    // Wait for the content to flush as well: on Windows, shell redirection creates
-    // the file before `echo` finishes writing and closing the handle.
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while std::fs::read_to_string(&marker)
-        .map(|s| s.trim() != "concurrent")
-        .unwrap_or(true)
-        && std::time::Instant::now() < deadline
-    {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert_eq!(
-        std::fs::read_to_string(&marker).unwrap().trim(),
-        "concurrent",
-        "manual shell `!` must execute immediately while AI is working/streaming"
+    // Manual `!` submitted while AI is active must queue in strict FIFO order
+    // behind the in-flight response — it must NOT execute before the active
+    // response settles.
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        !marker.exists(),
+        "manual shell `!` must wait behind the in-flight AI step before executing"
     );
     h.engine.handle(Command::Prompt {
         id: 503,
@@ -678,6 +670,11 @@ fn a_manual_submission_waits_behind_an_active_turn_and_preserves_later_prompt_or
     });
     release.send(()).unwrap();
     let events = until_done(&mut h);
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap().trim(),
+        "concurrent",
+        "manual shell `!` must execute right after the in-flight AI step finishes"
+    );
     let words = events
         .iter()
         .filter_map(|event| {
@@ -688,10 +685,18 @@ fn a_manual_submission_waits_behind_an_active_turn_and_preserves_later_prompt_or
             }
         })
         .collect::<Vec<_>>();
-    assert_eq!(words, ["answer-0", "answer-1"]);
+    assert_eq!(words, ["answer-0", "answer-1", "answer-2"]);
+    let first_answer = events
+        .iter()
+        .position(|event| matches!(event, Event::Text { delta, .. } if delta == "answer-0"))
+        .unwrap();
     let tool = events
         .iter()
         .position(|event| matches!(event, Event::ToolCall { .. }))
+        .unwrap();
+    let manual_answer = events
+        .iter()
+        .position(|event| matches!(event, Event::Text { delta, .. } if delta == "answer-1"))
         .unwrap();
     let final_prompt = events
         .iter()
@@ -699,5 +704,16 @@ fn a_manual_submission_waits_behind_an_active_turn_and_preserves_later_prompt_or
             |event| matches!(event,Event::TurnStart{text:Some(text),..} if text=="after-manual"),
         )
         .unwrap();
-    assert!(tool < final_prompt);
+    assert!(
+        first_answer < tool,
+        "first response must finish before `!` executes"
+    );
+    assert!(
+        tool < manual_answer,
+        "AI must observe `!` result in the next call"
+    );
+    assert!(
+        manual_answer < final_prompt,
+        "later prompt follows after `!` turn settles"
+    );
 }

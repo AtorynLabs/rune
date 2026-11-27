@@ -66,6 +66,7 @@ mod v28;
 mod v29;
 mod v3;
 mod v30;
+mod v31;
 mod v4;
 mod v5;
 mod v6;
@@ -74,7 +75,7 @@ mod v8;
 mod v9;
 
 /// The home format this build reads.
-pub const VERSION: u32 = 30;
+pub const VERSION: u32 = 31;
 
 const MARKER: &str = "version.json";
 const LOCK: &str = "run/Upgrade.lock";
@@ -306,6 +307,7 @@ fn run_step(
         28 => v28::apply(settings, backup, plan),
         29 => v29::apply(settings, backup, plan),
         30 => v30::apply(settings, backup, plan),
+        31 => v31::apply(store, backup, plan),
         _ => Err(Error::Internal(format!(
             "no upgrade step to version {next}"
         ))),

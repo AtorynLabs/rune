@@ -108,6 +108,13 @@ impl Wire {
             Wire::Anthropic(state) => !state.calls.is_empty(),
         }
     }
+
+    fn has_unclosed_thought(&self) -> bool {
+        match self {
+            Wire::OpenAi(state) => state.has_unclosed_thought(),
+            Wire::Anthropic(state) => !state.open_blocks.is_empty(),
+        }
+    }
 }
 
 /// Endpoint and body for a config, by dialect.
@@ -360,8 +367,14 @@ impl Live {
 
         let mut completed = false;
         let mut meaningful = false;
+        let mut meaningful_text = false;
         let mut received_bytes = 0u64;
-        let markerless_commit = matches!(api.as_deref(), Some("google" | "9router"));
+        // Anthropic `/v1/messages` always emits `input_tokens` on `message_start`
+        // and requires `message_stop` to prove completion; only OpenAI-shaped
+        // streams from Google/9Router may omit a trailing finish marker after
+        // emitting visible answer text and final usage.
+        let markerless_commit =
+            dialect == Dialect::OpenAi && matches!(api.as_deref(), Some("google" | "9router"));
         let result = (|| -> Result<()> {
             loop {
                 if req.control.cancelled() {
@@ -389,13 +402,21 @@ impl Live {
                     ));
                 }
                 if matches!(sse.event_name(), "error" | "response.failed") {
-                    let reason = serde_json::from_str::<Value>(&data)
-                        .ok()
-                        .and_then(|value| super::openai::stream_error(&value))
+                    let parsed_err = serde_json::from_str::<Value>(&data).ok();
+                    let reason = parsed_err
+                        .as_ref()
+                        .and_then(super::openai::stream_error)
                         .unwrap_or_else(|| {
                             "the provider reported an error event mid-stream".into()
                         });
-                    return Err(Error::Provider(reason));
+                    let raw = parsed_err
+                        .as_ref()
+                        .and_then(|v| serde_json::to_string_pretty(v).ok())
+                        .unwrap_or_else(|| data.clone());
+                    return Err(Error::provider_stream(
+                        reason,
+                        format!("event: {}\n{raw}", sse.event_name()),
+                    ));
                 }
                 if data.trim() == "[DONE]" {
                     if dialect == Dialect::OpenAi {
@@ -420,6 +441,7 @@ impl Live {
                 }
                 for chunk in wire.absorb(&value)? {
                     meaningful |= matches!(&chunk, Chunk::Text(s) | Chunk::Thinking(s) if !s.trim().is_empty());
+                    meaningful_text |= matches!(&chunk, Chunk::Text(s) if !s.trim().is_empty());
                     if sink(chunk) == Flow::Stop {
                         return Err(Error::Cancelled);
                     }
@@ -475,14 +497,16 @@ impl Live {
         }
         result?;
         // Google compatibility and 9Router are observed to close some committed
-        // text/thought streams without forwarding a finish marker. This narrow
-        // fallback never authorizes a pending tool descriptor: such a stream is
-        // still indistinguishable from truncation and remains an error.
+        // OpenAI text streams without forwarding a finish marker. Thought-only
+        // streams or unclosed thought tags are never committed here: a stream
+        // that stalled after thinking before emitting answer text or tool calls
+        // must fail and retry rather than silently ending the turn.
         if !completed
             && markerless_commit
-            && meaningful
+            && meaningful_text
             && observed_usage
             && !wire.has_pending_calls()
+            && !wire.has_unclosed_thought()
         {
             completed = true;
         }
@@ -594,6 +618,7 @@ impl Provider for Live {
                 rotated: w.rotated,
                 reason: w.reason,
                 error: w.error,
+                raw_error: Some(w.raw_error),
                 per_key: w.per_key,
                 key: w.key,
                 keys: w.keys,
@@ -1884,5 +1909,116 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn nine_router_thought_only_drop_and_idle_stall_always_retry_to_completion() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for n in 0..3 {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut data = Vec::new();
+                let mut byte = [0u8; 1];
+                while !data.ends_with(b"\r\n\r\n") {
+                    socket.read_exact(&mut byte).unwrap();
+                    data.push(byte[0]);
+                }
+                let headers = String::from_utf8_lossy(&data);
+                let len: usize = headers
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse().unwrap())
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0; len];
+                if len > 0 {
+                    socket.read_exact(&mut body).unwrap();
+                }
+                match n {
+                    0 => {
+                        // Attempt 1: 9router stream emits thinking + usage, then
+                        // drops without finish_reason or answer text. Must NOT
+                        // be accepted by markerless_commit.
+                        let answer = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking...\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3}}\n\n";
+                        write!(
+                            socket,
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                            answer.len()
+                        )
+                        .unwrap();
+                    }
+                    1 => {
+                        // Attempt 2: server opens SSE and stalls past stream_idle_timeout.
+                        write!(
+                            socket,
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: keep-alive\r\n\r\n"
+                        )
+                        .unwrap();
+                        socket.flush().unwrap();
+                        std::thread::sleep(Duration::from_millis(120));
+                    }
+                    _ => {
+                        // Attempt 3: clean answer.
+                        let answer = "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n";
+                        write!(
+                            socket,
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                            answer.len()
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        });
+
+        let mut cfg = preset("9router").unwrap().build("");
+        cfg.name = "9router".into();
+        cfg.secret = None;
+        cfg.base_url = format!("http://{address}/v1");
+        cfg.models = vec![ModelInfo::named("ag/gemini-test", true)];
+        let mut settings = Settings::empty();
+        settings.providers.list = vec![cfg.clone()];
+        settings.config.store(
+            crate::settings::configuration::Configuration::from_values(serde_json::json!({
+                "retry": { "max_attempts": 3, "initial_delay": "1ms", "max_delay": "2ms" },
+                "network": { "stream_idle_timeout": "50ms", "catalog_ttl": "1h" }
+            }))
+            .unwrap(),
+        );
+        let live = Live::new(Arc::new(Mutex::new(settings)));
+        let mut ms = ModelSettings::for_provider(&cfg);
+        ms.model = "ag/gemini-test".into();
+        let req = Request {
+            control: Default::default(),
+            system: String::new(),
+            messages: vec![Message::user("hi")],
+            tools: Vec::new(),
+            settings: ms,
+        };
+        let mut retries = Vec::new();
+        let mut answer = String::new();
+        live.stream(&req, &mut |chunk| {
+            match chunk {
+                Chunk::Retrying { reason, .. } => retries.push(reason),
+                Chunk::Reset => answer.clear(),
+                Chunk::Text(s) => answer.push_str(&s),
+                _ => {}
+            }
+            Flow::Continue
+        })
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(answer, "recovered");
+        assert!(
+            retries.len() >= 2,
+            "both thought-only drop and stall must retry: {retries:?}"
+        );
     }
 }

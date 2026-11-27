@@ -480,6 +480,7 @@ fn stream() -> Vec<Event> {
             spend: 0.501,
             priced: 2,
             unpriced: 0,
+            unpriced_models: Vec::new(),
         },
         Event::Usage {
             session: s,
@@ -494,6 +495,7 @@ fn stream() -> Vec<Event> {
             spend: 0.521,
             priced: 3,
             unpriced: 0,
+            unpriced_models: Vec::new(),
         },
         Event::Tasks {
             session: s,
@@ -604,6 +606,7 @@ fn a_manual_compaction_has_the_same_status_in_a_joining_window() {
         &[
             Event::Compacting {
                 session: SESSION,
+                id: "cmp_1".into(),
                 active: true,
                 at: 30_000,
                 batch: 0,
@@ -611,6 +614,7 @@ fn a_manual_compaction_has_the_same_status_in_a_joining_window() {
             },
             Event::Compacting {
                 session: SESSION,
+                id: "cmp_1".into(),
                 active: false,
                 at: 30_000,
                 batch: 0,

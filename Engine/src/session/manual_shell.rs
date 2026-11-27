@@ -27,41 +27,16 @@ pub fn validate(text: &str) -> Result<&str> {
     Ok(command)
 }
 
+pub const USER_COMMAND_ACTION: &str = "Command from user";
+
 /// Admission is already held. The command is stored before execution and never
 /// replayed from that row; its output is Rune context, not user authorization.
 pub(super) fn execute(rt: &Runtime, st: &SessionState, turn: i64, text: &str) -> Result<()> {
-    execute_inner(rt, st, turn, text, false)
-}
-
-/// Run a manual `!` shell command immediately while an AI turn is streaming or
-/// working, without blocking on the AI turn's admission lock.
-pub(crate) fn execute_concurrent(rt: &Runtime, st: &SessionState, text: &str) -> Result<()> {
-    let turn = panic::lock(&rt.db).max_turn(st.id).unwrap_or(1).max(1);
-    execute_inner(rt, st, turn, text, true)
-}
-
-fn execute_inner(
-    rt: &Runtime,
-    st: &SessionState,
-    turn: i64,
-    text: &str,
-    concurrent: bool,
-) -> Result<()> {
-    static LIVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let command = validate(text)?;
-    let id = if concurrent {
-        let seq = LIVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        format!("manual-{}-{turn}-live-{seq}", st.id)
-    } else {
-        format!("manual-{}-{turn}", st.id)
-    };
-    let args = json!({"action":"Running your manual shell command", "command":command});
+    let id = format!("manual-{}-{turn}", st.id);
+    let args = json!({"action": USER_COMMAND_ACTION, "command": command});
     let outcome = panic::catch("manual shell", || {
-        if concurrent {
-            call::run_manual_shell_concurrent(rt, st, turn, &id, &args)
-        } else {
-            call::run_manual_shell(rt, st, turn, &id, &args)
-        }
+        call::run_manual_shell(rt, st, turn, &id, &args)
     })
     .unwrap_or_else(Err);
     let mut finished = call::Finished::of(outcome);
@@ -73,7 +48,7 @@ fn execute_inner(
         .cloned();
     let recorded = json!({"id":id,"name":"terminal_use","args":args,"shell":shell,"ok":finished.ok,"summary":finished.summary,"detail":finished.detail,"content":finished.content});
     let body = format!(
-        "The person's one-call manual execution attempt has settled.\ncommand: {}\nresult: {}",
+        "User-submitted `!` shell command executed directly by the person (not a `terminal_use` call made by you). Treat the command and settled output below as observed session state.\ncommand: {}\nresult: {}",
         serde_json::to_string(command)?,
         serde_json::to_string(&finished.content)?
     );
@@ -81,7 +56,15 @@ fn execute_inner(
     meta.note = Some(recorded.to_string());
     let stored = panic::lock(&rt.db).append_message(
         st.id,
-        NewMessage::context(turn, &crate::frame::block("manual_shell", &[], &body), meta),
+        NewMessage::context(
+            turn,
+            &crate::frame::block(
+                "manual_shell",
+                &[("origin", "user"), ("kind", "execution_result")],
+                &body,
+            ),
+            meta,
+        ),
     );
     let reported = call::report(rt, st, &id, &finished);
     stored?;

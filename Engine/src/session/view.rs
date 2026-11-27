@@ -62,6 +62,12 @@ pub fn from_store(
         .into_iter()
         .filter(|call| earlier(call.turn))
         .collect();
+    let compactions: Vec<_> = db
+        .jsonl
+        .read_compactions(session)?
+        .into_iter()
+        .filter(|c| earlier(c.created_turn))
+        .collect();
     let row = db.get_session(session)?;
     Ok(json!({
         "session": session,
@@ -85,6 +91,7 @@ pub fn from_store(
         "composer": db.jsonl.composer(session)?,
         "history": history,
         "toolcalls": toolcalls,
+        "compactions": compactions,
         "live": { "first_turn": null, "events": [] },
     }))
 }

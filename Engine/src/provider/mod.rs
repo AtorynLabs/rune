@@ -296,6 +296,9 @@ pub enum Chunk {
         /// The failure as it arrived, one line, beside the short `reason`: the
         /// log line keeps what actually failed, never the category alone.
         error: String,
+        /// Verbatim upstream response body or wire error frame (redacted), for
+        /// `/logs` detail expansion.
+        raw_error: Option<String>,
         /// The allowance one key gets before the ring moves on.
         per_key: u32,
         /// Which key the next attempt uses (1-based), and how many the ring holds.

@@ -251,6 +251,10 @@ fn parse_chunk(c: &Value) -> Result<Chunk> {
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
                 .to_string(),
+            raw_error: r
+                .get("raw_error")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
         });
     }
     if let Some(u) = c.get("usage") {

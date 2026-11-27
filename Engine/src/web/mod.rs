@@ -694,6 +694,7 @@ pub fn rejected(adapter: &Adapter, status: u16, text: &str) -> Error {
     Error::Rejected {
         status,
         message: format!("{message}{hint}"),
+        raw_body: Some(crate::net::format_raw_http_body(status, text)),
     }
 }
 

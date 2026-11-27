@@ -146,12 +146,16 @@ def run():
         paint(w)
         # The palette may cover the selected log's row; compare its restored
         # identity after dismissal rather than treating covered cells as state.
-        # Escape one layer: palette first, then this single screen.
+        # Escape one layer: palette first (keeping typed text), then clear and close screen.
         w.send(b"\x1b")
-        live.until(lambda: composer().get("text", "") == "", "palette dismissed", w)
+        live.until(lambda: not w.shows("to walk") and composer().get("text", "") == "/", "palette dismissed keeping input", w)
         paint(w)
         if panel == "/logs":
             assert selected_log(w) == before, "palette keys moved the log selector"
+        # Backspace removes `/` from the composer without sending Home to the
+        # foreground reader panel (which owns Home for list navigation).
+        w.send(b"\x7f")
+        live.until(lambda: composer().get("text", "") == "", "clear slash after dismiss", w)
         w.send(b"\x1b")
         live.until(lambda: not w.shows("WHAT THE MODEL HOLDS") and not w.shows("LOGS\n"), "Escape closes " + panel, w)
         ok("palette owns arrows and Escape before " + panel)

@@ -693,6 +693,7 @@ mod tests {
         let session = app.session.unwrap();
         app.on_event(runeengine::Event::Compacting {
             session,
+            id: "cmp_1".into(),
             active: true,
             at: 1,
             batch: 0,
@@ -708,6 +709,7 @@ mod tests {
         assert_eq!(app.status.as_deref(), Some("stopping…"));
         app.on_event(runeengine::Event::Compacting {
             session,
+            id: "cmp_1".into(),
             active: false,
             at: 1,
             batch: 0,

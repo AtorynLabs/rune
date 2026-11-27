@@ -191,10 +191,15 @@ fn visible_palette_owns_choice_confirm_and_escape_before_every_overlay() {
         assert_eq!(a.cursor, 1);
         assert_eq!(a.panel_row, 0);
         a.on_key(Key::Esc, &mut d);
-        assert!(a.input.is_empty());
+        assert_eq!(
+            a.input, "/",
+            "Esc dismisses palette without erasing user input"
+        );
+        assert!(!a.searching(), "palette must close on Esc");
         assert_eq!(a.panel, panel);
         a.input = "/help".into();
         a.cursor = 5;
+        a.palette_dismissed = None;
         a.on_key(Key::Enter, &mut d);
         assert_eq!(a.panel, Panel::Help);
         assert!(a.input.is_empty());
