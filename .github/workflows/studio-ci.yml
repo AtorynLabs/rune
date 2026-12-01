@@ -160,7 +160,9 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test workspace
-        run: cargo test --workspace --locked --no-fail-fast
+        run: |
+          cargo test --workspace --locked --no-fail-fast
+          rm -rf target/test-tmp && mkdir -p target/test-tmp
 
       - name: PTY fixtures (the windows in a real terminal)
         if: always()
@@ -168,6 +170,12 @@ jobs:
         run: |
           cargo build --locked -p runecli
           python3 -I Cli/tests/RunPTY.py target/debug/rune
+
+      - name: Reclaim build disk space before Website
+        if: always()
+        run: |
+          rm -rf target/debug target/test-tmp
+          df -h /
 
       - name: Install Go for the website
         if: always()
