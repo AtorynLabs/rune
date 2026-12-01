@@ -212,7 +212,7 @@ pub fn open(rt: &Runtime, st: &SessionState, turn: i64) -> Result<()> {
             snapshot.parts.join(", ")
         ),
         // The text itself, so the person can read exactly what the model was given.
-        Some(serde_json::json!({"bytes": snapshot.text.len(), "text": snapshot.text})),
+        Some(serde_json::json!({ "text": snapshot.text })),
     );
     Ok(())
 }

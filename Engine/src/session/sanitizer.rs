@@ -188,15 +188,18 @@ pub(crate) fn project(
                 let extracted = match first {
                     Err(Error::Cancelled) => return Err(Error::Cancelled),
                     Err(error) => {
-                        super::log::warn(
+                        let raw = error.raw_log_payload();
+                        super::log::record(
                             rt,
                             st.id,
+                            crate::proto::LogLevel::Warn,
                             "sanitizer",
                             "sanitizer_fallback",
                             format!(
                                 "Instruction extraction failed for source {}: {error}",
                                 source.id
                             ),
+                            (!raw.trim().is_empty()).then(|| serde_json::json!({ "raw": raw })),
                         );
                         if different {
                             extract(rt, st, config, active, source, true)
@@ -210,15 +213,18 @@ pub(crate) fn project(
                     Ok((items, model)) => (items, model, false),
                     Err(Error::Cancelled) => return Err(Error::Cancelled),
                     Err(error) => {
-                        super::log::warn(
+                        let raw = error.raw_log_payload();
+                        super::log::record(
                             rt,
                             st.id,
+                            crate::proto::LogLevel::Warn,
                             "sanitizer",
                             "sanitizer_raw_fallback",
                             format!(
                                 "Using original user source {} after extraction failure: {error}",
                                 source.id
                             ),
+                            (!raw.trim().is_empty()).then(|| serde_json::json!({ "raw": raw })),
                         );
                         (Vec::new(), String::new(), true)
                     }

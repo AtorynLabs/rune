@@ -173,7 +173,11 @@ def run():
     assert selected_log(w) and w.screen.text() != first
     ok("Logs wheel moves chevron and viewport together")
     w.send(b"\r")
-    live.until(lambda: w.shows("code "), "Enter opens the log's detail", w)
+    live.until(
+        lambda: w.shows("prompt_tokens") or w.shows("<status>") or w.shows("<instruction>"),
+        "Enter opens the log's raw detail",
+        w,
+    )
     w.send(b"\x1b")
     live.until(lambda: not w.shows("LOGS\n"), "Esc closes the open-detail screen", w)
     ok("Logs detail remains Enter-driven and one Escape closes its screen")

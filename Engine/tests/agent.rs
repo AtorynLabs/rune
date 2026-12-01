@@ -17308,3 +17308,76 @@ fn sub_agent_handles_invalid_tool_call_and_never_exits_silently_on_empty_output(
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn lifecycle_events_are_recorded_in_session_logs() {
+    let fixture = json!({
+        "responses": [
+            { "chunks": [ { "tool_call": { "id": "c1", "name": "terminal_use", "args": { "action": "Run check", "command": "echo hi" } } } ] },
+            { "chunks": [ { "text": "denied ok" } ] },
+            { "chunks": [ { "tool_call": { "id": "c2", "name": "terminal_use", "args": { "action": "Wait", "command": "sleep 5" } } } ] }
+        ]
+    });
+    let mut h = harness("logs-lifecycle", fixture);
+    h.engine.handle(Command::SessionMode {
+        id: 50,
+        session: h.session,
+        mode: "auto".into(),
+    });
+    let _ = wait_for_ack(&h.events, 50);
+    h.engine.handle(Command::SessionMode {
+        id: 51,
+        session: h.session,
+        mode: "ask".into(),
+    });
+    let _ = wait_for_ack(&h.events, 51);
+
+    let events = prompt(&mut h, "run denied command", Decision::Deny);
+    assert_eq!(stop_of(&events), StopReason::End);
+
+    // Trigger a cancel while the next turn waits for permission.
+    h.engine.handle(Command::Prompt {
+        id: 52,
+        session: h.session,
+        text: "cancel me".into(),
+        attach: Vec::new(),
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let Ok(Event::PermissionRequest { .. }) =
+            h.events.recv_timeout(std::time::Duration::from_millis(100))
+        {
+            h.engine.handle(Command::Cancel {
+                id: 53,
+                session: h.session,
+                call: None,
+            });
+            break;
+        }
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let Ok(Event::Done { .. }) = h.events.recv_timeout(std::time::Duration::from_millis(100))
+        {
+            break;
+        }
+    }
+
+    let db = runeengine::store::Db::open(&h.db_path, std::time::Duration::from_secs(5)).unwrap();
+    let logs = db.jsonl.read_logs(h.session, 200).unwrap();
+    assert!(
+        logs.iter()
+            .any(|e| e.source == "mode" && e.code == "mode_changed"),
+        "missing mode_changed in logs: {logs:?}"
+    );
+    assert!(
+        logs.iter()
+            .any(|e| e.source == "perm" && e.code == "denied"),
+        "missing permission denied in logs: {logs:?}"
+    );
+    assert!(
+        logs.iter()
+            .any(|e| e.source == "turn" && e.code == "cancelled"),
+        "missing turn cancelled in logs: {logs:?}"
+    );
+}

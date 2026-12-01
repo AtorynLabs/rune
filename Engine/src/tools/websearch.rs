@@ -190,6 +190,7 @@ fn search(
         }
         Some(d)
     };
+    let clean_query: String = query.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut told = 0;
     let mut announce = |w: crate::retry::Waiting| {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -201,7 +202,7 @@ fn search(
                 LogLevel::Warn,
                 "search_retry",
                 format!(
-                    "{} · {} · retry {}/{} in {}s{}",
+                    "{} · {} · {clean_query:?} · retry {}/{} in {}s{}",
                     route.name,
                     w.reason,
                     w.attempt,
@@ -209,7 +210,7 @@ fn search(
                     w.wait.as_secs(),
                     if w.rotated { " with the next key" } else { "" }
                 ),
-                detail(json!({ "attempt": w.attempt, "reason": w.reason, "raw": w.raw_error })),
+                detail(json!({ "raw": w.raw_error })),
             );
         }
         crate::retry::Go::On
@@ -245,16 +246,24 @@ fn search(
         Ok(found) => log(
             LogLevel::Info,
             "search",
-            format!("{} · {} result(s) · {ms} ms", route.name, found.hits.len()),
+            format!(
+                "{} · {} result(s) · {ms} ms · {clean_query:?} ({})",
+                route.name,
+                found.hits.len(),
+                route.adapter.id
+            ),
             detail(json!({ "results": found.hits.len(), "ms": ms })),
         ),
         Err(Error::Cancelled) => {}
-        Err(e) => log(
-            LogLevel::Error,
-            "search_failed",
-            format!("{} · {e}", route.name),
-            detail(json!({ "error": e.code(), "ms": ms, "raw": e.raw_log_payload() })),
-        ),
+        Err(e) => {
+            let raw = e.raw_log_payload();
+            log(
+                LogLevel::Error,
+                "search_failed",
+                format!("{} · {clean_query:?} · {e}", route.name),
+                detail(json!({ "raw": raw })),
+            );
+        }
     }
     result
 }

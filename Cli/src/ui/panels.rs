@@ -746,6 +746,10 @@ fn help(app: &App, width: usize) -> Sink {
             "composer history; ↑/↓ move rows then history at ends",
         ),
         (sc("jump_latest"), "jump to the latest row of the chat"),
+        (
+            sc("toggle_fast_scroll"),
+            "toggle fast mouse wheel scrolling (3×)",
+        ),
         ("ctrl/alt+wheel".to_string(), "scroll the chat 3× as far"),
     ] {
         out.push(format!(
@@ -1087,8 +1091,10 @@ fn context_text(doc: &mut super::panel_view::Document, key: &str, text: &str, wi
 /// sentence; `enter` opens what the sentence was built from.
 fn logs_document(app: &App, width: usize) -> super::panel_view::Document {
     use runeengine::proto::LogLevel;
-    let mut doc = super::panel_view::Document::reader();
-    doc.centre = true;
+    // Newest last, and a reader at the end stays at the end: a log that grows
+    // under someone reading its tail must carry them with it, not scroll the
+    // newest row out from under the chevron (owner, 2026-12-01).
+    let mut doc = super::panel_view::Document::default();
     let mut out = title(
         "LOGS",
         "what happened behind the conversation, newest last",
@@ -1163,7 +1169,8 @@ fn logs_document(app: &App, width: usize) -> super::panel_view::Document {
             ansi::RESET
         );
         let plain_msg = ansi::plain(&ansi::tame(&entry.message));
-        if app.log_open == Some(i) {
+        let opened = app.is_log_open(entry);
+        if opened {
             for (k, line) in ansi::wrap(&plain_msg, text_width).iter().enumerate() {
                 if k == 0 {
                     out.push(format!("{head}{TEXT}{line}{}", ansi::RESET));
@@ -1172,47 +1179,22 @@ fn logs_document(app: &App, width: usize) -> super::panel_view::Document {
                 }
             }
             let pad = " ".repeat(indent);
-            let mut facts = vec![format!("code {}", entry.code)];
-            if let Some(turn) = entry.turn {
-                facts.push(format!("turn {turn}"));
-            }
-            out.push(format!("{pad}{FAINT}{}{}", facts.join(" · "), ansi::RESET));
             if let Some(detail) = &entry.detail {
                 if let Some(raw) = detail["raw"].as_str().filter(|s| !s.trim().is_empty()) {
-                    // Display the verbatim upstream error body / wire payload
-                    // rather than a synthetic `{"reason": ...}` wrapper object.
+                    // The verbatim upstream body, wire frame, or provider usage
+                    // object. Nothing Rune built is printed as if it came from
+                    // the endpoint (owner, 2026-12-01).
                     for line in raw.lines() {
                         for wrapped in ansi::wrap(&ansi::plain(&ansi::tame(line)), text_width) {
                             out.push(format!("{pad}{TEXT}{wrapped}{}", ansi::RESET));
                         }
                     }
-                } else {
+                } else if let Some(text) = detail["text"].as_str() {
                     // The text a line was built from — the context the model was
-                    // given, a status update — is shown as the text it is, line by
-                    // line; only the numbers beside it are shown as data.
-                    if let Some(text) = detail["text"].as_str() {
-                        for line in text.lines() {
-                            for wrapped in ansi::wrap(&ansi::plain(&ansi::tame(line)), text_width) {
-                                out.push(format!("{pad}{FAINT}{wrapped}{}", ansi::RESET));
-                            }
-                        }
-                    }
-                    let mut numbers = detail.clone();
-                    if let Some(map) = numbers.as_object_mut() {
-                        map.remove("text");
-                        map.remove("raw");
-                        // Never render a synthetic `{"reason": "..."}` summary
-                        // wrapper on retry/error rows.
-                        if map.len() == 1 && map.contains_key("reason") {
-                            map.clear();
-                        }
-                    }
-                    if numbers.as_object().is_none_or(|map| !map.is_empty()) {
-                        let pretty = serde_json::to_string_pretty(&numbers).unwrap_or_default();
-                        for line in pretty.lines() {
-                            for wrapped in ansi::wrap(line, text_width) {
-                                out.push(format!("{pad}{FAINT}{wrapped}{}", ansi::RESET));
-                            }
+                    // given, a status update — shown as the text it is.
+                    for line in text.lines() {
+                        for wrapped in ansi::wrap(&ansi::plain(&ansi::tame(line)), text_width) {
+                            out.push(format!("{pad}{TEXT}{wrapped}{}", ansi::RESET));
                         }
                     }
                 }
@@ -1233,7 +1215,8 @@ fn logs_document(app: &App, width: usize) -> super::panel_view::Document {
         }
         if i == selected {
             let start = range.start + title_row;
-            doc.focus = Some(start..start + 1);
+            let end = if opened { range.end } else { start + 1 };
+            doc.focus = Some(start..end);
         }
     }
     doc
@@ -1582,7 +1565,7 @@ pub fn click_shell(app: &mut App, index: usize, d: &mut Driver) {
 }
 
 pub fn wheel(app: &mut App, up: bool, multiplier: usize, d: &mut Driver) {
-    if (app.panel == Panel::Logs && app.log_open.is_none())
+    if (app.panel == Panel::Logs && app.log_open.is_empty())
         || (app.panel == Panel::Shells && app.shell_open.is_none())
         || (app.panel == Panel::SubAgents && app.sub_agent_open.is_none())
         || (matches!(app.panel, Panel::Undo | Panel::Redo) && app.undo_diff.is_none())
@@ -1616,7 +1599,17 @@ pub fn click_sub_agent(app: &mut App, index: usize) {
 
 pub fn click_log(app: &mut App, index: usize) {
     if app.panel == Panel::Logs {
-        app.panel_row = index.min(shown_logs(app).len().saturating_sub(1));
+        let entries = shown_logs(app);
+        if entries.is_empty() {
+            return;
+        }
+        let idx = index.min(entries.len() - 1);
+        if app.panel_row == idx {
+            let entry = entries[idx].clone();
+            app.toggle_log_entry(&entry);
+        } else {
+            app.panel_row = idx;
+        }
         app.panel_view.reveal();
     }
 }
@@ -1776,12 +1769,18 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
         0
     };
     if app.panel == Panel::Logs {
-        if app.log_open.is_some() && matches!(key, Key::PageUp | Key::PageDown) {
+        if !app.log_open.is_empty() && matches!(key, Key::PageUp | Key::PageDown) {
             let page = app.panel_view.page();
             app.panel_view.scroll_by(*key == Key::PageUp, page);
             return true;
         }
         let at = app.panel_row.min(rows.saturating_sub(1));
+        if !app.log_open.is_empty()
+            && ((*key == Key::Up && at == 0) || (*key == Key::Down && at + 1 >= rows))
+        {
+            app.panel_view.scroll_by(*key == Key::Up, 1);
+            return true;
+        }
         let to = match key {
             Key::Up => Some(at.saturating_sub(1)),
             Key::Down => Some((at + 1).min(rows.saturating_sub(1))),
@@ -1790,12 +1789,8 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
             Key::Home => Some(0),
             Key::End => Some(rows.saturating_sub(1)),
             Key::Enter => {
-                if rows > 0 {
-                    app.log_open = if app.log_open == Some(at) {
-                        None
-                    } else {
-                        Some(at)
-                    };
+                if let Some(entry) = shown_logs(app).get(at).copied().cloned() {
+                    app.toggle_log_entry(&entry);
                 }
                 app.panel_view.reveal();
                 return true;
@@ -2150,7 +2145,7 @@ mod tests {
             code: "c".into(),
             message: message.into(),
             turn: None,
-            detail: Some(serde_json::json!({"tokens": 42})),
+            detail: Some(serde_json::json!({"raw": "{\"tokens\": 42}"})),
         }
     }
 
@@ -2200,15 +2195,16 @@ mod tests {
         }
         // Rows have a divider between them with margins
         assert!(out.lines().any(|l| l.starts_with("    ─")));
-        app.log_open = Some(1);
+        app.open_log_at(1);
         let open = text(render(&app, 100).lines);
         assert!(open.contains("\"tokens\": 42"), "the detail opens: {open}");
     }
 
     /// A line built from text — the context the model was given — opens to
-    /// that text as text, line by line, with only the numbers beside it as data.
+    /// that text as text, line by line; the numbers Rune counted beside it are
+    /// not a provider payload and are not printed as one.
     #[test]
-    fn a_log_line_built_from_text_opens_to_the_text() {
+    fn a_log_line_built_from_text_opens_to_the_text_without_invented_json() {
         use runeengine::proto::LogLevel;
         let mut app = configured();
         let mut line = entry(0, LogLevel::Info, "context", "Opening context sent: 51 B.");
@@ -2219,7 +2215,7 @@ mod tests {
         app.logs = vec![line];
         app.panel = Panel::Logs;
         app.panel_row = usize::MAX;
-        app.log_open = Some(0);
+        app.open_log_at(0);
         let open = text(render(&app, 100).lines);
         assert!(
             open.contains("<status>") && open.contains("model: m"),
@@ -2229,8 +2225,29 @@ mod tests {
             !open.contains("\\n"),
             "the text is not shown as an escaped JSON string: {open}"
         );
-        assert!(open.contains("\"bytes\": 51"), "{open}");
+        assert!(!open.contains("\"bytes\""), "{open}");
         assert!(!open.contains("\"text\""), "{open}");
+    }
+
+    /// Detail with neither `raw` nor `text` is Rune's own numbers. It used to
+    /// be pretty-printed under the line as a JSON block, which read as if the
+    /// endpoint had sent it (owner, 2026-12-01).
+    #[test]
+    fn a_log_line_does_not_print_a_rune_made_detail_object() {
+        use runeengine::proto::LogLevel;
+        let mut app = configured();
+        let mut line = entry(0, LogLevel::Info, "usage", "agent request: 10 tokens in.");
+        line.detail = Some(serde_json::json!({
+            "input": 10, "output": 2, "cost": 0.1, "thinking": null
+        }));
+        app.logs = vec![line];
+        app.panel = Panel::Logs;
+        app.panel_row = usize::MAX;
+        app.open_log_at(0);
+        let open = text(render(&app, 100).lines);
+        assert!(open.contains("agent request: 10 tokens in."), "{open}");
+        assert!(!open.contains("\"input\""), "{open}");
+        assert!(!open.contains("\"cost\""), "{open}");
     }
 
     /// `/context` shows what the model holds: the system prompt, every tool, the
@@ -2509,7 +2526,7 @@ mod tests {
         );
 
         // Opened (Enter): displays raw upstream body, never synthetic `{"reason": ...}` JSON.
-        app.log_open = Some(0);
+        app.open_log_at(0);
         let open_text = text(render(&app, 120).lines);
         assert!(
             open_text.contains("HTTP 404") && open_text.contains("raw upstream 404 payload"),
@@ -2519,5 +2536,112 @@ mod tests {
             !open_text.contains("\"reason\":"),
             "opened log must not render synthetic reason JSON wrapper: {open_text}"
         );
+    }
+
+    /// `/logs` keeps the active theme for its chrome, timestamp, level, and
+    /// source while painting log messages and opened details in plain `TEXT`,
+    /// and lets multiple entries stay open at once (owner, 2026-12-01).
+    #[test]
+    fn logs_keep_theme_chrome_white_messages_and_allow_multiple_open() {
+        use runeengine::proto::LogLevel;
+        let mut d = super::super::test_driver("logs-multi-open");
+        let mut app = configured();
+        app.panel = Panel::Logs;
+        let mut first = entry(0, LogLevel::Info, "usage", "first message");
+        first.detail = Some(serde_json::json!({ "raw": "first raw detail" }));
+        let mut second = entry(1_000, LogLevel::Warn, "retry", "second message");
+        second.detail = Some(serde_json::json!({ "raw": "second raw detail" }));
+        app.logs = vec![first, second];
+        app.panel_row = 0;
+
+        // Open first entry, then move down and open second entry: both stay open.
+        assert!(key(&mut app, &Key::Enter, &mut d));
+        assert!(key(&mut app, &Key::Down, &mut d));
+        assert!(key(&mut app, &Key::Enter, &mut d));
+        let sink = render(&app, 100);
+        let plain = text(sink.lines.clone());
+        assert!(plain.contains("first raw detail"), "{plain}");
+        assert!(plain.contains("second raw detail"), "{plain}");
+
+        // Pressing Enter again closes only the currently selected entry.
+        assert!(key(&mut app, &Key::Enter, &mut d));
+        let after = text(render(&app, 100).lines);
+        assert!(after.contains("first raw detail"), "{after}");
+        assert!(!after.contains("second raw detail"), "{after}");
+
+        // Chrome uses theme inks; message body uses plain TEXT.
+        let title_line = sink.lines.iter().find(|l| l.contains("LOGS")).unwrap();
+        let acc = format!("{ACCENT}");
+        if !acc.is_empty() {
+            assert!(
+                title_line.contains(&acc),
+                "LOGS title lost theme: {title_line:?}"
+            );
+        }
+        let warn_line = sink
+            .lines
+            .iter()
+            .find(|l| l.contains("second message"))
+            .unwrap();
+        let warn_ink = format!("{WARN}");
+        let text_ink = format!("{TEXT}");
+        if !warn_ink.is_empty() && !text_ink.is_empty() {
+            assert!(warn_line.contains(&warn_ink), "warn badge lost theme");
+            assert!(
+                warn_line.contains(&format!("{text_ink}second message")),
+                "message must be plain white TEXT: {warn_line:?}"
+            );
+        }
+        d.engine.shutdown();
+    }
+
+    /// A reader at the tail of `/logs` is following the session: a new line
+    /// must carry the view down with it instead of scrolling the newest row
+    /// out from under the chevron. A reader who scrolled up keeps their place.
+    #[test]
+    fn the_log_panel_follows_the_newest_row_only_while_the_reader_is_at_the_end() {
+        use runeengine::proto::LogLevel;
+        let mut app = configured();
+        app.panel = Panel::Logs;
+        app.logs = (0..40)
+            .map(|i| entry(i as i64, LogLevel::Info, "usage", &format!("line {i}")))
+            .collect();
+        app.panel_row = usize::MAX;
+        let mut view = crate::ui::panel_view::PanelView::default();
+
+        let doc = logs_document(&app, 80);
+        let first = view.top(Panel::Logs, &doc, 80, 12);
+        assert_eq!(view.scroll, 0, "the panel opens at its newest row");
+
+        app.logs.push(entry(41, LogLevel::Info, "usage", "newest"));
+        let doc = logs_document(&app, 80);
+        let next = view.top(Panel::Logs, &doc, 80, 12);
+        assert!(
+            next > first,
+            "a following reader must move with the tail: {first} -> {next}"
+        );
+        assert_eq!(view.scroll, 0);
+
+        // A navigation key that lands on the newest row leaves the reader
+        // following too, not anchored to the row that happened to be on top
+        // while the key was handled.
+        view.reveal();
+        let end = view.top(Panel::Logs, &doc, 80, 12);
+        app.logs
+            .push(entry(42, LogLevel::Info, "usage", "after reveal"));
+        let doc = logs_document(&app, 80);
+        let after_reveal = view.top(Panel::Logs, &doc, 80, 12);
+        assert!(
+            after_reveal > end,
+            "a reveal at the end must keep following: {end} -> {after_reveal}"
+        );
+
+        // A deliberately positioned reader is not dragged to the tail.
+        view.scroll_by(true, 3);
+        let held = view.top(Panel::Logs, &doc, 80, 12);
+        app.logs.push(entry(43, LogLevel::Info, "usage", "later"));
+        let doc = logs_document(&app, 80);
+        let after = view.top(Panel::Logs, &doc, 80, 12);
+        assert_eq!(after, held, "an upward reader keeps their row");
     }
 }

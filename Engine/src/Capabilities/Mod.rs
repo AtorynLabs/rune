@@ -273,6 +273,32 @@ impl Capabilities {
         panic::lock(&self.connections).remove(id);
     }
 
+    pub fn mcp_stderr_tail(&self, id: &str) -> Option<String> {
+        let log_path = self
+            .state_path
+            .with_extension("")
+            .join("Mcp")
+            .join(id)
+            .join(mcp::STDERR_LOG);
+        let text = std::fs::read_to_string(log_path).ok()?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let total = trimmed.len();
+        if total <= 4096 {
+            return Some(trimmed.to_string());
+        }
+        let mut start = total - 4096;
+        while start < total && !trimmed.is_char_boundary(start) {
+            start += 1;
+        }
+        Some(format!(
+            "... (earlier stderr omitted)\n{}",
+            &trimmed[start..]
+        ))
+    }
+
     pub fn connection(&self, id: &str) -> Result<Arc<mcp::Connection>> {
         let connection = panic::lock(&self.connections)
             .get(id)

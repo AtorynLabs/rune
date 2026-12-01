@@ -109,6 +109,7 @@ pub struct SessionPicker {
     pub branch_selected: usize,
     pub query: String,
     pub renaming: Option<String>,
+    pub fast_scroll: bool,
     query_cursor: usize,
     query_editor: super::editing::State,
     rename_cursor: usize,
@@ -147,6 +148,7 @@ impl SessionPicker {
             branch_selected: 0,
             query: String::new(),
             renaming: None,
+            fast_scroll: false,
             query_cursor: 0,
             query_editor: super::editing::State::default(),
             rename_cursor: 0,
@@ -473,7 +475,12 @@ impl SessionPicker {
             Key::PageUp => self.page_up(cap),
             Key::PageDown => self.page_down(cap),
             Key::Mouse(m) if matches!(m.kind, Click::WheelUp | Click::WheelDown) => {
-                for _ in 0..m.modifiers.wheel_multiplier() {
+                let mult = if self.fast_scroll || m.modifiers.ctrl || m.modifiers.alt {
+                    crate::ui::FAST_WHEEL
+                } else {
+                    1
+                };
+                for _ in 0..mult {
                     if m.kind == Click::WheelUp {
                         self.move_up(cap);
                     } else {

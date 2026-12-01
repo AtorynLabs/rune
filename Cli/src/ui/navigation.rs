@@ -19,9 +19,12 @@ impl App {
             )
         });
         self.panel = panel;
+        if self.transition.as_ref().is_some_and(|t| t.is_panel) {
+            self.transition = None;
+        }
         self.panel_row = 0;
         self.panel_view.reset();
-        self.log_open = None;
+        self.log_open.clear();
         self.shell_open = None;
         self.sub_agent_open = None;
         self.undo_diff = None;

@@ -305,7 +305,8 @@ impl Screen {
         // leaves rows below it that the frame no longer claims, so those rows
         // alone are erased; a taller one simply draws the rows it gained.
         let force = std::mem::take(&mut app.resync) || force;
-        let mut out = String::new();
+        let est_cap = self.prev.iter().map(|l| l.len()).sum::<usize>().max(4096);
+        let mut out = String::with_capacity(est_cap);
         // Synchronized update (DEC mode 2026) and hide cursor while painting to
         // prevent hardware cursor jumps and intermediate frame tearing.
         out.push_str("\x1b[?2026h\x1b[?25l");
@@ -799,11 +800,16 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
         None
     };
 
-    let (left_lines, left_owner, left_copy) = if let Some(p) = &panel_sink {
-        (&p.sink.lines, &p.sink.owner, &p.sink.copy)
+    let (left_lines, left_sanitized, left_owner, left_copy) = if let Some(p) = &panel_sink {
+        (&p.sink.lines, None, &p.sink.owner, &p.sink.copy)
     } else {
-        let s = &transcript.as_ref().unwrap().sink;
-        (&s.lines, &s.owner, &s.copy)
+        let tx = transcript.as_ref().unwrap();
+        (
+            &tx.sink.lines,
+            Some(&tx.sanitized),
+            &tx.sink.owner,
+            &tx.sink.copy,
+        )
     };
 
     // Show the tail, unless the user has scrolled up. An overlay and the
@@ -836,6 +842,14 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
     } else {
         &[]
     };
+    let visible_sanitized: Option<&[String]> = left_sanitized.map(|san| {
+        if top < san.len() {
+            let end = (top + viewport_rows).min(san.len());
+            &san[top..end]
+        } else {
+            &[]
+        }
+    });
     // The map is cut with exactly the same knife. A hit map built from an
     // unscrolled layout is a map of a screen nobody is looking at.
     let mut hits: Vec<Hit> = left_owner
@@ -874,7 +888,7 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
         // is the fix for the panel that cut items without a word: a cut made
         // downstream is a cut the thing being cut cannot know about.
         let panel_rows = (content_rows + panel_extra).saturating_sub(1);
-        let side = sidebar_content(app, right_w, panel_rows);
+        let side = sidebar_content_cached(app, right_w, panel_rows);
         // Published for the wheel: "is the pointer over the panel?" is a
         // geometry question, and this is the geometry the last frame used.
         app.sidebar_cols = Some((left_w as u16 + 2, cols as u16));
@@ -882,8 +896,50 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
         side
     } else {
         app.sidebar_cols = None;
-        Sink::default()
+        SidebarSnapshot::default()
     };
+
+    if let Some(loading_label) = app.active_loading_label() {
+        let spin = pulse::spinner(app.frame);
+        let msg = format!("{ACCENT}{BOLD}{spin}{RESET}  {MUTED}{loading_label}{RESET}");
+        let msg_w = ansi::width(&msg);
+        let pad_left = text_w.saturating_sub(msg_w) / 2;
+        let centered = format!("{}{msg}", " ".repeat(pad_left));
+        let mid_row = content_rows / 2;
+        let mut lines = Vec::with_capacity(rows);
+        for i in 0..content_rows {
+            let l = if i == mid_row {
+                ansi::truncate(&centered, text_w)
+            } else {
+                String::new()
+            };
+            let line = if split {
+                let r_tamed = right.tamed_lines.get(i).map(String::as_str).unwrap_or("");
+                beside(&l, left_w, r_tamed, right_w)
+            } else {
+                l
+            };
+            lines.push(line);
+        }
+        if top_pad && split {
+            let r_tamed = right
+                .tamed_lines
+                .get(content_rows)
+                .map(String::as_str)
+                .unwrap_or("");
+            footer[0] = beside("", left_w, r_tamed, right_w);
+        }
+        let mut load_hits = vec![Hit::None; content_rows];
+        load_hits.extend(footer_hits);
+        load_hits.resize(lines.len() + footer.len(), Hit::None);
+        let mut load_copy = vec![Vec::new(); content_rows];
+        load_copy.extend(footer_copy);
+        lines.extend(footer);
+        app.hits = load_hits;
+        app.jump_hint = None;
+        app.transcript_cache = transcript;
+        return finish_frame(app, lines, load_copy);
+    }
 
     // Each row's left column as drawn, for what is laid over it afterwards.
     let mut lefts: Vec<String> = Vec::with_capacity(content_rows);
@@ -901,26 +957,24 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
         // single frame row: an embedded newline causes the terminal's hardware
         // cursor to jump down a row, leaving the current row's right border and
         // split divider stranded on the line below.
-        let raw_l = if i < viewport_rows {
-            visible.get(i).map(|s| s.as_str()).unwrap_or("")
+        let l = if let Some(san) = visible_sanitized {
+            if i < viewport_rows {
+                san.get(i).cloned().unwrap_or_default()
+            } else {
+                String::new()
+            }
         } else {
-            ""
+            let raw_l = if i < viewport_rows {
+                visible.get(i).map(|s| s.as_str()).unwrap_or("")
+            } else {
+                ""
+            };
+            sanitize_row(raw_l, text_w)
         };
-        let safe_l = if raw_l.contains('\n') || raw_l.contains('\r') {
-            raw_l.replace(['\r', '\n'], " ")
-        } else {
-            raw_l.to_string()
-        };
-        let l = ansi::truncate(&ansi::tame(&safe_l), text_w);
         lefts.push(l.clone());
         let line = if split {
-            let raw_r = right.lines.get(i).map(|s| s.as_str()).unwrap_or("");
-            let safe_r = if raw_r.contains('\n') || raw_r.contains('\r') {
-                raw_r.replace(['\r', '\n'], " ")
-            } else {
-                raw_r.to_string()
-            };
-            beside(&l, left_w, &ansi::tame(&safe_r), right_w)
+            let r_tamed = right.tamed_lines.get(i).map(String::as_str).unwrap_or("");
+            beside(&l, left_w, r_tamed, right_w)
         } else {
             l
         };
@@ -946,12 +1000,12 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
             .map(|(label, first)| ansi::overlay("", *first as usize - 1, label))
             .unwrap_or_default();
         if split {
-            let raw_r = right
-                .lines
+            let r_tamed = right
+                .tamed_lines
                 .get(content_rows)
-                .map(|s| s.replace(['\r', '\n'], " "))
-                .unwrap_or_default();
-            footer[0] = beside(&left_pad, left_w, &ansi::tame(&raw_r), right_w);
+                .map(String::as_str)
+                .unwrap_or("");
+            footer[0] = beside(&left_pad, left_w, r_tamed, right_w);
             if let (Some(row), Some(right_spans)) =
                 (footer_copy.first_mut(), right.copy.get(content_rows))
             {
@@ -968,12 +1022,12 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
     } else if top_pad && split {
         // Keep the sidebar row beside `footer[0]` intact; the palette loop
         // below places the last palette line in the left column of `footer[0]`.
-        let raw_r = right
-            .lines
+        let r_tamed = right
+            .tamed_lines
             .get(content_rows)
-            .map(|s| s.replace(['\r', '\n'], " "))
-            .unwrap_or_default();
-        footer[0] = beside("", left_w, &ansi::tame(&raw_r), right_w);
+            .map(String::as_str)
+            .unwrap_or("");
+        footer[0] = beside("", left_w, r_tamed, right_w);
         if let (Some(row), Some(right_spans)) =
             (footer_copy.first_mut(), right.copy.get(content_rows))
         {
@@ -993,11 +1047,8 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
             // palette entries.
             let at = chat_rows;
             let row = ansi::overlay("", first as usize - 1, &label);
-            let right_row = right
-                .lines
-                .get(at)
-                .map(|r| ansi::tame(&r.replace(['\r', '\n'], " ")));
-            lines[at] = match &right_row {
+            let right_row = right.tamed_lines.get(at).map(String::as_str);
+            lines[at] = match right_row {
                 Some(r) if split => beside(&row, left_w, r, right_w),
                 _ if split => beside(&row, left_w, "", right_w),
                 _ => row,
@@ -1014,11 +1065,8 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
             // it keeps its row.
             let at = viewport_rows.saturating_sub(1);
             let row = ansi::overlay(&lefts[at], first as usize - 1, &label);
-            let right_row = right
-                .lines
-                .get(at)
-                .map(|r| ansi::tame(&r.replace(['\r', '\n'], " ")));
-            lines[at] = match &right_row {
+            let right_row = right.tamed_lines.get(at).map(String::as_str);
+            lines[at] = match right_row {
                 Some(r) if split => beside(&row, left_w, r, right_w),
                 _ if split => beside(&row, left_w, "", right_w),
                 _ => row,
@@ -1040,18 +1088,8 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
         for (i, line) in palette_sink.lines.into_iter().take(n).enumerate() {
             let at = base + i;
             let covered = if split {
-                let raw_r = right.lines.get(at).map(|s| s.as_str()).unwrap_or("");
-                let safe_r = if raw_r.contains('\n') || raw_r.contains('\r') {
-                    raw_r.replace(['\r', '\n'], " ")
-                } else {
-                    raw_r.to_string()
-                };
-                beside(
-                    &ansi::truncate(&line, text_w),
-                    left_w,
-                    &ansi::tame(&safe_r),
-                    right_w,
-                )
+                let r_tamed = right.tamed_lines.get(at).map(String::as_str).unwrap_or("");
+                beside(&ansi::truncate(&line, text_w), left_w, r_tamed, right_w)
             } else {
                 line
             };
@@ -1566,6 +1604,18 @@ pub struct Transcript {
     /// per frame, to compare against one string. Stripping once when the line
     /// is drawn turns that into a borrow and a compare.
     plain: Vec<String>,
+    /// Pre-tamed and width-truncated lines ready for direct blitting on scroll
+    /// frames without re-parsing ANSI escapes or grapheme widths on every notch.
+    sanitized: Vec<String>,
+}
+
+fn sanitize_row(raw: &str, max_w: usize) -> String {
+    if raw.contains('\n') || raw.contains('\r') {
+        let safe = raw.replace(['\r', '\n'], " ");
+        ansi::truncate(&ansi::tame(&safe), max_w)
+    } else {
+        ansi::truncate(&ansi::tame(raw), max_w)
+    }
 }
 
 impl Transcript {
@@ -1646,12 +1696,18 @@ impl Transcript {
     fn replace(&mut self, at: usize, stamp: u64, fresh: Sink) {
         let (start, len) = (self.laid[at].start, self.laid[at].len);
         let fresh_plain: Vec<String> = fresh.lines.iter().map(|l| ansi::plain(l)).collect();
+        let fresh_sanitized: Vec<String> = fresh
+            .lines
+            .iter()
+            .map(|l| sanitize_row(l, self.width))
+            .collect();
         let fresh_len = fresh.lines.len();
         let delta = fresh_len as isize - len as isize;
         self.sink.lines.splice(start..start + len, fresh.lines);
         self.sink.owner.splice(start..start + len, fresh.owner);
         self.sink.copy.splice(start..start + len, fresh.copy);
         self.plain.splice(start..start + len, fresh_plain);
+        self.sanitized.splice(start..start + len, fresh_sanitized);
         self.laid[at] = Laid {
             stamp: Some(stamp),
             start,
@@ -1674,6 +1730,7 @@ impl Transcript {
         let mut all_owner = Vec::new();
         let mut all_copy = Vec::new();
         let mut all_plain = Vec::new();
+        let mut all_sanitized = Vec::new();
         let mut all_laid = Vec::with_capacity(items.len());
 
         let mut current_start = at;
@@ -1682,10 +1739,16 @@ impl Transcript {
             let len = fresh.lines.len();
             total_len += len;
             let fresh_plain: Vec<String> = fresh.lines.iter().map(|l| ansi::plain(l)).collect();
+            let fresh_sanitized: Vec<String> = fresh
+                .lines
+                .iter()
+                .map(|l| sanitize_row(l, self.width))
+                .collect();
             all_lines.extend(fresh.lines);
             all_owner.extend(fresh.owner);
             all_copy.extend(fresh.copy);
             all_plain.extend(fresh_plain);
+            all_sanitized.extend(fresh_sanitized);
             all_laid.push(Laid {
                 stamp: Some(stamp),
                 start: current_start,
@@ -1698,6 +1761,7 @@ impl Transcript {
         self.sink.owner.splice(at..at, all_owner);
         self.sink.copy.splice(at..at, all_copy);
         self.plain.splice(at..at, all_plain);
+        self.sanitized.splice(at..at, all_sanitized);
         for laid in self.laid.iter_mut() {
             laid.start += total_len;
         }
@@ -1718,12 +1782,14 @@ impl Transcript {
         let lines = super::banner::render(app, width);
         let len = lines.len();
         let plain: Vec<String> = lines.iter().map(|l| ansi::plain(l)).collect();
+        let sanitized: Vec<String> = lines.iter().map(|l| sanitize_row(l, width)).collect();
         let owner = vec![Hit::None; len];
         let old = self.banner.map(|(_, n)| n).unwrap_or(0);
         self.sink.lines.splice(0..old, lines);
         self.sink.owner.splice(0..old, owner);
         self.sink.copy.splice(0..old, vec![Vec::new(); len]);
         self.plain.splice(0..old, plain);
+        self.sanitized.splice(0..old, sanitized);
         self.banner = Some((stamp, len));
         self.restack();
     }
@@ -4279,6 +4345,86 @@ fn draw_terminal(tool: &Tool, open: bool, is_last: bool, inner: usize, sink: &mu
 ///
 /// Every row this returns is measured against the panel, so the composition
 /// downstream can take the first `rows` of it knowing there is nothing after.
+#[derive(Clone, Default)]
+pub(super) struct SidebarSnapshot {
+    pub tamed_lines: Vec<String>,
+    pub copy: Vec<Vec<Span>>,
+    pub plan_max: usize,
+    pub plan_scroll: usize,
+    pub plan_anchor: Option<PlanAnchor>,
+}
+
+fn sidebar_stamp(app: &App, width: usize, rows: usize) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    width.hash(&mut h);
+    rows.hash(&mut h);
+    app.theme.name().hash(&mut h);
+    app.title.hash(&mut h);
+    app.started_at.hash(&mut h);
+    app.current_active_seconds().hash(&mut h);
+    app.steps.hash(&mut h);
+    app.turns.hash(&mut h);
+    app.context.hash(&mut h);
+    app.context_used.hash(&mut h);
+    app.input_tokens.hash(&mut h);
+    app.output_tokens.hash(&mut h);
+    app.cached_tokens.hash(&mut h);
+    app.tok_in.hash(&mut h);
+    app.tok_out.hash(&mut h);
+    app.cache_in.hash(&mut h);
+    app.cost.to_bits().hash(&mut h);
+    app.unpriced_calls.hash(&mut h);
+    app.unpriced_models.hash(&mut h);
+    app.unpriced_model_counts.hash(&mut h);
+    app.priced_calls.hash(&mut h);
+    app.settings["price"].is_object().hash(&mut h);
+    plan_hash(&app.tasks).hash(&mut h);
+    app.file_changes.len().hash(&mut h);
+    for fc in &app.file_changes {
+        fc["path"].as_str().hash(&mut h);
+        fc["added"].as_u64().hash(&mut h);
+        fc["removed"].as_u64().hash(&mut h);
+        fc["change"].as_str().hash(&mut h);
+    }
+    app.plan_scroll.hash(&mut h);
+    app.plan_anchor.map(|a| (a.item, a.row)).hash(&mut h);
+    h.finish()
+}
+
+fn sidebar_content_cached(app: &mut App, width: usize, rows: usize) -> SidebarSnapshot {
+    let stamp = sidebar_stamp(app, width, rows);
+    if let Some((cached_stamp, snap)) = &app.sidebar_cache {
+        if *cached_stamp == stamp {
+            app.plan_max = snap.plan_max;
+            app.plan_scroll = snap.plan_scroll;
+            app.plan_anchor = snap.plan_anchor;
+            return snap.clone();
+        }
+    }
+    let sink = sidebar_content(app, width, rows);
+    let tamed_lines = sink
+        .lines
+        .into_iter()
+        .map(|l| {
+            if l.contains('\n') || l.contains('\r') {
+                ansi::tame(&l.replace(['\r', '\n'], " "))
+            } else {
+                ansi::tame(&l)
+            }
+        })
+        .collect();
+    let snap = SidebarSnapshot {
+        tamed_lines,
+        copy: sink.copy,
+        plan_max: app.plan_max,
+        plan_scroll: app.plan_scroll,
+        plan_anchor: app.plan_anchor,
+    };
+    app.sidebar_cache = Some((stamp, snap.clone()));
+    snap
+}
+
 #[cfg(test)]
 pub fn sidebar(app: &mut App, width: usize, rows: usize) -> Vec<String> {
     sidebar_content(app, width, rows).lines
@@ -4370,9 +4516,75 @@ fn stats(app: &App, width: usize) -> Sink {
         Some(usd) => row(&mut out, "Spend", format!("${usd:.4}")),
         None => row(&mut out, "Spend", "not priced".to_string()),
     }
-    // Requests whose model has no price are not in the total; said here so
-    // their zero is never read as a fact (owner, 2026-10-23).
-    if let Some(unpriced) = app.unpriced_requests() {
+    // Requests whose model has no price are not in the total; each model and
+    // its unpriced request count sit once in the value column above, with the
+    // `•` separator aligned vertically across every row and long names cut with
+    // `...` so the model area and the request count stay distinct (owner, 2026-12-01).
+    let unpriced_rows: Vec<(String, u64)> = if !app.unpriced_model_counts.is_empty() {
+        app.unpriced_model_counts.clone()
+    } else if !app.unpriced_models.is_empty() {
+        let only = app.unpriced_models.len() == 1;
+        app.unpriced_models
+            .iter()
+            .map(|m| (m.clone(), if only { app.unpriced_calls } else { 0 }))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if !unpriced_rows.is_empty() {
+        let val_w = width.saturating_sub(16);
+        let numbered = unpriced_rows.len() > 1;
+        let parts: Vec<(String, String)> = unpriced_rows
+            .iter()
+            .enumerate()
+            .map(|(i, (model, count))| {
+                let left = if numbered {
+                    format!("{}. {model}", i + 1)
+                } else {
+                    model.clone()
+                };
+                let right = if *count > 0 {
+                    let noun = if *count == 1 { "Request" } else { "Requests" };
+                    format!("• {} {noun}", thousands(*count))
+                } else {
+                    String::new()
+                };
+                (left, right)
+            })
+            .collect();
+        let right_w = parts.iter().map(|(_, r)| ansi::width(r)).max().unwrap_or(0);
+        let max_left_w = parts.iter().map(|(l, _)| ansi::width(l)).max().unwrap_or(0);
+        let model_col_w = if right_w > 0 && val_w > right_w + 4 {
+            Some(max_left_w.min(val_w - right_w - 1))
+        } else {
+            None
+        };
+        for (i, (left, right)) in parts.iter().enumerate() {
+            let key_col = if i == 0 {
+                format!("{MUTED}{:<15}{} ", "Not Priced", ansi::RESET)
+            } else {
+                format!("{:<16}", "")
+            };
+            let value_col = match (model_col_w, right.is_empty()) {
+                (Some(col_w), false) => {
+                    let cut = truncate_dots(left, col_w);
+                    let padded = ansi::pad(&cut, col_w);
+                    format!(
+                        "{TEXT}{padded}{} {MUTED}{right}{}",
+                        ansi::RESET,
+                        ansi::RESET
+                    )
+                }
+                (_, false) => {
+                    let combined = format!("{left} {right}");
+                    format!("{TEXT}{}{}", truncate_dots(&combined, val_w), ansi::RESET)
+                }
+                (_, true) => format!("{TEXT}{}{}", truncate_dots(left, val_w), ansi::RESET),
+            };
+            out.push(format!("{key_col}{value_col}"));
+        }
+    } else if let Some(unpriced) = app.unpriced_requests() {
+        // No model label came with the count: keep the only fact there is.
         let noun = if unpriced == 1 { "request" } else { "requests" };
         out.push(format!(
             "{:<16}{MUTED}{}{}",
@@ -4384,26 +4596,30 @@ fn stats(app: &App, width: usize) -> Sink {
             ansi::RESET
         ));
     }
-    if !app.unpriced_models.is_empty() {
-        let val_w = width.saturating_sub(12).max(8);
-        for (i, model) in app.unpriced_models.iter().enumerate() {
-            if i == 0 {
-                out.push(format!(
-                    "{MUTED}Not Priced:{} {TEXT}{}{}",
-                    ansi::RESET,
-                    ansi::truncate(model, val_w),
-                    ansi::RESET
-                ));
-            } else {
-                out.push(format!(
-                    "{:<12}{TEXT}{}{}",
-                    "",
-                    ansi::truncate(model, val_w),
-                    ansi::RESET
-                ));
-            }
-        }
+    out
+}
+
+/// Cut `s` to at most `cols` terminal columns using three ASCII dots `...` so
+/// a truncated model identifier leaves a clear boundary before `• N Requests`.
+fn truncate_dots(s: &str, cols: usize) -> String {
+    if ansi::width(s) <= cols {
+        return s.to_string();
     }
+    if cols <= 3 {
+        return ansi::truncate(s, cols);
+    }
+    let limit = cols - 3;
+    let mut out = String::new();
+    let mut used = 0;
+    for c in s.chars() {
+        let w = ansi::char_width(c);
+        if used + w > limit {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    out.push_str("...");
     out
 }
 
@@ -5378,7 +5594,11 @@ fn state_line(app: &App, cols: usize) -> String {
         }
         _ => "asks before actions run; classifier is inactive in ask mode",
     };
-    let mode_pill = format!("{mode_ink}[{mode_name}]{RESET}");
+    let mode_pill = if app.fast_scroll {
+        format!("{mode_ink}[{mode_name}]{RESET} {ACCENT}[Fast]{RESET}")
+    } else {
+        format!("{mode_ink}[{mode_name}]{RESET}")
+    };
     let countdown = super::undo::countdown(app);
     let confirmation = app.confirmation_status(std::time::Instant::now());
     let (right, is_notice) = match confirmation.or(countdown.as_deref()).or(app.footer_text()) {
@@ -5415,27 +5635,59 @@ fn state_line(app: &App, cols: usize) -> String {
     };
     let body = format!(" {left} {RULE}│{} {right}", ansi::RESET);
     // The build this window runs, never its host's (see `App::host_version`).
-    let version = format!("{FAINT}{}{}", runeengine::VERSION, ansi::RESET);
-    let room = ansi::width(&version) + 1;
-    if let Some(w) = cols.checked_sub(room) {
-        if w >= 20 {
-            let body = if is_notice {
-                let left_room = w.saturating_sub(ansi::width(&right) + 5);
-                if left_room >= 4 {
-                    format!(
-                        " {} {RULE}│{} {right}",
-                        ansi::truncate(&left, left_room),
-                        ansi::RESET
-                    )
+    let min_body = if is_notice {
+        ansi::width(&right).saturating_add(2).max(20)
+    } else {
+        20
+    };
+    let full_local = format!("{FAINT}{}{}", runeengine::DISPLAY_VERSION, ansi::RESET);
+    let compact_local = format!("{FAINT}{}{}", runeengine::VERSION, ansi::RESET);
+    let mut candidates: Vec<String> = Vec::with_capacity(4);
+    if let Some(avail) = app
+        .available_update
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        candidates.push(format!(
+            "{FAINT}{}{RESET} {RULE}·{RESET} {ACCENT}Available {avail}{RESET}",
+            runeengine::DISPLAY_VERSION
+        ));
+        candidates.push(format!(
+            "{FAINT}{}{RESET} {RULE}·{RESET} {ACCENT}Available {avail}{RESET}",
+            runeengine::VERSION
+        ));
+    }
+    candidates.push(full_local);
+    candidates.push(compact_local);
+    let chosen = candidates
+        .into_iter()
+        .find(|cand| cols.saturating_sub(ansi::width(cand) + 1) >= min_body);
+    if let Some(version) = chosen {
+        let room = ansi::width(&version) + 1;
+        if let Some(w) = cols.checked_sub(room) {
+            if w >= 20 {
+                let body = if is_notice {
+                    let left_room = w.saturating_sub(ansi::width(&right) + 5);
+                    if left_room >= 4 {
+                        format!(
+                            " {} {RULE}│{} {right}",
+                            ansi::truncate(&left, left_room),
+                            ansi::RESET
+                        )
+                    } else {
+                        format!(" {right}")
+                    }
                 } else {
-                    format!(" {right}")
-                }
-            } else {
-                body
-            };
-            let truncated = ansi::truncate(&body, w);
-            return format!("{}{version} ", ansi::pad(&truncated, w));
+                    body
+                };
+                let truncated = ansi::truncate(&body, w);
+                return format!("{}{version} ", ansi::pad(&truncated, w));
+            }
         }
+    }
+    if is_notice {
+        return ansi::truncate(&format!(" {right}"), cols);
     }
     ansi::truncate(&body, cols)
 }
@@ -11652,8 +11904,10 @@ mod tests {
     #[test]
     fn the_spend_counts_priced_requests_and_says_the_ones_without_a_price() {
         let mut app = test_app();
+        // Wide enough for a full `provider:model` value; the narrow widths are
+        // covered by the fit check at the end.
         let shown = |app: &mut App| {
-            sidebar(app, 40, 1000)
+            sidebar(app, 60, 1000)
                 .iter()
                 .map(|l| ansi::plain(l))
                 .collect::<Vec<_>>()
@@ -11665,39 +11919,68 @@ mod tests {
             priced: 0,
             unpriced: 2,
             unpriced_models: vec!["9router:ag/gemini-unpriced".into()],
+            unpriced_model_counts: vec![("9router:ag/gemini-unpriced".into(), 2)],
         });
         let text = shown(&mut app);
         assert!(
             text.contains("not priced") && !text.contains("$0"),
             "{text}"
         );
-        assert!(
-            text.contains("Not Priced: 9router:ag/gemini-unpriced"),
-            "{text}"
+        let one = format!(
+            "{:<15} {}",
+            "Not Priced", "9router:ag/gemini-unpriced • 2 Requests"
         );
+        assert!(text.contains(&one), "{text}");
         assert!(!text.contains("requests not priced"), "{text}");
 
-        // Another model, priced: its requests count, the others are said.
+        // Another model, priced: its requests count, the others are said once,
+        // each on its own numbered row in the value column above, with aligned bullets.
         app.on_event(runeengine::Event::Spend {
             session: 1,
             spend: 0.0123,
             priced: 1,
-            unpriced: 2,
+            unpriced: 22,
             unpriced_models: vec![
                 "9router:ag/gemini-unpriced".into(),
-                "TokenHarbor:deepseek-test".into(),
+                "TokenHarbor:deepseek-v4.1-flash-1017-long-id".into(),
+            ],
+            unpriced_model_counts: vec![
+                ("9router:ag/gemini-unpriced".into(), 21),
+                ("TokenHarbor:deepseek-v4.1-flash-1017-long-id".into(), 1),
             ],
         });
         let text = shown(&mut app);
         assert!(text.contains("$0.0123"), "{text}");
-        assert!(text.contains("2 requests not priced"), "{text}");
-        assert!(
-            text.contains("Not Priced: 9router:ag/gemini-unpriced"),
-            "{text}"
+        assert!(!text.contains("requests not priced"), "{text}");
+        // On width 60 (value column = 44), right_w = 13 ("• 21 Requests"), so
+        // model_col_w = 30. Model 1 fits with padding; model 2 truncates with
+        // `...` before `• 1 Request`, and both bullets land at the exact same column.
+        let rows: Vec<String> = sidebar(&mut app, 60, 1000)
+            .iter()
+            .map(|l| ansi::plain(l))
+            .collect();
+        let spend = rows.iter().find(|l| l.contains("Spend")).unwrap();
+        let first_row = rows.iter().find(|l| l.contains("Not Priced")).unwrap();
+        let second_row = rows.iter().find(|l| l.contains("2. TokenHarbor")).unwrap();
+        assert_eq!(
+            spend.find('$'),
+            first_row.find('1'),
+            "Not Priced must line up with Spend:\n{spend}\n{first_row}"
         );
+        assert_eq!(
+            first_row.find('1'),
+            second_row.find('2'),
+            "numbered rows must align:\n{first_row}\n{second_row}"
+        );
+        assert_eq!(
+            first_row.find('•'),
+            second_row.find('•'),
+            "bullet columns must align vertically:\n{first_row}\n{second_row}"
+        );
+        assert!(first_row.contains("• 21 Requests"), "{first_row}");
         assert!(
-            text.contains("            TokenHarbor:deepseek-test"),
-            "{text}"
+            second_row.contains("... • 1 Request") && !second_row.contains("1 Requests"),
+            "long model name must end with ... before aligned bullet: {second_row}"
         );
 
         // The first model's price filled in: every request has one.
@@ -11707,6 +11990,7 @@ mod tests {
             priced: 3,
             unpriced: 0,
             unpriced_models: Vec::new(),
+            unpriced_model_counts: Vec::new(),
         });
         let text = shown(&mut app);
         assert!(text.contains("$0.0456"), "{text}");
@@ -11730,6 +12014,10 @@ mod tests {
                 priced: 1,
                 unpriced: 12_345,
                 unpriced_models: vec!["9router:very-long-model-identifier-for-width-check".into()],
+                unpriced_model_counts: vec![(
+                    "9router:very-long-model-identifier-for-width-check".into(),
+                    12_345,
+                )],
             });
             assert!(sidebar(&mut app, width, 1000)
                 .iter()
@@ -12236,7 +12524,7 @@ mod tests {
     fn the_version_stands_in_the_far_corner_of_the_last_line() {
         let app = test_app();
         let cols = 100;
-        let version = runeengine::VERSION;
+        let version = runeengine::DISPLAY_VERSION;
         let line = state_line(&app, cols);
         let plain = ansi::plain(&line);
         assert!(
@@ -12263,6 +12551,23 @@ mod tests {
             2,
             "the version is in the banner and the footer"
         );
+    }
+
+    #[test]
+    fn footer_shows_available_update_beside_local_version_without_overlap() {
+        let mut app = test_app();
+        app.available_update = Some("0.13.1".into());
+        let wide = ansi::plain(&state_line(&app, 120));
+        let want_wide = format!("{} · Available 0.13.1", runeengine::DISPLAY_VERSION);
+        assert!(
+            wide.trim_end().ends_with(&want_wide),
+            "expected {want_wide:?} at right corner: {wide:?}"
+        );
+        // On error / no update, shows local version only.
+        app.available_update = None;
+        let offline = ansi::plain(&state_line(&app, 120));
+        assert!(offline.trim_end().ends_with(runeengine::DISPLAY_VERSION));
+        assert!(!offline.contains("Available"));
     }
 
     /// Three names, three risks, three inks — independent of active theme.
@@ -12615,7 +12920,10 @@ mod tests {
         let mut app = test_app();
         app.host_version = "9.9.9".into();
         let line = ansi::plain(&state_line(&app, 160));
-        assert!(line.trim_end().ends_with(runeengine::VERSION), "{line}");
+        assert!(
+            line.trim_end().ends_with(runeengine::DISPLAY_VERSION),
+            "{line}"
+        );
         assert!(!line.contains("9.9.9"), "{line}");
         let banner = ansi::plain(&super::super::banner::render(&app, 120).join("\n"));
         assert!(!banner.contains("9.9.9"), "{banner}");

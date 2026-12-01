@@ -16,6 +16,12 @@ use serde::{Deserialize, Serialize};
 use super::{now_ms, Db};
 use crate::error::Result;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnpricedModel {
+    pub model: String,
+    pub requests: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionUsage {
     /// Measured requests that have no price yet: their model had none when
@@ -25,6 +31,10 @@ pub struct SessionUsage {
     /// this session, in first-seen order.
     #[serde(default)]
     pub unpriced_models: Vec<String>,
+    /// Distinct `provider:model` identifiers paired with their unpriced request
+    /// counts, in first-seen order.
+    #[serde(default)]
+    pub unpriced_model_counts: Vec<UnpricedModel>,
     /// Measured requests with a price — charged when they ran, or priced
     /// since by their model's current rates.
     #[serde(default)]
@@ -60,6 +70,33 @@ pub struct TurnUsage {
     pub tok_in: u64,
     pub tok_out: u64,
     pub completed_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BranchUsageRow {
+    pub turn: i64,
+    pub timestamp: i64,
+    pub tok_in: i64,
+    pub tok_out: i64,
+    pub cache_in: i64,
+    pub context_used: i64,
+    pub cost: f64,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default = "default_usage_role")]
+    pub role: String,
+    #[serde(default)]
+    pub details: Option<String>,
+    #[serde(default)]
+    pub cost_known: bool,
+    #[serde(default)]
+    pub estimated_in: i64,
+}
+
+fn default_usage_role() -> String {
+    "agent".to_string()
 }
 
 impl Db {
@@ -219,8 +256,20 @@ impl Db {
                         (p, "") => p.to_string(),
                         (p, m) => format!("{p}:{m}"),
                     };
-                    if !label.is_empty() && !usage.unpriced_models.contains(&label) {
-                        usage.unpriced_models.push(label);
+                    if !label.is_empty() {
+                        if let Some(entry) = usage
+                            .unpriced_model_counts
+                            .iter_mut()
+                            .find(|entry| entry.model == label)
+                        {
+                            entry.requests += 1;
+                        } else {
+                            usage.unpriced_models.push(label.clone());
+                            usage.unpriced_model_counts.push(UnpricedModel {
+                                model: label,
+                                requests: 1,
+                            });
+                        }
                     }
                 }
             }
@@ -256,6 +305,72 @@ impl Db {
             }),
         )?;
         Ok(row)
+    }
+
+    /// Export all `token_usage` rows belonging to `session_id` so branch
+    /// snapshots preserve exact Spend, Context, Input/Output/Cache, and
+    /// Not Priced accounting per branch.
+    pub fn export_usage_rows(&self, session_id: i64) -> Result<Vec<BranchUsageRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT turn, timestamp, tok_in, tok_out, cache_in, context_used, cost, \
+                    provider, model, role, details, cost_known, estimated_in \
+             FROM token_usage WHERE session_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |r| {
+            Ok(BranchUsageRow {
+                turn: r.get(0)?,
+                timestamp: r.get(1)?,
+                tok_in: r.get(2)?,
+                tok_out: r.get(3)?,
+                cache_in: r.get(4)?,
+                context_used: r.get(5)?,
+                cost: r.get(6)?,
+                provider: r.get(7)?,
+                model: r.get(8)?,
+                role: r.get(9)?,
+                details: r.get(10)?,
+                cost_known: r.get::<_, i64>(11)? != 0,
+                estimated_in: r.get(12)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Replace all `token_usage` rows for `session_id` with a branch snapshot.
+    pub fn replace_usage_rows(&self, session_id: i64, rows: &[BranchUsageRow]) -> Result<()> {
+        crate::store::while_busy(|| {
+            self.conn.execute(
+                "DELETE FROM token_usage WHERE session_id = ?1",
+                params![session_id],
+            )?;
+            let mut stmt = self.conn.prepare_cached(
+                "INSERT INTO token_usage (session_id,turn,timestamp,tok_in,tok_out,cache_in,context_used,cost,provider,model,role,details,cost_known,estimated_in) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            )?;
+            for r in rows {
+                stmt.execute(params![
+                    session_id,
+                    r.turn,
+                    r.timestamp,
+                    r.tok_in,
+                    r.tok_out,
+                    r.cache_in,
+                    r.context_used,
+                    r.cost,
+                    r.provider,
+                    r.model,
+                    r.role,
+                    r.details,
+                    r.cost_known,
+                    r.estimated_in,
+                ])?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -376,6 +491,19 @@ mod tests {
             vec![
                 "9router:ag/gemini-unpriced".to_string(),
                 "TokenHarbor:deepseek-v4.1-flash".to_string()
+            ]
+        );
+        assert_eq!(
+            u.unpriced_model_counts,
+            vec![
+                UnpricedModel {
+                    model: "9router:ag/gemini-unpriced".to_string(),
+                    requests: 2,
+                },
+                UnpricedModel {
+                    model: "TokenHarbor:deepseek-v4.1-flash".to_string(),
+                    requests: 1,
+                },
             ]
         );
     }

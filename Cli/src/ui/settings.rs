@@ -5579,14 +5579,19 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
         if matches!(
             mouse.kind,
             super::input::Click::WheelUp | super::input::Click::WheelDown
-        ) && mouse.modifiers.wheel_multiplier() > 1
-        {
-            let mut plain = *mouse;
-            plain.modifiers = super::input::Modifiers::default();
-            for _ in 0..mouse.modifiers.wheel_multiplier() {
-                self::key(app, &Key::Mouse(plain), d);
+        ) {
+            let mult = app.effective_wheel_multiplier(mouse.modifiers);
+            if mult > 1 {
+                let saved_fast = app.fast_scroll;
+                app.fast_scroll = false;
+                let mut plain = *mouse;
+                plain.modifiers = super::input::Modifiers::default();
+                for _ in 0..mult {
+                    self::key(app, &Key::Mouse(plain), d);
+                }
+                app.fast_scroll = saved_fast;
+                return true;
             }
-            return true;
         }
     }
     let wheel = match key {

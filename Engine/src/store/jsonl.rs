@@ -468,6 +468,16 @@ impl JsonlStore {
         Ok(all.split_off(skip))
     }
 
+    pub fn write_logs(&self, session_id: i64, entries: &[crate::proto::LogEntry]) -> Result<()> {
+        let dir = self.ensure_session_dir(session_id)?;
+        let mut buf = String::new();
+        for entry in entries {
+            buf.push_str(&serde_json::to_string(entry)?);
+            buf.push('\n');
+        }
+        crate::settings::secrets::atomic_write(&dir.join("logs.jsonl"), buf.as_bytes())
+    }
+
     pub(crate) fn append_sanitizer(
         &self,
         session_id: i64,
@@ -691,6 +701,10 @@ impl JsonlStore {
         }
     }
 
+    pub fn branch_dir(&self, session_id: i64, branch_id: &str) -> PathBuf {
+        self.branches_dir(session_id).join(branch_id)
+    }
+
     pub fn save_branch_snapshot(
         &self,
         session_id: i64,
@@ -705,6 +719,7 @@ impl JsonlStore {
             "toolcalls.jsonl",
             "compactions.jsonl",
             "tasks.json",
+            "logs.jsonl",
             "meta.json",
         ] {
             let src = dir.join(file);
@@ -716,6 +731,33 @@ impl JsonlStore {
             }
         }
         crate::settings::secrets::atomic_write(&branch_dir.join("branch.json"), &pretty(info)?)
+    }
+
+    pub fn write_branch_json<T: Serialize>(
+        &self,
+        session_id: i64,
+        branch_id: &str,
+        filename: &str,
+        value: &T,
+    ) -> Result<()> {
+        let branch_dir = self.branch_dir(session_id, branch_id);
+        fs::create_dir_all(&branch_dir)?;
+        crate::settings::secrets::atomic_write(&branch_dir.join(filename), &pretty(value)?)
+    }
+
+    pub fn read_branch_json<T: serde::de::DeserializeOwned>(
+        &self,
+        session_id: i64,
+        branch_id: &str,
+        filename: &str,
+    ) -> Result<Option<T>> {
+        let path = self.branch_dir(session_id, branch_id).join(filename);
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Some(serde_json::from_slice(&bytes)?))
     }
 
     pub fn list_branches(&self, session_id: i64) -> Result<Vec<BranchInfo>> {
@@ -784,19 +826,23 @@ impl JsonlStore {
         Ok(branches)
     }
 
-    pub fn activate_branch(&self, session_id: i64, target_branch: &str) -> Result<()> {
+    pub fn activate_branch(
+        &self,
+        session_id: i64,
+        target_branch: &str,
+    ) -> Result<Option<(String, Option<SessionMeta>)>> {
         let dir = self.ensure_session_dir(session_id)?;
         let mut meta = self.read_meta(session_id)?.ok_or_else(|| {
             crate::error::Error::NotFound(format!("session {session_id} metadata"))
         })?;
         let current = meta.active_branch.as_deref().unwrap_or("main").to_string();
         if current == target_branch {
-            return Ok(());
+            return Ok(None);
         }
         let target_dir = dir.join("branches").join(target_branch);
         if !target_dir.join("branch.json").exists() {
             if target_branch == "main" {
-                return Ok(());
+                return Ok(None);
             }
             return Err(crate::error::Error::NotFound(format!(
                 "branch `{target_branch}` on session #{session_id}"
@@ -835,6 +881,7 @@ impl JsonlStore {
             "toolcalls.jsonl",
             "compactions.jsonl",
             "tasks.json",
+            "logs.jsonl",
         ] {
             let src = target_dir.join(file);
             let dst = dir.join(file);
@@ -844,10 +891,17 @@ impl JsonlStore {
                 let _ = fs::remove_file(&dst);
             }
         }
+        let target_meta = fs::read(target_dir.join("meta.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<SessionMeta>(&b).ok());
+        if let Some(ref tm) = target_meta {
+            meta.title = tm.title.clone();
+            meta.active_seconds = tm.active_seconds;
+        }
         meta.active_branch = (target_branch != "main").then(|| target_branch.to_string());
         self.write_meta(&meta)?;
         self.invalidate_transcript(session_id);
-        Ok(())
+        Ok(Some((current, target_meta)))
     }
 }
 

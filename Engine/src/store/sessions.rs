@@ -1002,9 +1002,149 @@ impl Db {
         self.jsonl.list_branches(session)
     }
 
+    fn sync_meta_from_db(&self, session: i64) -> Result<()> {
+        if let (Ok(row), Some(mut meta)) =
+            (self.get_session(session), self.jsonl.read_meta(session)?)
+        {
+            meta.title = row.title;
+            meta.active_seconds = row.active_seconds;
+            meta.updated_at = row.updated_at;
+            self.jsonl.write_meta(&meta)?;
+        }
+        Ok(())
+    }
+
+    fn save_branch_sqlite_state(&self, session: i64, branch_id: &str) -> Result<()> {
+        let usage_rows = self.export_usage_rows(session)?;
+        self.jsonl
+            .write_branch_json(session, branch_id, "usage.json", &usage_rows)?;
+        let cp_snap = self.export_branch_checkpoints(session)?;
+        self.jsonl
+            .write_branch_json(session, branch_id, "checkpoints.json", &cp_snap)?;
+        Ok(())
+    }
+
     pub fn activate_branch(&self, session: i64, branch: Option<&str>) -> Result<()> {
         let target = branch.unwrap_or("main");
-        self.jsonl.activate_branch(session, target)
+        self.sync_meta_from_db(session)?;
+        let Some((previous_branch, target_meta)) = self.jsonl.activate_branch(session, target)?
+        else {
+            return Ok(());
+        };
+        // Persist SQLite usage & checkpoint tables belonging to the branch we
+        // just left, then restore those belonging to the target branch.
+        self.save_branch_sqlite_state(session, &previous_branch)?;
+        if let Some(usage_rows) = self
+            .jsonl
+            .read_branch_json::<Vec<super::usage::BranchUsageRow>>(session, target, "usage.json")?
+        {
+            self.replace_usage_rows(session, &usage_rows)?;
+        }
+        if let Some(cp_snap) = self
+            .jsonl
+            .read_branch_json::<super::checkpoints::BranchCheckpointsSnapshot>(
+                session,
+                target,
+                "checkpoints.json",
+            )?
+        {
+            self.replace_branch_checkpoints(session, &cp_snap)?;
+        }
+        if let Some(tm) = target_meta {
+            self.conn().execute(
+                "UPDATE sessions SET title = ?2, active_seconds = ?3, updated_at = ?4 WHERE id = ?1",
+                params![session, tm.title, tm.active_seconds, now_ms()],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Compute the effective cutoff turn when rewinding to `target_turn`:
+    /// includes any contiguous non-user autonomous continuation turns (such as
+    /// background/sub-agent notifications that previously bumped turn numbers)
+    /// belonging to `target_turn` up to just before the next `Role::User` turn.
+    pub fn effective_rewind_cutoff(messages: &[Message], target_turn: i64) -> i64 {
+        let max_turn = messages.iter().map(|m| m.turn).max().unwrap_or(0);
+        let target_is_user = messages
+            .iter()
+            .any(|m| m.turn == target_turn && m.role == Role::User);
+        if !target_is_user {
+            return target_turn;
+        }
+        match messages
+            .iter()
+            .filter(|m| m.role == Role::User && m.turn > target_turn)
+            .map(|m| m.turn)
+            .min()
+        {
+            Some(next_user_turn) => (next_user_turn - 1).max(target_turn),
+            None => max_turn.max(target_turn),
+        }
+    }
+
+    /// Reconstruct the active plan (`tasks.json`) as of `<= cutoff_turn` from the
+    /// last successful `track_tasks` call in the kept history.
+    fn restore_tasks_as_of(
+        toolcalls: &[ToolCall],
+        messages: &[Message],
+    ) -> Vec<super::tasks::Task> {
+        let failed_ids: std::collections::HashSet<&str> = toolcalls
+            .iter()
+            .filter(|tc| tc.name == "track_tasks" && tc.ok == Some(false))
+            .map(|tc| tc.id.as_str())
+            .collect();
+        for msg in messages.iter().rev() {
+            if msg.role == Role::Assistant {
+                if let Some(calls) = msg.tool_calls.as_ref().and_then(|v| v.as_array()) {
+                    for call in calls.iter().rev() {
+                        if call["name"].as_str() == Some("track_tasks") {
+                            let cid = call["id"].as_str().unwrap_or("");
+                            if !cid.is_empty() && failed_ids.contains(cid) {
+                                continue;
+                            }
+                            let args_val = match &call["args"] {
+                                serde_json::Value::String(s) => {
+                                    serde_json::from_str::<serde_json::Value>(s).ok()
+                                }
+                                other => Some(other.clone()),
+                            };
+                            if let Some(val) = args_val {
+                                if let Some(tasks) = Self::parse_tasks_from_args(&val) {
+                                    return tasks;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    fn parse_tasks_from_args(val: &serde_json::Value) -> Option<Vec<super::tasks::Task>> {
+        let arr = val.get("tasks")?.as_array()?;
+        let mut out = Vec::with_capacity(arr.len());
+        for (i, item) in arr.iter().enumerate() {
+            let text = item.get("text")?.as_str()?.trim().to_string();
+            if text.is_empty() {
+                continue;
+            }
+            let status = match item
+                .get("status")
+                .and_then(|s| s.as_str())
+                .unwrap_or("todo")
+            {
+                "doing" => super::tasks::Status::Doing,
+                "done" => super::tasks::Status::Done,
+                _ => super::tasks::Status::Todo,
+            };
+            out.push(super::tasks::Task {
+                position: i as i64,
+                text,
+                status,
+            });
+        }
+        Some(out)
     }
 
     pub fn rewind_preview(&self, session: i64) -> Result<RewindPreview> {
@@ -1027,15 +1167,16 @@ impl Db {
 
         let mut turns = Vec::with_capacity(user_turns.len());
         for (turn, prompt, created_at) in user_turns {
+            let cutoff = Self::effective_rewind_cutoff(&messages, turn);
             let mut files_after = std::collections::BTreeSet::new();
-            for cp in checkpoints.iter().filter(|c| c.turn > turn) {
+            for cp in checkpoints.iter().filter(|c| c.turn > cutoff) {
                 for f in &cp.files {
                     files_after.insert(f.path.clone());
                 }
             }
             let terminal_after: Vec<String> = toolcalls
                 .iter()
-                .filter(|tc| tc.turn > turn && tc.name == "terminal_use")
+                .filter(|tc| tc.turn > cutoff && tc.name == "terminal_use")
                 .map(|tc| tc.action.lines().next().unwrap_or("").trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
@@ -1050,7 +1191,11 @@ impl Db {
         Ok(RewindPreview { branch_id, turns })
     }
 
-    pub fn create_safe_branch_and_rewind(&self, session: i64, target_turn: i64) -> Result<String> {
+    pub fn create_safe_branch_and_rewind(
+        &self,
+        session: i64,
+        target_turn: i64,
+    ) -> Result<(String, i64, Vec<super::tasks::Task>)> {
         let messages = self.jsonl.read_messages_shared(session)?;
         let max_turn = messages.iter().map(|m| m.turn).max().unwrap_or(0);
         if target_turn < 1 || target_turn > max_turn {
@@ -1058,6 +1203,8 @@ impl Db {
                 "invalid rewind target turn {target_turn}"
             )));
         }
+        let cutoff = Self::effective_rewind_cutoff(&messages, target_turn);
+        self.sync_meta_from_db(session)?;
         let branch_id = self.jsonl.next_branch_id(session);
         let branch_info = super::jsonl::BranchInfo {
             branch_id: branch_id.clone(),
@@ -1069,19 +1216,21 @@ impl Db {
         };
         self.jsonl
             .save_branch_snapshot(session, &branch_id, &branch_info)?;
+        self.save_branch_sqlite_state(session, &branch_id)?;
 
         let kept_msgs: Vec<Message> = messages
             .iter()
-            .filter(|m| m.turn <= target_turn)
+            .filter(|m| m.turn <= cutoff)
             .cloned()
             .collect();
         let max_kept_id = kept_msgs.iter().map(|m| m.id).max().unwrap_or(0);
+        let cutoff_ts = kept_msgs.iter().map(|m| m.created_at).max().unwrap_or(0);
         self.jsonl.write_messages(session, &kept_msgs)?;
 
         let toolcalls = self.jsonl.read_toolcalls(session)?;
         let kept_tc: Vec<ToolCall> = toolcalls
             .into_iter()
-            .filter(|tc| tc.turn <= target_turn)
+            .filter(|tc| tc.turn <= cutoff)
             .collect();
         self.jsonl.write_toolcalls(session, &kept_tc)?;
 
@@ -1090,19 +1239,37 @@ impl Db {
             .into_iter()
             .filter(|c| {
                 c.through_id <= max_kept_id
-                    && c.created_turn <= target_turn
+                    && c.created_turn <= cutoff
                     && c.after_message_id <= max_kept_id
             })
             .collect();
         self.jsonl.write_compactions(session, &kept_comp)?;
 
-        // Clear stale post-rewind plan tasks so the live view and resumed session
-        // never display plan steps created in turns > target_turn.
-        self.jsonl.write_tasks(session, &[])?;
+        // Restore plan tasks to the last track_tasks call at or before `cutoff`.
+        let restored_tasks = Self::restore_tasks_as_of(&kept_tc, &kept_msgs);
+        self.jsonl.write_tasks(session, &restored_tasks)?;
+
+        // Trim logs written after the rewound turn boundary so `/logs` stays consistent.
+        let logs = self.jsonl.read_logs(session, usize::MAX)?;
+        if !logs.is_empty() {
+            let kept_logs: Vec<crate::proto::LogEntry> = logs
+                .into_iter()
+                .filter(|entry| {
+                    if let Some(t) = entry.turn {
+                        t <= cutoff
+                    } else if cutoff_ts > 0 {
+                        entry.at <= cutoff_ts
+                    } else {
+                        true
+                    }
+                })
+                .collect();
+            self.jsonl.write_logs(session, &kept_logs)?;
+        }
 
         self.conn().execute(
             "DELETE FROM token_usage WHERE session_id = ?1 AND turn > ?2",
-            params![session, target_turn],
+            params![session, cutoff],
         )?;
         let ts = now_ms();
         self.conn().execute(
@@ -1113,7 +1280,7 @@ impl Db {
             meta.updated_at = ts;
             self.jsonl.write_meta(&meta)?;
         }
-        Ok(branch_id)
+        Ok((branch_id, cutoff, restored_tasks))
     }
 }
 
@@ -1585,8 +1752,9 @@ mod tests {
         let preview = db.rewind_preview(s.id).unwrap();
         assert_eq!(preview.turns.len(), 3);
 
-        let branch_id = db.create_safe_branch_and_rewind(s.id, 1).unwrap();
+        let (branch_id, cutoff, _) = db.create_safe_branch_and_rewind(s.id, 1).unwrap();
         assert_eq!(branch_id, "b1");
+        assert_eq!(cutoff, 1);
 
         let active_msgs = db.history(s.id).unwrap();
         assert_eq!(active_msgs.len(), 2);
@@ -1687,5 +1855,178 @@ mod tests {
         let remaining = db.jsonl.read_compactions(s.id).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, "cmp_1");
+    }
+
+    #[test]
+    fn branch_switching_isolates_usage_checkpoints_tasks_logs_and_meta() {
+        let db = Db::memory().unwrap();
+        let s = db.create_session("/tmp/proj-branch").unwrap();
+        db.rename_session(s.id, "Original Title").unwrap();
+        db.update_active_seconds(s.id, 45).unwrap();
+
+        db.append_message(s.id, NewMessage::plain(1, Role::User, "first"))
+            .unwrap();
+        db.append_message(
+            s.id,
+            NewMessage {
+                tool_calls: Some(
+                    r#"[{"id":"tc_plan1","name":"track_tasks","args":"{\"action\":\"plan\",\"tasks\":[{\"text\":\"Step 1\",\"status\":\"done\"}]}"}]"#,
+                ),
+                ..NewMessage::plain(1, Role::Assistant, "")
+            },
+        )
+        .unwrap();
+        db.begin_toolcall(
+            "tc_plan1",
+            s.id,
+            1,
+            "track_tasks",
+            r#"{"action":"plan","tasks":[{"text":"Step 1","status":"done"}]}"#,
+        )
+        .unwrap();
+        db.end_toolcall(s.id, "tc_plan1", true, None, None, "ok")
+            .unwrap();
+        db.set_tasks(
+            s.id,
+            &[("Step 1".into(), super::super::tasks::Status::Done)],
+        )
+        .unwrap();
+        db.record_usage_role(
+            s.id,
+            1,
+            1000,
+            200,
+            0,
+            Some(0.01),
+            "p",
+            "m1",
+            "agent",
+            &crate::provider::UsageDetails::default(),
+        )
+        .unwrap();
+        db.record_snapshot(
+            s.id,
+            1,
+            super::super::checkpoints::Snapshot {
+                path: "a.rs".into(),
+                blob: Some("blob_a".into()),
+                mode: Some(0o644),
+            },
+        )
+        .unwrap();
+        db.record_session_file(s.id, "a.rs", Some("blob_a"), Some(0o644), 1)
+            .unwrap();
+
+        // Turn 2 adds more usage, a second file, and a new plan.
+        db.append_message(s.id, NewMessage::plain(2, Role::User, "second"))
+            .unwrap();
+        db.begin_toolcall(
+            "tc_plan2",
+            s.id,
+            2,
+            "track_tasks",
+            r#"{"action":"plan","tasks":[{"text":"Step 1","status":"done"},{"text":"Step 2","status":"doing"}]}"#,
+        )
+        .unwrap();
+        db.end_toolcall(s.id, "tc_plan2", true, None, None, "ok")
+            .unwrap();
+        db.set_tasks(
+            s.id,
+            &[
+                ("Step 1".into(), super::super::tasks::Status::Done),
+                ("Step 2".into(), super::super::tasks::Status::Doing),
+            ],
+        )
+        .unwrap();
+        db.record_usage_role(
+            s.id,
+            2,
+            5000,
+            800,
+            0,
+            Some(0.05),
+            "p",
+            "m1",
+            "agent",
+            &crate::provider::UsageDetails::default(),
+        )
+        .unwrap();
+        db.record_snapshot(
+            s.id,
+            2,
+            super::super::checkpoints::Snapshot {
+                path: "b.rs".into(),
+                blob: Some("blob_b".into()),
+                mode: Some(0o644),
+            },
+        )
+        .unwrap();
+        db.record_session_file(s.id, "b.rs", Some("blob_b"), Some(0o644), 2)
+            .unwrap();
+        db.update_active_seconds(s.id, 120).unwrap();
+
+        let (branch_id, cutoff, restored_tasks) =
+            db.create_safe_branch_and_rewind(s.id, 1).unwrap();
+        assert_eq!(branch_id, "b1");
+        assert_eq!(cutoff, 1);
+        assert_eq!(restored_tasks.len(), 1);
+        assert_eq!(restored_tasks[0].text, "Step 1");
+        db.delete_checkpoints_after(s.id, cutoff).unwrap();
+
+        let prices = crate::settings::Prices::default();
+        // After rewind to turn 1 on `main`, only turn 1 usage & a.rs remain.
+        let main_usage = db.session_usage(s.id, &prices).unwrap();
+        assert_eq!(main_usage.tok_in, 1000);
+        assert_eq!(db.session_files(s.id).unwrap().len(), 1);
+        assert_eq!(db.tasks(s.id).unwrap().len(), 1);
+
+        // Switching to archived branch `b1` restores full turn 1+2 usage, files, and plan!
+        db.activate_branch(s.id, Some("b1")).unwrap();
+        let b1_usage = db.session_usage(s.id, &prices).unwrap();
+        assert_eq!(b1_usage.tok_in, 6000);
+        assert_eq!(db.session_files(s.id).unwrap().len(), 2);
+        assert_eq!(db.tasks(s.id).unwrap().len(), 2);
+
+        // Switching back to `main` restores exact turn 1 usage, files, and plan with zero leakage!
+        db.activate_branch(s.id, Some("main")).unwrap();
+        let back_usage = db.session_usage(s.id, &prices).unwrap();
+        assert_eq!(back_usage.tok_in, 1000);
+        assert_eq!(db.session_files(s.id).unwrap().len(), 1);
+        assert_eq!(db.tasks(s.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rewind_preserves_autonomous_notification_turns_belonging_to_target_user_turn() {
+        let db = Db::memory().unwrap();
+        let s = db.create_session("/tmp/proj-notif-rewind").unwrap();
+        db.append_message(s.id, NewMessage::plain(1, Role::User, "initial prompt"))
+            .unwrap();
+        db.append_message(s.id, NewMessage::plain(1, Role::Assistant, "part 1"))
+            .unwrap();
+        // Legacy transcript where mid-turn notifications bumped turn numbers 2 & 3
+        db.append_message(
+            s.id,
+            NewMessage::context(
+                2,
+                "<system_notification>Sub-agent done</system_notification>",
+                ContextMeta::new(ContextKind::Notification),
+            ),
+        )
+        .unwrap();
+        db.append_message(
+            s.id,
+            NewMessage::plain(2, Role::Assistant, "final answer 1"),
+        )
+        .unwrap();
+        db.append_message(s.id, NewMessage::plain(3, Role::User, "second prompt"))
+            .unwrap();
+        db.append_message(s.id, NewMessage::plain(3, Role::Assistant, "answer 2"))
+            .unwrap();
+
+        let (_branch, cutoff, _) = db.create_safe_branch_and_rewind(s.id, 1).unwrap();
+        assert_eq!(cutoff, 2, "must include turn 2 continuation of user turn 1");
+        let kept = db.history(s.id).unwrap();
+        assert!(kept.iter().any(|m| m.content == "final answer 1"));
+        assert!(!kept.iter().any(|m| m.content == "second prompt"));
     }
 }

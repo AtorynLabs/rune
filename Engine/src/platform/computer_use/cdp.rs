@@ -1016,8 +1016,9 @@ pub fn launch_chrome_with_browser(
         .unwrap_or("about:blank");
     args.push("about:blank".to_string());
 
-    let focus_guard = (!use_headless).then(capture_focus_guard);
-    let before_handles: Option<Vec<String>> = (!use_headless)
+    let screen_locked = !use_headless && super::is_screen_locked();
+    let focus_guard = (!use_headless && !screen_locked).then(capture_focus_guard);
+    let before_handles: Option<Vec<String>> = (!use_headless && !screen_locked)
         .then(|| list_windows().ok())
         .flatten()
         .map(|wins| wins.into_iter().map(|w| w.handle).collect());
@@ -1065,7 +1066,7 @@ pub fn launch_chrome_with_browser(
     // process tree on Linux, spawned PID, or newly appeared browser window) and
     // place it into an empty workspace BEFORE navigating so user focus is restored immediately.
     let data_dir_needle = data_dir.display().to_string();
-    let new_win = if !use_headless {
+    let new_win = if !use_headless && !screen_locked {
         let win_deadline = Instant::now() + Duration::from_millis(6000);
         let mut matched = None;
         while Instant::now() < win_deadline {
@@ -1124,6 +1125,8 @@ pub fn launch_chrome_with_browser(
 
     let mode_note = if use_headless {
         "headless CDP mode".to_string()
+    } else if screen_locked {
+        "background CDP mode while screen is locked (DOM/navigation/actions work; pass `headless: true` if visual screenshots pause under lock screen)".to_string()
     } else if let Some(ref ws_name) = workspace {
         format!(
             "visible full window on {ws_name} + background CDP mode (0% cursor/focus interruption)"
@@ -2294,13 +2297,35 @@ pub fn browser_screenshot(
         .filter(|&(w, h)| w > 0 && h > 0)
         .unwrap_or((0, 0));
 
-    let res = ws.call(
+    let res = match ws.call(
         "Page.captureScreenshot",
         json!({
             "format": "png",
             "fromSurface": true
         }),
-    )?;
+    ) {
+        Ok(r) => r,
+        Err(first_err) => {
+            // While the OS screen is locked or monitor DPMS is asleep, compositors can
+            // pause BeginFrame for visible windows; attempt `fromSurface: false` once
+            // and return an honest diagnostic if still blocked.
+            match ws.call(
+                "Page.captureScreenshot",
+                json!({
+                    "format": "png",
+                    "fromSurface": false
+                }),
+            ) {
+                Ok(r) => r,
+                Err(_) if super::is_screen_locked() => {
+                    return Err(Error::Denied(format!(
+                        "CDP `Page.captureScreenshot` could not obtain a rendered frame while the screen is locked ({first_err}). DOM operations (`browser_navigate`, `browser_snapshot`, `browser_action`, `eval`) still work while locked; relaunch with `headless: true` if visual screenshots are required while the screen is locked."
+                    )));
+                }
+                Err(_) => return Err(first_err),
+            }
+        }
+    };
     let b64 = res["data"]
         .as_str()
         .ok_or_else(|| Error::tool("CDP Page.captureScreenshot returned no image data"))?;

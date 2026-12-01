@@ -6,11 +6,12 @@ Each fixture runs alone, in its own process, with a deadline; its output is
 printed when it fails. The Konsole fixtures drive a real Konsole window over
 DBus on the owner's desktop and are not run here.
 """
-import subprocess, sys, time
+import os, subprocess, sys, time
 from pathlib import Path
 
 # A Windows console's own code page cannot print what the windows draw.
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+os.environ.setdefault("RUNE_NO_UPDATE_CHECK", "1")
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import RuneTerminal

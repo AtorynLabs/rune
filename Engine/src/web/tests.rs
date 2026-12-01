@@ -18,6 +18,7 @@ pub(crate) fn reply(body: Value) -> Response {
         content_type: None,
         location: None,
         set_cookies: Vec::new(),
+        etag: None,
     }
 }
 

@@ -342,6 +342,17 @@ pub fn prepare(
         }
     })?;
     if output.calls.len() != 1 || output.calls[0].0 != "submit_decisions" {
+        if !output.text.trim().is_empty() {
+            crate::session::log::record(
+                rt,
+                st.id,
+                crate::proto::LogLevel::Warn,
+                "classifier",
+                "classifier_invalid_response",
+                "Classifier answered without calling submit_decisions.",
+                Some(serde_json::json!({ "raw": output.text })),
+            );
+        }
         return Err(Error::Classifier(Supervision::undecided(
             "classifier_invalid_response",
             "expected one submit_decisions call",
@@ -367,6 +378,15 @@ pub fn prepare(
             denied.join("; ")
         )
     };
+    let decision_lines: Vec<String> = mapping
+        .iter()
+        .map(
+            |(id, call)| match decisions.get(id).and_then(|d| d.as_ref()) {
+                Some(refusal) => format!("{id} ({call}): DENY — {}", refusal.reason()),
+                None => format!("{id} ({call}): ALLOW"),
+            },
+        )
+        .collect();
     crate::session::log::record(
         rt,
         st.id,
@@ -378,7 +398,8 @@ pub fn prepare(
         "classifier",
         "decided",
         message,
-        None,
+        (!decision_lines.is_empty())
+            .then(|| serde_json::json!({ "text": decision_lines.join("\n") })),
     );
     // `decode` answered every id exactly once, or failed.
     for (id, call) in mapping {

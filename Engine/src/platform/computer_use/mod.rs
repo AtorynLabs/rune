@@ -182,13 +182,22 @@ pub fn capabilities_status() -> CapabilitiesStatus {
     let backend = display_backend();
     let chrome = cdp::find_chrome_binary();
     let port = cdp::active_cdp_port();
-    if cfg!(target_os = "windows") {
+    let mut st = if cfg!(target_os = "windows") {
         windows::status(backend, chrome, port)
     } else if cfg!(target_os = "macos") {
         macos::status(backend, chrome, port)
     } else {
         linux::status(backend, chrome, port)
+    };
+    if is_screen_locked() {
+        st.screenshot = false;
+        st.raw_input = false;
+        st.notes.push(
+            "Screen is currently locked: desktop screenshot and raw input are blocked by the OS security boundary; browser automation via CDP (`launch_chrome` + `browser_*`) still works (pass `headless: true` if screenshots pause while locked)."
+                .into(),
+        );
     }
+    st
 }
 
 /// Compute a smooth cubic Bezier pointer trajectory with human-like arc and ease-in/out.
@@ -808,8 +817,27 @@ pub(crate) fn downscale_png(path: &Path, max_edge: u32) -> Option<(u32, u32)> {
 /// full-desktop captures, and uses background window capture APIs (`import -window`,
 /// `PrintWindow`, `screencapture -l`, or portal/fullscreen crop) before ever
 /// raising a window.
+/// Report whether the active OS session screen locker is engaged.
+pub fn is_screen_locked() -> bool {
+    if cfg!(target_os = "linux") {
+        linux::is_screen_locked()
+    } else if cfg!(target_os = "windows") {
+        windows::is_screen_locked()
+    } else if cfg!(target_os = "macos") {
+        macos::is_screen_locked()
+    } else {
+        false
+    }
+}
+
 pub fn capture_window_png(handle: Option<&str>, out_path: &Path) -> Result<Capture> {
     let backend = require_display()?;
+    if is_screen_locked() {
+        return Err(Error::Denied(
+            "desktop screenshot refused because the screen is currently locked. Unlock the screen, or use `browser_*` / `browser_screenshot` (CDP, or `headless: true` if the compositor pauses visible rendering while locked)."
+                .into(),
+        ));
+    }
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -970,7 +998,7 @@ pub(crate) fn pids_for_launched_process(root_pid: u32, cmdline_needle: Option<&s
 /// Focus `window_handle` before raw foreground input when a handle is given and
 /// it is not already the active window.
 pub fn prepare_foreground_input(window_handle: Option<&str>) -> Result<bool> {
-    if cfg!(target_os = "linux") && linux::is_screen_locked() {
+    if is_screen_locked() {
         return Err(Error::Denied(
             "desktop input refused because the screen is currently locked. Unlock the screen or use `browser_*` (CDP) for background web automation."
                 .into(),

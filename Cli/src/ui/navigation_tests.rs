@@ -92,7 +92,7 @@ fn settings_and_all_overlays_own_navigation_with_and_without_pending_forms() {
             assert_eq!(a.scroll, 0);
             if panel == Panel::Logs {
                 a.on_key(Key::Enter, &mut d);
-                assert_eq!(a.log_open, Some(7));
+                assert!(a.is_log_open(&a.logs[7]));
             }
         }
         for panel in [

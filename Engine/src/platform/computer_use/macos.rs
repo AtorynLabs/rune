@@ -69,6 +69,8 @@ mod ffi {
     extern "C" {
         pub fn CFGetTypeID(cf: *const c_void) -> usize;
         pub fn CFStringGetTypeID() -> usize;
+        pub fn CFBooleanGetTypeID() -> usize;
+        pub fn CFBooleanGetValue(boolean: *const c_void) -> bool;
         pub fn CFArrayGetTypeID() -> usize;
         pub fn CFArrayGetCount(the_array: *const c_void) -> isize;
         pub fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
@@ -97,6 +99,7 @@ mod ffi {
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         pub fn CGPreflightScreenCaptureAccess() -> bool;
+        pub fn CGSessionCopyCurrentDictionary() -> *const c_void;
         pub fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *const c_void;
         pub fn CGEventCreateMouseEvent(
             source: *const c_void,
@@ -319,6 +322,30 @@ mod ffi {
         let val = CFDictionaryGetValue(dict, k);
         CFRelease(k);
         val
+    }
+}
+
+pub fn is_screen_locked() -> bool {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let dict = ffi::CGSessionCopyCurrentDictionary();
+        if dict.is_null() {
+            return false;
+        }
+        let key = ffi::cf_str("CGSSessionScreenIsLocked");
+        let val = ffi::CFDictionaryGetValue(dict, key);
+        let locked = if !val.is_null() && ffi::CFGetTypeID(val) == ffi::CFBooleanGetTypeID() {
+            ffi::CFBooleanGetValue(val)
+        } else {
+            false
+        };
+        ffi::CFRelease(key);
+        ffi::CFRelease(dict);
+        locked
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
     }
 }
 

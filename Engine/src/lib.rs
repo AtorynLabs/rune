@@ -66,6 +66,6 @@ pub mod tools;
 pub mod upgrade;
 pub mod web;
 
-pub use engine::{Config, Engine, VERSION};
+pub use engine::{Config, Engine, CHANNEL, DISPLAY_VERSION, VERSION};
 pub use error::{Error, Result};
 pub use proto::{Command, Event};

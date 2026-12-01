@@ -340,7 +340,7 @@ pub fn run(rt: &Runtime, config: &Configuration, job: Job<'_>) -> Result<Output>
             output,
             cached,
             cost,
-            details.reasoning,
+            &details,
         );
     }
     if job.cancel.load(Ordering::Relaxed) {

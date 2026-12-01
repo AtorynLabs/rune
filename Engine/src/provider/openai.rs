@@ -263,6 +263,7 @@ pub(crate) fn absorb(value: &Value, state: &mut State) -> Result<Vec<Chunk>> {
     if let Some(reason) = value
         .pointer("/choices/0/finish_reason")
         .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
     {
         state.completion = Some(super::Completion::from_native(reason));
     }

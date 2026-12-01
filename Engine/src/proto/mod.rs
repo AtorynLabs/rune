@@ -1301,6 +1301,8 @@ pub enum Event {
         unpriced: u64,
         #[serde(default)]
         unpriced_models: Vec<String>,
+        #[serde(default)]
+        unpriced_model_counts: Vec<(String, u64)>,
     },
 
     /// The provider call was refused or never landed, and is being opened again.
@@ -1612,7 +1614,10 @@ pub struct LogEntry {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<i64>,
-    /// The numbers behind the sentence, when there are any.
+    /// The raw payload behind the sentence, when there is one: a provider's
+    /// error body or usage frame, or the exact text Rune injected. Frontends
+    /// show it verbatim; nothing Rune computed is stored here as if it came
+    /// from the endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<Value>,
 }

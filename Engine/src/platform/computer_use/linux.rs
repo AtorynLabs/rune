@@ -185,6 +185,24 @@ pub fn is_screen_locked() -> bool {
             }
         }
     }
+    // wlroots/Hyprland/Sway (swaylock/hyprlock) and systemd-logind report lock state via LockedHint.
+    let session_id = env_val("XDG_SESSION_ID");
+    if !session_id.trim().is_empty() {
+        if let Ok(out) = run_cmd(
+            "loginctl",
+            &[
+                "show-session",
+                session_id.trim(),
+                "-p",
+                "LockedHint",
+                "--value",
+            ],
+        ) {
+            if out.trim().eq_ignore_ascii_case("yes") {
+                return true;
+            }
+        }
+    }
     false
 }
 

@@ -2149,7 +2149,7 @@ impl App {
             .composition
             .draft
             .as_ref()
-            .filter(|_| !self.composition.promote_pending && check_due)
+            .filter(|_| self.session.is_none() && !self.composition.promote_pending && check_due)
             .cloned()
         {
             self.composition.generation_checked = Some(std::time::Instant::now());
@@ -2277,6 +2277,10 @@ impl App {
             }
             Some("jump_latest") => {
                 self.jump_to_latest();
+                return;
+            }
+            Some("toggle_fast_scroll") => {
+                self.toggle_fast_scroll();
                 return;
             }
             _ => {}
@@ -2447,9 +2451,6 @@ impl App {
             }
             Key::PageUp => self.history_prev(),
             Key::PageDown => self.history_next(),
-            k if super::shortcuts::resolve_global(&k, &cfg) == Some("cycle_mode")
-                && self.panel != Panel::None => {}
-            Key::Tab | Key::ShiftTab if self.panel != Panel::None => {}
             key => self.compose(key, d),
         }
     }
@@ -2512,8 +2513,9 @@ impl App {
             // a list that has to be scrolled back.
             Click::WheelUp | Click::WheelDown => {
                 self.cancel_selection();
+                self.last_wheel_at = Some(std::time::Instant::now());
                 let up = m.kind == Click::WheelUp;
-                let multiplier = m.modifiers.wheel_multiplier();
+                let multiplier = self.effective_wheel_multiplier(m.modifiers);
                 // The modal's list scrolls only if it has somewhere of its own
                 // to go, and — row-scoped, the owner's call after the global
                 // kind locked the chat for the length of a long form — only
@@ -2564,7 +2566,7 @@ impl App {
                 } else if self.panel != Panel::None {
                     panels::wheel(self, up, multiplier, d);
                 } else {
-                    let fast = m.modifiers.ctrl || m.modifiers.alt;
+                    let fast = self.fast_scroll || m.modifiers.ctrl || m.modifiers.alt;
                     self.wheel_scroll_at(up, fast);
                 }
             }
@@ -3703,10 +3705,7 @@ impl App {
             return;
         }
         self.refresh_attachment_model(d);
-        if self.composition.draft.is_some() && !self.sync_composer(d, true) {
-            return;
-        }
-        if let Some(mut draft) = self.composition.draft.clone() {
+        if self.session.is_none() && self.composition.draft.is_some() {
             if self.composition.promote_pending {
                 if self
                     .composition
@@ -3716,28 +3715,58 @@ impl App {
                     self.composition.promote_pending = false;
                     self.composition.promote_started = None;
                 } else {
+                    // User already sent a second message before the first
+                    // promotion ACK returned: queue it cleanly so it ships
+                    // as a steer immediately once the new session attaches.
+                    let composer = self.composer_snapshot();
+                    let media = std::mem::take(&mut self.attached);
+                    if !text.is_empty()
+                        && !text.starts_with('/')
+                        && self.prompt_history.last().map(|s| s.as_str()) != Some(&text)
+                    {
+                        self.prompt_history.push(text.clone());
+                    }
+                    self.history_index = None;
+                    self.history_draft.clear();
+                    self.input.clear();
+                    self.input_editor.reset();
+                    self.cursor = 0;
+                    self.scroll = 0;
+                    self.scroll_anchor = None;
+                    self.glide = None;
+                    self.composition.submits.push_back(super::composer::Submit {
+                        manual_shell,
+                        text,
+                        media,
+                        composer,
+                    });
                     return;
                 }
             }
-            draft.composer = self.composer_snapshot();
-            draft.composer.text = text;
-            self.composition.submitted = Some(draft.composer.clone());
-            self.composition.promote_pending = true;
-            self.composition.promote_started = Some(std::time::Instant::now());
-            self.request(d, Awaiting::Promoted, |id| {
-                if manual_shell {
-                    Command::DraftShellPromote {
-                        id,
-                        draft: Box::new(draft),
+            if !self.sync_composer(d, true) {
+                return;
+            }
+            if let Some(mut draft) = self.composition.draft.clone() {
+                draft.composer = self.composer_snapshot();
+                draft.composer.text = text;
+                self.composition.submitted = Some(draft.composer.clone());
+                self.composition.promote_pending = true;
+                self.composition.promote_started = Some(std::time::Instant::now());
+                self.request(d, Awaiting::Promoted, |id| {
+                    if manual_shell {
+                        Command::DraftShellPromote {
+                            id,
+                            draft: Box::new(draft),
+                        }
+                    } else {
+                        Command::DraftPromote {
+                            id,
+                            draft: Box::new(draft),
+                        }
                     }
-                } else {
-                    Command::DraftPromote {
-                        id,
-                        draft: Box::new(draft),
-                    }
-                }
-            });
-            return;
+                });
+                return;
+            }
         }
         if self.session.is_none() {
             return;
@@ -4160,6 +4189,7 @@ impl App {
             "session" => {
                 let project = self.project.clone();
                 self.show_panel(Panel::None);
+                self.begin_panel_loading("Loading sessions…");
                 self.request(d, Awaiting::Sessions, |id| Command::SessionList {
                     id,
                     project: Some(project),
@@ -6859,14 +6889,28 @@ mod tests {
             "tab in settings must not leak to permission mode"
         );
 
-        // 5. In other panels (Tasks / Help / Undo), Tab must NOT cycle mode
-        app.panel = Panel::Tasks;
-        app.on_key(Key::Tab, &mut d);
-        assert_eq!(
-            app.mode, "ask",
-            "tab in tasks panel must not leak to permission mode"
-        );
+        // 5. Tab is a global shortcut: every panel that does not use Tab for
+        // its own navigation must still switch the permission mode. Settings
+        // is the one exception, and it was covered above.
+        for panel in [
+            Panel::Tasks,
+            Panel::Logs,
+            Panel::Drafts,
+            Panel::Help,
+            Panel::Context,
+            Panel::Shells,
+        ] {
+            app.mode = "ask".into();
+            app.panel = panel;
+            app.on_key(Key::Tab, &mut d);
+            pump(&mut app, &mut d);
+            assert_eq!(
+                app.mode, "auto",
+                "tab in {panel:?} must cycle the permission mode"
+            );
+        }
 
+        app.mode = "ask".into();
         app.panel = Panel::None;
 
         // 6. Clicking composer top border line (Hit::Composer) must NOT cycle mode
@@ -8838,5 +8882,91 @@ mod tests {
             "sibling worker 1 stays open independently"
         );
         d.engine.shutdown();
+    }
+
+    #[test]
+    fn opening_draft_panel_in_active_session_never_hijacks_composer_or_promotes_new_session() {
+        let dir = std::env::temp_dir().join(format!("rune-draft-hijack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut d = test_driver("draft-hijack-guard");
+        let mut app = App::for_test_with(serde_json::json!({
+            "settings": { "provider": "mimo", "model": "mimo-v2.5-pro" }
+        }));
+        app.project = dir.display().to_string();
+        let session = d.open(&app.project).unwrap();
+        app.session = Some(session);
+        app.stored_turn = 14;
+        app.blocks.push(Block::user("existing message"));
+        app.input = "reply for existing session".into();
+        app.cursor = app.input.len();
+
+        // Opening `/draft` (`Ctrl+D`) in an active session must NOT issue DraftOpen
+        // or populate `composition.draft`.
+        app.toggle_drafts(&mut d);
+        assert_eq!(app.panel, Panel::Drafts);
+        assert!(
+            !app.awaiting
+                .values()
+                .any(|w| matches!(w, Awaiting::DraftOpened)),
+            "active session must not fetch project draft into composition"
+        );
+
+        // Even if a stale `DraftOpened` ACK arrives late, it must be ignored.
+        app.awaiting.insert(999, Awaiting::DraftOpened);
+        app.on_ack(
+            999,
+            true,
+            None,
+            Some(serde_json::json!({
+                "draft": {
+                    "project": app.project,
+                    "token": "tok_stale",
+                    "generation": 1,
+                    "composer": { "text": "stale draft text", "mode": "ask" },
+                    "history": []
+                }
+            })),
+        );
+        assert!(app.composition.draft.is_none());
+        assert_eq!(app.input, "reply for existing session");
+
+        // Pressing Enter submits to the active session (`Awaiting::Prompt`), never `Promoted`.
+        app.on_key(Key::Enter, &mut d);
+        assert_eq!(app.session, Some(session));
+        assert!(
+            !app.awaiting
+                .values()
+                .any(|w| matches!(w, Awaiting::Promoted)),
+            "active session submit must never call DraftPromote"
+        );
+        assert!(
+            app.awaiting
+                .values()
+                .any(|w| matches!(w, Awaiting::Prompt { .. })),
+            "active session submit must route via PromptSteer"
+        );
+
+        // Separately, when an unsent draft genuinely promotes to a session, any stale
+        // transcript/stored_turn is wiped so `TurnStart` turn 1 draws cleanly.
+        let mut promoted_app = App::for_test();
+        promoted_app.session = None;
+        promoted_app.stored_turn = 14;
+        promoted_app.blocks.push(Block::user("orphan"));
+        promoted_app.title = Some("Old Title".into());
+        promoted_app.awaiting.insert(1000, Awaiting::Promoted);
+        promoted_app.on_ack(
+            1000,
+            true,
+            None,
+            Some(serde_json::json!({ "session": session + 1, "promotion": "p_tok" })),
+        );
+        assert_eq!(promoted_app.session, Some(session + 1));
+        assert_eq!(promoted_app.stored_turn, 0);
+        assert!(promoted_app.blocks.is_empty());
+        assert!(promoted_app.title.is_none());
+
+        d.engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

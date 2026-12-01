@@ -434,7 +434,8 @@ impl Live {
                 if (dialect == Dialect::OpenAi
                     && value
                         .pointer("/choices/0/finish_reason")
-                        .is_some_and(|v| v.is_string()))
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty()))
                     || (dialect == Dialect::Anthropic && value["type"] == "message_stop")
                 {
                     completed = true;
@@ -456,14 +457,121 @@ impl Live {
             }
             Ok(())
         })();
-        // Capture this before the one-time accounting move below.
+        // Capture accounting facts before `wire.finish()` consumes `wire`.
+        // Measured usage survives cancellation, malformed arguments, empty
+        // answers, and transport failure — and `details.complete` must reflect
+        // whether the attempt actually succeeded, never `true` for a failed
+        // thought-only or cut-off stream.
         let observed_usage = wire.has_usage();
-        // Measured usage survives cancellation, malformed arguments and transport failure.
-        // It is emitted exactly once and never acts as proof of completion.
         let usage = match &mut wire {
             Wire::OpenAi(state) => state.usage.take(),
             Wire::Anthropic(state) => state.usage.take(),
         };
+        let fallback_request_id = match &wire {
+            Wire::OpenAi(state) => state.request_id.clone(),
+            Wire::Anthropic(_) => None,
+        };
+
+        let outcome: Result<(Option<Value>, Vec<Chunk>)> = (|| {
+            result?;
+            // Google compatibility and 9Router are observed to close some committed
+            // OpenAI text streams without forwarding a finish marker. Thought-only
+            // streams or unclosed thought tags are never committed here: a stream
+            // that stalled after thinking before emitting answer text or tool calls
+            // must fail and retry rather than silently ending the turn.
+            if !completed
+                && markerless_commit
+                && meaningful_text
+                && observed_usage
+                && !wire.has_pending_calls()
+                && !wire.has_unclosed_thought()
+            {
+                completed = true;
+            }
+            if !completed {
+                return Err(Error::Provider(
+                    "stream closed prematurely before completion".into(),
+                ));
+            }
+            let (completion, mut native) = match &wire {
+                Wire::OpenAi(state) => (
+                    state.completion.clone(),
+                    Value::Object(state.continuation.clone()),
+                ),
+                Wire::Anthropic(state) => (
+                    state.completion.clone(),
+                    serde_json::json!({"content":state.blocks.values().collect::<Vec<_>>()}),
+                ),
+            };
+            if let Some(end) = &completion {
+                native["completion"] = serde_json::to_value(end)?;
+            }
+            let chunks = wire.finish()?;
+            let has_calls = chunks
+                .iter()
+                .any(|c| matches!(c, Chunk::ToolCall { .. } | Chunk::InvalidToolCall { .. }));
+            // The wire may hold answer text back until the stream closes (the
+            // `<thought>` markup parser buffers a tail to see whether it belongs to
+            // a tag). A guard that read only what was already streamed would call
+            // that a thought-only answer and throw it away.
+            let has_answer = meaningful_text
+                || chunks
+                    .iter()
+                    .any(|c| matches!(c, Chunk::Text(s) if !s.trim().is_empty()));
+            if let Some(ref end) = completion {
+                if matches!(
+                    end.category,
+                    super::FinishCategory::Length | super::FinishCategory::Unknown
+                ) {
+                    let _ = sink(Chunk::Finished(end.clone()));
+                    if req.control.role == Some("title") && has_answer {
+                        // Title generation: visible text was returned, length cutoff is acceptable.
+                    } else if !has_answer && !has_calls {
+                        // Cut off or unknown finish reason with zero answer text
+                        // and zero tool calls (often after thinking only): retry
+                        // rather than ending the turn with nothing to keep
+                        // (owner, 2026-12-01).
+                        return Err(Error::Provider(format!(
+                            "model finished without an answer ({}{})",
+                            if meaningful { "only thinking, " } else { "" },
+                            end.native_reason
+                        )));
+                    } else {
+                        return Err(Error::Incomplete(format!(
+                            "the model stopped before finishing ({})",
+                            end.native_reason
+                        )));
+                    }
+                }
+                if has_calls && matches!(end.category, super::FinishCategory::Refusal) {
+                    return Err(Error::Provider(
+                        "refused response contained uncommitted tool calls".into(),
+                    ));
+                }
+            }
+            let continuation_allowed = completion.as_ref().is_some_and(|c| {
+                c.category == super::FinishCategory::Continuation
+                    && native.as_object().is_some_and(|o| !o.is_empty())
+            });
+            // A stream that completed with no answer text and no tool call is not
+            // an answer, even when it reasoned at length first — and even if a
+            // gateway marked an empty stream as refusal. Genuine refusals carry
+            // refusal text and are preserved (`has_answer == true`).
+            if !has_answer && !has_calls && !continuation_allowed {
+                return Err(Error::Provider(if meaningful {
+                    "model finished without an answer (only thinking)".into()
+                } else {
+                    "model finished without an answer (empty response)".into()
+                }));
+            }
+            let continuation_payload = (!chunks
+                .iter()
+                .any(|chunk| matches!(chunk, Chunk::InvalidToolCall { .. }))
+                && native.as_object().is_some_and(|o| !o.is_empty()))
+            .then_some(native);
+            Ok((continuation_payload, chunks))
+        })();
+
         if let Some(Chunk::Usage {
             input,
             output,
@@ -472,7 +580,7 @@ impl Live {
         }) = usage
         {
             details.started_at_ms = Some(started_at_ms);
-            details.complete = completed && result.is_ok();
+            details.complete = outcome.is_ok();
             let _ = sink(Chunk::Usage {
                 input,
                 output,
@@ -480,98 +588,27 @@ impl Live {
                 details,
             });
         } else {
-            let request_id = match &wire {
-                Wire::OpenAi(state) => state.request_id.clone(),
-                Wire::Anthropic(_) => None,
-            };
             let _ = sink(Chunk::Usage {
                 input: 0,
                 output: 0,
                 cached: 0,
                 details: super::UsageDetails {
                     started_at_ms: Some(started_at_ms),
-                    request_id,
+                    request_id: fallback_request_id,
                     ..Default::default()
                 },
             });
         }
-        result?;
-        // Google compatibility and 9Router are observed to close some committed
-        // OpenAI text streams without forwarding a finish marker. Thought-only
-        // streams or unclosed thought tags are never committed here: a stream
-        // that stalled after thinking before emitting answer text or tool calls
-        // must fail and retry rather than silently ending the turn.
-        if !completed
-            && markerless_commit
-            && meaningful_text
-            && observed_usage
-            && !wire.has_pending_calls()
-            && !wire.has_unclosed_thought()
-        {
-            completed = true;
-        }
-        if !completed {
-            return Err(Error::Provider(
-                "stream closed prematurely before completion".into(),
-            ));
-        }
-        let (completion, mut native) = match &wire {
-            Wire::OpenAi(state) => (
-                state.completion.clone(),
-                Value::Object(state.continuation.clone()),
-            ),
-            Wire::Anthropic(state) => (
-                state.completion.clone(),
-                serde_json::json!({"content":state.blocks.values().collect::<Vec<_>>()}),
-            ),
-        };
-        if let Some(end) = &completion {
-            native["completion"] = serde_json::to_value(end)?;
-        }
-        let chunks = wire.finish()?;
-        let has_calls = chunks
-            .iter()
-            .any(|c| matches!(c, Chunk::ToolCall { .. } | Chunk::InvalidToolCall { .. }));
-        if let Some(ref end) = completion {
-            if matches!(
-                end.category,
-                super::FinishCategory::Length | super::FinishCategory::Unknown
-            ) {
-                let _ = sink(Chunk::Finished(end.clone()));
-                if req.control.role == Some("title") && meaningful {
-                    // Title generation: text was returned, length cutoff is acceptable.
-                } else {
-                    return Err(Error::Incomplete(format!(
-                        "the model stopped before finishing ({})",
-                        end.native_reason
-                    )));
-                }
-            }
-            if has_calls && matches!(end.category, super::FinishCategory::Refusal) {
-                return Err(Error::Provider(
-                    "refused response contained uncommitted tool calls".into(),
-                ));
-            }
-        }
-        if !meaningful
-            && !has_calls
-            && !completion
-                .as_ref()
-                .is_some_and(|c| c.category == super::FinishCategory::Refusal)
-        {
-            return Err(Error::Provider("model returned an empty response".into()));
-        }
-        if !chunks
-            .iter()
-            .any(|chunk| matches!(chunk, Chunk::InvalidToolCall { .. }))
-            && native.as_object().is_some_and(|o| !o.is_empty())
-            && sink(Chunk::Continuation(super::Continuation {
+        let (continuation_payload, chunks) = outcome?;
+        if let Some(native) = continuation_payload {
+            if sink(Chunk::Continuation(super::Continuation {
                 provider: req.settings.provider.clone(),
                 model: req.settings.model.clone(),
                 data: native,
             })) == Flow::Stop
-        {
-            return Err(Error::Cancelled);
+            {
+                return Err(Error::Cancelled);
+            }
         }
         for chunk in chunks {
             if req.control.cancelled() || sink(chunk) == Flow::Stop {
@@ -2032,5 +2069,221 @@ mod tests {
             retries.iter().any(|r| r.contains("Stream stalled")),
             "idle stall must retry: {retries:?}"
         );
+    }
+
+    /// A stream that closes with a proper finish marker after thinking but
+    /// before writing any answer is the same abnormal end as one that drops:
+    /// the turn must repeat it, not stop with a thought and no answer
+    /// (owner, 2026-12-01).
+    #[test]
+    fn a_finished_thought_only_stream_is_retried_instead_of_ending_the_turn() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for n in 0..2 {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut data = Vec::new();
+                let mut byte = [0u8; 1];
+                while !data.ends_with(b"\r\n\r\n") {
+                    socket.read_exact(&mut byte).unwrap();
+                    data.push(byte[0]);
+                }
+                let headers = String::from_utf8_lossy(&data);
+                let len: usize = headers
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse().unwrap())
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0; len];
+                if len > 0 {
+                    socket.read_exact(&mut body).unwrap();
+                }
+                let answer = if n == 0 {
+                    "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thought only\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3}}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n"
+                } else {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                };
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                )
+                .unwrap();
+            }
+        });
+
+        let mut cfg = preset("9router").unwrap().build("");
+        cfg.name = "9router".into();
+        cfg.secret = None;
+        cfg.base_url = format!("http://{address}/v1");
+        cfg.models = vec![ModelInfo::named("ag/gemini-test", true)];
+        let mut settings = Settings::empty();
+        settings.providers.list = vec![cfg.clone()];
+        settings.config.store(
+            crate::settings::configuration::Configuration::from_values(serde_json::json!({
+                "retry": { "max_attempts": 2, "initial_delay": "1ms", "max_delay": "2ms" }
+            }))
+            .unwrap(),
+        );
+        let live = Live::new(Arc::new(Mutex::new(settings)));
+        let mut ms = ModelSettings::for_provider(&cfg);
+        ms.model = "ag/gemini-test".into();
+        let req = Request {
+            control: Default::default(),
+            system: String::new(),
+            messages: vec![Message::user("hi")],
+            tools: Vec::new(),
+            settings: ms,
+        };
+        let mut retries = Vec::new();
+        let mut answer = String::new();
+        live.stream(&req, &mut |chunk| {
+            match chunk {
+                Chunk::Retrying { reason, .. } => retries.push(reason),
+                Chunk::Reset => answer.clear(),
+                Chunk::Text(s) => answer.push_str(&s),
+                _ => {}
+            }
+            Flow::Continue
+        })
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(answer, "recovered");
+        assert!(
+            retries.iter().any(|r| r == "Empty answer"),
+            "a finished thought-only stream must retry as an empty answer: {retries:?}"
+        );
+    }
+
+    #[test]
+    fn abnormal_thought_only_finishes_retry_across_stop_length_unknown_empty_refusal_and_empty_reason(
+    ) {
+        use std::io::{Read, Write};
+        // Every thought-only abnormal end must retry and succeed on the next
+        // attempt, while keeping `details.complete == false` for the failed
+        // attempts and `true` only on the recovered answer.
+        for (label, first_stream) in [
+            (
+                "length_after_thinking",
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"deep thought\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":8}}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":8}}\n\ndata: [DONE]\n\n",
+            ),
+            (
+                "unknown_reason_after_thinking",
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"deep thought\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":8}}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"MALFORMED_FUNCTION_CALL\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":8}}\n\ndata: [DONE]\n\n",
+            ),
+            (
+                "empty_content_filter_after_thinking",
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"deep thought\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":8}}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":8}}\n\ndata: [DONE]\n\n",
+            ),
+            (
+                "inline_think_tag_only",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"<think>only thought</think>\\n\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n",
+            ),
+            (
+                "blank_finish_reason_then_drop",
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking...\"},\"finish_reason\":\"\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n",
+            ),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let first = first_stream.to_string();
+            let server = std::thread::spawn(move || {
+                for n in 0..2 {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut data = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !data.ends_with(b"\r\n\r\n") {
+                        socket.read_exact(&mut byte).unwrap();
+                        data.push(byte[0]);
+                    }
+                    let headers = String::from_utf8_lossy(&data);
+                    let len: usize = headers
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse().unwrap())
+                        })
+                        .unwrap_or(0);
+                    let mut body = vec![0; len];
+                    if len > 0 {
+                        socket.read_exact(&mut body).unwrap();
+                    }
+                    let answer = if n == 0 {
+                        first.as_str()
+                    } else {
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n"
+                    };
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                        answer.len()
+                    )
+                    .unwrap();
+                }
+            });
+
+            let mut cfg = preset("9router").unwrap().build("");
+            cfg.name = "9router".into();
+            cfg.secret = None;
+            cfg.base_url = format!("http://{address}/v1");
+            cfg.models = vec![ModelInfo::named("ag/gemini-test", true)];
+            let mut settings = Settings::empty();
+            settings.providers.list = vec![cfg.clone()];
+            settings.config.store(
+                crate::settings::configuration::Configuration::from_values(serde_json::json!({
+                    "retry": { "max_attempts": 2, "initial_delay": "1ms", "max_delay": "2ms" }
+                }))
+                .unwrap(),
+            );
+            let live = Live::new(Arc::new(Mutex::new(settings)));
+            let mut ms = ModelSettings::for_provider(&cfg);
+            ms.model = "ag/gemini-test".into();
+            let req = Request {
+                control: Default::default(),
+                system: String::new(),
+                messages: vec![Message::user("hi")],
+                tools: Vec::new(),
+                settings: ms,
+            };
+            let mut retries = Vec::new();
+            let mut seen_totals = Vec::new();
+            let mut usage_completes = Vec::new();
+            let mut answer = String::new();
+            live.stream(&req, &mut |chunk| {
+                match chunk {
+                    Chunk::Retrying { reason, total, .. } => {
+                        if seen_totals.last().copied() != Some(total) {
+                            seen_totals.push(total);
+                            retries.push(reason);
+                        }
+                    }
+                    Chunk::Reset => answer.clear(),
+                    Chunk::Text(s) => answer.push_str(&s),
+                    Chunk::Usage { details, .. } => usage_completes.push(details.complete),
+                    _ => {}
+                }
+                Flow::Continue
+            })
+            .unwrap_or_else(|e| panic!("{label}: failed instead of retrying: {e}"));
+            server.join().unwrap();
+            assert_eq!(answer, "recovered", "{label}");
+            assert_eq!(retries.len(), 1, "{label}: {retries:?}");
+            assert_eq!(
+                usage_completes,
+                vec![false, true],
+                "{label}: failed attempt must not mark usage.complete=true"
+            );
+        }
     }
 }

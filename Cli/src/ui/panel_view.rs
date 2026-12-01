@@ -203,8 +203,11 @@ impl PanelView {
         self.drawn_viewport = viewport;
         self.scroll = max.saturating_sub(top);
         // Logs still follow their newest row when at the end. A deliberately
-        // positioned reader keeps a semantic place through width changes.
-        self.anchor = if top == max && !doc.from_top && !self.reveal {
+        // positioned reader keeps a semantic place through width changes. The
+        // end is the end on a reveal frame too: pressing End/Enter on the
+        // newest row must leave the reader following it, not anchor the row
+        // that happened to be on top when the key was pressed.
+        self.anchor = if top == max && !doc.from_top {
             None
         } else {
             doc.anchor(top, width)

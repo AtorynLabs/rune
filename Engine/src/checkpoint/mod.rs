@@ -371,6 +371,11 @@ impl Checkpoints {
         Ok(restored)
     }
 
+    pub fn clear_tallies(&self, session: i64) {
+        let mut tallies = panic::lock(&self.tallies);
+        tallies.retain(|(s, _), _| *s != session);
+    }
+
     /// What [`Checkpoints::redo_file`] would change: the file as it is now
     /// against the file as the last undo found it.
     pub fn redo_diff(&self, session: i64, path: &str, jail: &Jail) -> Result<FileDiff> {

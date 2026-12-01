@@ -34,6 +34,8 @@ use crate::store::Db;
 use crate::tools::Registry;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const CHANNEL: &str = "preview";
+pub const DISPLAY_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " Preview");
 
 pub struct Config {
     /// Where sessions, permissions and checkpoint manifests live. Its
@@ -817,13 +819,18 @@ impl Engine {
                             "compact_skipped",
                             "Nothing to compact: no older complete part of the history can be summarised safely.",
                         ),
-                        Err(e) => log::warn(
-                            &rt,
-                            session,
-                            "compact",
-                            "compact_failed",
-                            format!("Could not compact history: {e}"),
-                        ),
+                        Err(e) => {
+                            let raw = e.raw_log_payload();
+                            log::record(
+                                &rt,
+                                session,
+                                crate::proto::LogLevel::Warn,
+                                "compact",
+                                "compact_failed",
+                                format!("Could not compact history: {e}"),
+                                (!raw.trim().is_empty()).then(|| json!({ "raw": raw })),
+                            );
+                        }
                     }
                 });
                 self.running.insert(session, handle);
@@ -967,7 +974,14 @@ impl Engine {
                 self.announce_session(&s);
                 let classifier_status =
                     crate::perm::classifier::session_status(&self.rt, &s.state).ok();
-                let file_changes = s.state.files.refresh(&self.rt, &s.state)?;
+                if switched_branch {
+                    s.state.checkpoints.clear_tallies(session);
+                }
+                let file_changes = if switched_branch {
+                    s.state.files.force_refresh(&self.rt, &s.state)?
+                } else {
+                    s.state.files.refresh(&self.rt, &s.state)?
+                };
                 let settings =
                     crate::settings::manage::describe(&self.settings, &s.state.settings(), true);
                 Ok(Some(json!({
@@ -1014,7 +1028,7 @@ impl Engine {
                 let _busy = s.state.begin_guarded().ok_or_else(|| {
                     Error::invalid("Wait for the active turn to stop before rewinding")
                 })?;
-                let branch_id = {
+                let (branch_id, cutoff_turn, restored_tasks) = {
                     let db = panic::lock(&self.rt.db);
                     db.create_safe_branch_and_rewind(session, turn)?
                 };
@@ -1027,19 +1041,32 @@ impl Engine {
                 };
                 let restored_files = {
                     let jail = s.state.jail();
-                    s.state
-                        .checkpoints
-                        .rewind_to_turn(session, turn, &jail, &s.state.memory)?
+                    s.state.checkpoints.rewind_to_turn(
+                        session,
+                        cutoff_turn,
+                        &jail,
+                        &s.state.memory,
+                    )?
                 };
-                let file_changes = s.state.files.refresh(&self.rt, &s.state)?;
+                crate::session::log::info(
+                    &self.rt,
+                    session,
+                    "rewind",
+                    "rewound",
+                    format!(
+                        "Rewound session to turn {turn} (archived branch {branch_id}, restored {} file(s)).",
+                        restored_files.len()
+                    ),
+                );
                 let _ = self.rt.events.send(Event::SessionRewound {
                     session,
                     turn,
                     branch_id: branch_id.clone(),
                 });
+                let file_changes = s.state.files.force_refresh(&self.rt, &s.state)?;
                 let _ = self.rt.events.send(Event::Tasks {
                     session,
-                    tasks: Vec::new(),
+                    tasks: restored_tasks,
                 });
                 Ok(Some(json!({
                     "session": session,
@@ -1293,7 +1320,21 @@ impl Engine {
                 // or open access for what the agent is doing right now.
                 let mode = Mode::parse(&mode)
                     .ok_or_else(|| Error::invalid("mode must be ask, auto or full"))?;
+                let prev_mode = s.state.mode();
                 s.state.set_mode(mode)?;
+                if prev_mode != mode {
+                    crate::session::log::info(
+                        &self.rt,
+                        session,
+                        "mode",
+                        "mode_changed",
+                        format!(
+                            "Permission mode changed: {} -> {}.",
+                            prev_mode.as_str(),
+                            mode.as_str()
+                        ),
+                    );
+                }
                 {
                     let db = panic::lock(&self.rt.db);
                     let mut composer = db.jsonl.composer(session)?.unwrap_or_else(|| {
@@ -1878,17 +1919,37 @@ impl Engine {
         if let (Some(session), Some(st)) = (session, st.as_ref()) {
             // Publish durable settings and revisioned composer together before
             // fanout; the next API boundary reads this same authoritative state.
-            let db = panic::lock(&self.rt.db);
-            db.set_settings_json(session, &serde_json::to_string(&current)?)?;
-            let mut composer = db.jsonl.composer(session)?.unwrap_or_default();
-            composer.settings = current.clone();
-            composer.preference_changed = true;
-            composer.revision = composer
-                .revision
-                .checked_add(1)
-                .ok_or_else(|| Error::Internal("Composer revision exhausted".into()))?;
-            db.jsonl.write_composer(session, &composer)?;
+            let composer = {
+                let db = panic::lock(&self.rt.db);
+                db.set_settings_json(session, &serde_json::to_string(&current)?)?;
+                let mut composer = db.jsonl.composer(session)?.unwrap_or_default();
+                composer.settings = current.clone();
+                composer.preference_changed = true;
+                composer.revision = composer
+                    .revision
+                    .checked_add(1)
+                    .ok_or_else(|| Error::Internal("Composer revision exhausted".into()))?;
+                db.jsonl.write_composer(session, &composer)?;
+                composer
+            };
             st.state.set_settings(current.clone());
+            if previous.provider != current.provider
+                || previous.model != current.model
+                || previous.thinking != current.thinking
+                || previous.effort != current.effort
+            {
+                let eff = current.effort.as_deref().unwrap_or("off");
+                crate::session::log::info(
+                    &self.rt,
+                    session,
+                    "settings",
+                    "settings_changed",
+                    format!(
+                        "Session model settings: {}:{} (thinking={}, effort={eff}).",
+                        current.provider, current.model, current.thinking
+                    ),
+                );
+            }
             self.emit(Event::Composer {
                 session,
                 request: 0,
@@ -2903,6 +2964,39 @@ impl crate::session::background::SessionWakeNotifier for EngineNotifier {
         };
         if state.background.is_stopped() {
             return;
+        }
+        if !text.starts_with("<system_notification>\nSub-agent ") {
+            let summary = text
+                .strip_prefix("<system_notification>")
+                .and_then(|rest| rest.split("</system_notification>").next())
+                .unwrap_or_else(|| text.lines().next().unwrap_or(""))
+                .trim();
+            let is_warn = summary.contains("Failed")
+                || summary.contains("Lost;")
+                || summary.contains("Waiting;");
+            crate::session::log::record(
+                &self.rt,
+                state.id,
+                if is_warn {
+                    crate::proto::LogLevel::Warn
+                } else {
+                    crate::proto::LogLevel::Info
+                },
+                "background",
+                if summary.contains("Lost;") {
+                    "task_lost"
+                } else if summary.contains("Waiting;") {
+                    "task_waiting"
+                } else {
+                    "task_ended"
+                },
+                if summary.is_empty() {
+                    "Background task notification raised.".to_string()
+                } else {
+                    summary.to_string()
+                },
+                Some(json!({ "text": text })),
+            );
         }
         let admitted = state.admit(|| {
             Ok(crate::session::Queued {

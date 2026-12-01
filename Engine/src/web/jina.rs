@@ -128,6 +128,7 @@ mod tests {
             content_type: None,
             location: None,
             set_cookies: Vec::new(),
+            etag: None,
         };
         let p = page(&text).unwrap();
         assert_eq!(p.title.as_deref(), Some("Example"));

@@ -35,6 +35,11 @@ pub fn publish(rt: &Runtime, session: i64) {
             priced: usage.priced_calls,
             unpriced: usage.unpriced_calls,
             unpriced_models: usage.unpriced_models,
+            unpriced_model_counts: usage
+                .unpriced_model_counts
+                .into_iter()
+                .map(|m| (m.model, m.requests))
+                .collect(),
         });
     }
 }

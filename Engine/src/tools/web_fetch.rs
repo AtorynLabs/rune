@@ -88,7 +88,33 @@ impl Tool for WebFetch {
             web::choose(&settings, Service::Fetch)
         };
         match choice {
-            Choice::Builtin => Ok(self.outcome(self.fetch(url, ctx.cancel)?, None)),
+            Choice::Builtin => {
+                let started = Instant::now();
+                let res = self.fetch(url, ctx.cancel);
+                let ms = started.elapsed().as_millis() as u64;
+                match &res {
+                    Ok(content) => (ctx.log)(
+                        LogLevel::Info,
+                        "fetch",
+                        format!(
+                            "builtin · {url} · {} characters · {ms} ms",
+                            content.chars().count()
+                        ),
+                        None,
+                    ),
+                    Err(Error::Cancelled) => {}
+                    Err(e) => {
+                        let raw = e.raw_log_payload();
+                        (ctx.log)(
+                            LogLevel::Error,
+                            "fetch_failed",
+                            format!("builtin · {url} · {e}"),
+                            (!raw.trim().is_empty()).then(|| json!({ "raw": raw })),
+                        );
+                    }
+                }
+                Ok(self.outcome(res?, None))
+            }
             Choice::Ready(route) => {
                 let content = self.through(&route, url, ctx.cancel, ctx.log)?;
                 Ok(self.outcome(content, Some(&route.name)))
@@ -149,7 +175,7 @@ impl WebFetch {
                     LogLevel::Warn,
                     "fetch_retry",
                     format!(
-                        "{} · {} · retry {}/{} in {}s{}",
+                        "{} · {} · {url} · retry {}/{} in {}s{}",
                         route.name,
                         w.reason,
                         w.attempt,
@@ -157,7 +183,7 @@ impl WebFetch {
                         w.wait.as_secs(),
                         if w.rotated { " with the next key" } else { "" }
                     ),
-                    detail(json!({ "attempt": w.attempt, "reason": w.reason, "raw": w.raw_error })),
+                    detail(json!({ "raw": w.raw_error })),
                 );
             }
             crate::retry::Go::On
@@ -186,19 +212,23 @@ impl WebFetch {
                 LogLevel::Info,
                 "fetch",
                 format!(
-                    "{} · {} characters · {ms} ms",
+                    "{} · {} characters · {ms} ms · {url} ({})",
                     route.name,
-                    page.text.chars().count()
+                    page.text.chars().count(),
+                    route.adapter.id
                 ),
                 detail(json!({ "characters": page.text.chars().count(), "ms": ms })),
             ),
             Err(Error::Cancelled) => {}
-            Err(e) => log(
-                LogLevel::Error,
-                "fetch_failed",
-                format!("{} · {e}", route.name),
-                detail(json!({ "error": e.code(), "ms": ms, "raw": e.raw_log_payload() })),
-            ),
+            Err(e) => {
+                let raw = e.raw_log_payload();
+                log(
+                    LogLevel::Error,
+                    "fetch_failed",
+                    format!("{} · {url} · {e}", route.name),
+                    detail(json!({ "raw": raw })),
+                );
+            }
         }
         let page = result?;
         // The service's own reading is used as it is; only a page it handed
@@ -1490,6 +1520,7 @@ mod tests {
                 content_type: Some("text/html".into()),
                 location: location.map(String::from),
                 set_cookies: set.iter().map(|s| s.to_string()).collect(),
+                etag: None,
             })
         }
     }
@@ -1536,6 +1567,7 @@ mod tests {
                 content_type: None,
                 location: Some(if url.ends_with("/a") { "/b" } else { "/a" }.into()),
                 set_cookies: Vec::new(),
+                etag: None,
             })
         };
         let said = follow("https://loop.test/a".into(), &[], &mut bounce)
@@ -1556,6 +1588,7 @@ mod tests {
                 content_type: None,
                 location: Some("http://127.0.0.1/admin".into()),
                 set_cookies: vec!["a=1".into()],
+                etag: None,
             })
         };
         assert!(follow("https://public.test/".into(), &[], &mut inward)

@@ -542,6 +542,9 @@ impl App {
     /// History updates never replace another frontend's local draft, except a
     /// consumed generation, which prevents pre-commit state from resurrecting.
     pub fn take_draft(&mut self, mut draft: Draft, settings: Option<serde_json::Value>) {
+        if self.session.is_some() {
+            return;
+        }
         if self
             .composition
             .draft

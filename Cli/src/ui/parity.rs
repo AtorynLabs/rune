@@ -481,6 +481,7 @@ fn stream() -> Vec<Event> {
             priced: 2,
             unpriced: 0,
             unpriced_models: Vec::new(),
+            unpriced_model_counts: Vec::new(),
         },
         Event::Usage {
             session: s,
@@ -496,6 +497,7 @@ fn stream() -> Vec<Event> {
             priced: 3,
             unpriced: 0,
             unpriced_models: Vec::new(),
+            unpriced_model_counts: Vec::new(),
         },
         Event::Tasks {
             session: s,

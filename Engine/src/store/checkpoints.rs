@@ -167,11 +167,156 @@ impl Db {
             params![session, turn],
         )?;
         self.conn().execute(
-            "UPDATE session_files SET last_turn = ?2 WHERE session_id = ?1 AND last_turn > ?2",
+            "UPDATE session_files SET last_turn = ?2, redo_blob = NULL, redo_mode = NULL, redo_at = NULL \
+             WHERE session_id = ?1 AND last_turn > ?2",
             params![session, turn],
+        )?;
+        self.conn().execute(
+            "UPDATE session_files SET redo_blob = NULL, redo_mode = NULL, redo_at = NULL \
+             WHERE session_id = ?1",
+            params![session],
         )?;
         Ok(())
     }
+
+    /// Export all `checkpoints` and `session_files` rows for `session` so
+    /// switching between branches preserves per-branch FILE CHANGE & undo state.
+    pub fn export_branch_checkpoints(&self, session: i64) -> Result<BranchCheckpointsSnapshot> {
+        let mut checkpoints = Vec::new();
+        {
+            let mut st = self.conn().prepare(
+                "SELECT turn, created_at, manifest FROM checkpoints \
+                 WHERE session_id = ?1 ORDER BY turn ASC",
+            )?;
+            let rows = st.query_map(params![session], |r| {
+                Ok(BranchCheckpointRow {
+                    turn: r.get(0)?,
+                    created_at: r.get(1)?,
+                    manifest: r.get(2)?,
+                })
+            })?;
+            for row in rows {
+                checkpoints.push(row?);
+            }
+        }
+        let mut session_files = Vec::new();
+        {
+            let mut st = self.conn().prepare(
+                "SELECT path, first_blob, first_mode, first_turn, last_turn, added, removed, change, last_at, redo_blob, redo_mode, redo_at \
+                 FROM session_files WHERE session_id = ?1 ORDER BY first_turn, rowid",
+            )?;
+            let rows = st.query_map(params![session], |r| {
+                Ok(BranchSessionFileRow {
+                    path: r.get(0)?,
+                    first_blob: r.get(1)?,
+                    first_mode: r.get::<_, Option<i64>>(2)?.map(|m| m as u32),
+                    first_turn: r.get(3)?,
+                    last_turn: r.get(4)?,
+                    added: r.get::<_, i64>(5)?.max(0) as u64,
+                    removed: r.get::<_, i64>(6)?.max(0) as u64,
+                    change: r.get(7)?,
+                    last_at: r.get(8)?,
+                    redo_blob: r.get(9)?,
+                    redo_mode: r.get::<_, Option<i64>>(10)?.map(|m| m as u32),
+                    redo_at: r.get(11)?,
+                })
+            })?;
+            for row in rows {
+                session_files.push(row?);
+            }
+        }
+        Ok(BranchCheckpointsSnapshot {
+            checkpoints,
+            session_files,
+        })
+    }
+
+    /// Replace all `checkpoints` and `session_files` rows for `session` from a
+    /// saved branch snapshot.
+    pub fn replace_branch_checkpoints(
+        &self,
+        session: i64,
+        snap: &BranchCheckpointsSnapshot,
+    ) -> Result<()> {
+        crate::store::while_busy(|| {
+            self.conn().execute(
+                "DELETE FROM checkpoints WHERE session_id = ?1",
+                params![session],
+            )?;
+            self.conn().execute(
+                "DELETE FROM session_files WHERE session_id = ?1",
+                params![session],
+            )?;
+            let mut cp_st = self.conn().prepare_cached(
+                "INSERT INTO checkpoints (session_id, turn, created_at, manifest) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for cp in &snap.checkpoints {
+                cp_st.execute(params![session, cp.turn, cp.created_at, cp.manifest])?;
+            }
+            let mut sf_st = self.conn().prepare_cached(
+                "INSERT INTO session_files (session_id, path, first_blob, first_mode, first_turn, last_turn, added, removed, change, last_at, redo_blob, redo_mode, redo_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            )?;
+            for sf in &snap.session_files {
+                sf_st.execute(params![
+                    session,
+                    sf.path,
+                    sf.first_blob,
+                    sf.first_mode.map(|m| m as i64),
+                    sf.first_turn,
+                    sf.last_turn,
+                    sf.added as i64,
+                    sf.removed as i64,
+                    sf.change,
+                    sf.last_at,
+                    sf.redo_blob,
+                    sf.redo_mode.map(|m| m as i64),
+                    sf.redo_at,
+                ])?;
+            }
+            Ok(())
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BranchCheckpointRow {
+    pub turn: i64,
+    pub created_at: i64,
+    pub manifest: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BranchSessionFileRow {
+    pub path: String,
+    #[serde(default)]
+    pub first_blob: Option<String>,
+    #[serde(default)]
+    pub first_mode: Option<u32>,
+    pub first_turn: i64,
+    pub last_turn: i64,
+    #[serde(default)]
+    pub added: u64,
+    #[serde(default)]
+    pub removed: u64,
+    #[serde(default)]
+    pub change: String,
+    #[serde(default)]
+    pub last_at: Option<i64>,
+    #[serde(default)]
+    pub redo_blob: Option<String>,
+    #[serde(default)]
+    pub redo_mode: Option<u32>,
+    #[serde(default)]
+    pub redo_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BranchCheckpointsSnapshot {
+    #[serde(default)]
+    pub checkpoints: Vec<BranchCheckpointRow>,
+    #[serde(default)]
+    pub session_files: Vec<BranchSessionFileRow>,
 }
 
 /// One file a session has touched, with the state it had **before the session
@@ -448,6 +593,48 @@ impl Db {
         let rows = st.query_map(params![project], |r| r.get::<_, String>(0))?;
         for blob in rows {
             out.insert(blob?);
+        }
+        drop(st);
+        // Protect blobs still referenced by saved rewind branches of this project's sessions.
+        let mut sid_st = self
+            .conn()
+            .prepare("SELECT id FROM sessions WHERE project = ?1")?;
+        let sids: Vec<i64> = sid_st
+            .query_map(params![project], |r| r.get(0))?
+            .flatten()
+            .collect();
+        for sid in sids {
+            let bdir = self.jsonl.branches_dir(sid);
+            if let Ok(entries) = std::fs::read_dir(bdir) {
+                for entry in entries.flatten() {
+                    let cp_path = entry.path().join("checkpoints.json");
+                    if let Ok(bytes) = std::fs::read(cp_path) {
+                        if let Ok(snap) =
+                            serde_json::from_slice::<BranchCheckpointsSnapshot>(&bytes)
+                        {
+                            for cp in snap.checkpoints {
+                                if let Ok(files) =
+                                    serde_json::from_str::<Vec<Snapshot>>(&cp.manifest)
+                                {
+                                    for f in files {
+                                        if let Some(b) = f.blob {
+                                            out.insert(b);
+                                        }
+                                    }
+                                }
+                            }
+                            for sf in snap.session_files {
+                                if let Some(b) = sf.first_blob {
+                                    out.insert(b);
+                                }
+                                if let Some(b) = sf.redo_blob {
+                                    out.insert(b);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         Ok(out)
     }

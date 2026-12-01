@@ -48,6 +48,7 @@ pub fn open(app: &mut App, d: &mut Driver) {
         return;
     };
     app.show_panel(Panel::Rewind);
+    app.begin_panel_loading("Loading rewind history…");
     app.panel_row = 0;
     app.rewind_armed = None;
     app.rewind_turns.clear();

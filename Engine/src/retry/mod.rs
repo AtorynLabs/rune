@@ -276,6 +276,8 @@ pub fn reason_for(e: &Error) -> String {
         Error::Provider(msg) | Error::ProviderStream { message: msg, .. } => {
             if msg.contains("closed prematurely") || msg.contains("ended badly") {
                 "Abnormal end stream".into()
+            } else if msg.contains("without an answer") {
+                "Empty answer".into()
             } else {
                 "Provider error".into()
             }
@@ -595,6 +597,15 @@ mod tests {
             message: "no".into(),
             raw_body: None,
         }
+    }
+
+    /// A model that stopped after its thinking is retried, and the wait says
+    /// what it was waiting for instead of the generic "Provider error"
+    /// (owner, 2026-12-01).
+    #[test]
+    fn a_thought_only_answer_names_itself_in_the_retry_line() {
+        let e = Error::Provider("model finished without an answer (only thinking)".into());
+        assert_eq!(reason_for(&e), "Empty answer");
     }
 
     #[test]

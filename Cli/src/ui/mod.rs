@@ -106,6 +106,10 @@ pub(crate) enum Msg {
     ),
     /// The worker could neither reach a host nor start one.
     ReconnectFailed(i64, String),
+    /// Latest available release label from `api.atoryn.com/Studio/version.json`,
+    /// or `None` when up to date or unavailable.
+    #[cfg_attr(test, allow(dead_code))]
+    LatestRelease(Option<String>),
 }
 
 /// Which overlay is open, if any.
@@ -137,10 +141,33 @@ pub enum Panel {
 /// How many lines of a session's log the panel holds — the newest ones.
 const LOG_LINES: usize = 2000;
 
+/// Stable identity of one `/logs` row so multiple rows stay open across
+/// live appends, buffer trimming, and `/logs all|warn|error` filter changes.
+pub type LogEntryKey = (i64, String, String, String);
+
 /// What an outstanding request was for, so its answer can be put somewhere.
 ///
 /// The screen never blocks on the engine, so every question it asks is a row in
 /// this table until the matching ack arrives.
+/// Smooth, anti-glitch loading transition shown centered in the content area
+/// during session/branch switches, rewind reloads, reconnects, and slow async panels.
+#[derive(Debug, Clone)]
+pub struct Transition {
+    pub label: String,
+    pub started: Instant,
+    pub show_after: Duration,
+    pub min_until: Option<Instant>,
+    pub ready_view: Option<Value>,
+    pub done: bool,
+    pub is_panel: bool,
+}
+
+impl Transition {
+    pub fn visible_at(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started) >= self.show_after
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub enum Awaiting {
     /// Settings, in the shape the panel draws, read when the preference
@@ -508,6 +535,8 @@ pub struct App {
     pub unpriced_calls: u64,
     /// Distinct `provider:model` names that still lack pricing in this session.
     pub unpriced_models: Vec<String>,
+    /// Distinct `provider:model` pairs paired with their unpriced request count.
+    pub unpriced_model_counts: Vec<(String, u64)>,
     /// Requests with a price, from the engine's [`Event::Spend`].
     pub priced_calls: u64,
     /// The model's request now streaming, counted in this window: one more
@@ -576,10 +605,24 @@ pub struct App {
     /// notch jumps: on Konsole a glide was 445 ms of stutter after the hand
     /// stopped. Until the terminal has answered, as before it was asked.
     pub terminal_keeps_up: bool,
+    /// When enabled (`Ctrl+F`), plain mouse wheel scrolling moves `FAST_WHEEL`×
+    /// faster without needing `Ctrl` or `Alt` held (works on terminals that
+    /// capture `Ctrl+Scroll` for font zoom).
+    pub fast_scroll: bool,
+    /// Timestamp of the latest mouse wheel notch, used to prioritize scroll
+    /// repaints over non-critical ticks on software-rendered terminals.
+    pub last_wheel_at: Option<Instant>,
+    /// Cached sidebar render to avoid rebuilding stats/plan/files on every scroll frame.
+    sidebar_cache: Option<(u64, draw::SidebarSnapshot)>,
+    /// Active loading transition overlay for session/branch switches, rewind
+    /// reloads, host reconnects, and slow async panels.
+    pub transition: Option<Transition>,
+    /// Newer release label reported by `api.atoryn.com/Studio/version.json`, if any.
+    pub available_update: Option<String>,
     /// The least severe line the panel shows (`/logs warn`, `/logs error`).
     pub log_floor: runeengine::proto::LogLevel,
-    /// The line whose detail is open in the panel.
-    pub log_open: Option<usize>,
+    /// Entries whose detail view is open in `/logs` (supports multiple open).
+    pub log_open: std::collections::HashSet<LogEntryKey>,
     pub session_picker: Option<picker::SessionPicker>,
     pub pending_session_switch: Option<(i64, Option<String>)>,
     pub active_branch: String,
@@ -1000,6 +1043,13 @@ pub fn run(
             Ok(m) => m,
             Err(_) => break,
         };
+        let is_wheel_burst = matches!(
+            &msg,
+            Msg::Key(Key::Mouse(input::Mouse {
+                kind: input::Click::WheelUp | input::Click::WheelDown,
+                ..
+            }))
+        );
         let mut repaint = match msg {
             Msg::Key(Key::Terminal(report)) => {
                 screen.heard(report);
@@ -1061,13 +1111,26 @@ pub fn run(
                 }
                 true
             }
+            Msg::LatestRelease(avail) => {
+                if app.available_update != avail {
+                    app.available_update = avail;
+                    true
+                } else {
+                    false
+                }
+            }
         };
         // Continuous model deltas, remote IPC commands, and fast wheel events
         // can keep `try_recv()` nonempty indefinitely. Draining until empty
         // then postpones paint indefinitely, so some rows lag or vanish for a
         // few frames despite fast rendering. Bound each burst: preserve every
         // event in the queue, give the terminal a frame, then resume reading.
-        for _ in 0..16 {
+        // For mouse wheel bursts under high CPU / slow non-GPU terminals, drain
+        // a larger batch of queued wheel notches so we paint the newest scroll
+        // position instead of lagging behind stale intermediate frames.
+        let mut drained = 0usize;
+        let max_drain = if is_wheel_burst { 128 } else { 16 };
+        while drained < max_drain {
             if app.session != previous_session || app.pending_session_switch.is_some() {
                 // `/new` must switch sockets before accepting the next key:
                 // forwarding a new-session prompt to the old socket can lose
@@ -1075,6 +1138,7 @@ pub fn run(
                 break;
             }
             let Ok(next) = rx.try_recv() else { break };
+            drained += 1;
             match next {
                 Msg::Key(Key::Terminal(report)) => {
                     screen.heard(report);
@@ -1126,6 +1190,12 @@ pub fn run(
                     }
                     repaint = true;
                 }
+                Msg::LatestRelease(avail) => {
+                    if app.available_update != avail {
+                        app.available_update = avail;
+                        repaint = true;
+                    }
+                }
             }
         }
         if std::mem::take(&mut app.handover_due)
@@ -1134,6 +1204,13 @@ pub fn run(
             return Ok(());
         }
         let switched = if let Some((target, branch)) = app.pending_session_switch.take() {
+            let label = match &branch {
+                Some(b) if b != "main" => format!("Loading session #{target} (branch {b})…"),
+                _ => format!("Loading session #{target}…"),
+            };
+            app.session_picker = None;
+            app.begin_transition(label, Duration::from_millis(320));
+            let _ = screen.paint(&mut app, rows, cols, true);
             if app.switch_session_branch(target, branch, &mut d) {
                 for event in std::mem::take(&mut d.pending_events) {
                     app.on_event(event);
@@ -1143,8 +1220,11 @@ pub fn run(
                     std::mem::replace(&mut d.events, channel().1),
                     Some(target),
                 );
+                repaint = true;
                 true
             } else {
+                app.transition = None;
+                repaint = true;
                 false
             }
         } else {
@@ -1213,6 +1293,7 @@ pub fn run(
         }
         if std::mem::take(&mut app.drafts_refresh_due)
             && app.panel == Panel::Drafts
+            && app.session.is_none()
             && !app.project.is_empty()
             && !app
                 .awaiting
@@ -1544,6 +1625,7 @@ fn start_reconnect(app: &mut App, d: &mut Driver, tx: &Sender<Msg>, session: i64
         return;
     }
     d.begin_reconnect();
+    app.begin_transition("Reconnecting session…", Duration::from_millis(260));
     app.note("Activating the installed Rune release; reconnecting…");
     #[cfg(not(test))]
     let launcher = d.launcher(session, &app.project).ok();
@@ -1685,6 +1767,90 @@ fn spawn_sources(tx: &Sender<Msg>, events: Receiver<Event>, session: Option<i64>
             return;
         }
     });
+
+    #[cfg(not(test))]
+    spawn_version_heartbeat(tx.clone());
+}
+
+#[cfg(not(test))]
+fn spawn_version_heartbeat(tx: Sender<Msg>) {
+    if std::env::var_os("RUNE_NO_UPDATE_CHECK").is_some() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("rune-version-check".into())
+        .spawn(move || {
+            use runeengine::net::version_check::{
+                available_update_label, check_latest, CheckOutcome,
+            };
+            // Deterministic per-process jitter (1..=3s initial delay, ±30s heartbeat)
+            // prevents synchronized client spikes while keeping startup instant.
+            let seed = u64::from(std::process::id())
+                ^ (runeengine::store::now_ms().unsigned_abs() & 0xffff);
+            let initial_ms = 1200 + (seed % 1800);
+            std::thread::sleep(Duration::from_millis(initial_ms));
+
+            let mut etag: Option<String> = None;
+            let mut last_avail: Option<String> = None;
+            let mut backoff_failures = 0u32;
+
+            loop {
+                if !runtime_configuration().flag("updates.check") {
+                    if last_avail.is_some() {
+                        last_avail = None;
+                        if tx.send(Msg::LatestRelease(None)).is_err() {
+                            return;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_secs(300));
+                    continue;
+                }
+
+                match check_latest(etag.as_deref()) {
+                    CheckOutcome::Updated(rel) => {
+                        backoff_failures = 0;
+                        etag = rel.etag.clone();
+                        let avail =
+                            available_update_label(&rel, runeengine::VERSION, runeengine::CHANNEL);
+                        last_avail = avail.clone();
+                        if tx.send(Msg::LatestRelease(avail)).is_err() {
+                            return;
+                        }
+                    }
+                    CheckOutcome::NotModified => {
+                        backoff_failures = 0;
+                        // Keep previously reported availability intact; check if channel closed.
+                        if tx.send(Msg::LatestRelease(last_avail.clone())).is_err() {
+                            return;
+                        }
+                    }
+                    CheckOutcome::Unavailable => {
+                        backoff_failures = backoff_failures.saturating_add(1).min(3);
+                        // Silently fall back to showing local version only on persistent failure.
+                        if backoff_failures >= 2 && last_avail.is_some() {
+                            last_avail = None;
+                            if tx.send(Msg::LatestRelease(None)).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                // 5-minute heartbeat (+ ±30s jitter), backing off to 15m/30m on network errors.
+                let base_secs: u64 = match backoff_failures {
+                    0 => 300,
+                    1 => 600,
+                    _ => 900,
+                };
+                let jitter = (seed.wrapping_add(u64::from(backoff_failures) * 17)) % 61;
+                let sleep_secs = base_secs.saturating_sub(30).saturating_add(jitter);
+                for _ in 0..(sleep_secs / 5).max(1) {
+                    std::thread::sleep(Duration::from_secs(5));
+                    // Exit promptly if UI closed by checking channel liveness on tick?
+                    // Only sleep in 5s slices so thread drops cleanly on process exit.
+                }
+            }
+        });
 }
 
 impl App {
@@ -1781,6 +1947,7 @@ impl App {
             cost: 0.0,
             unpriced_calls: 0,
             unpriced_models: Vec::new(),
+            unpriced_model_counts: Vec::new(),
             priced_calls: 0,
             round: 0,
             // Read from `~/.rune/rune.toml`, which the sandbox does not grant
@@ -1811,8 +1978,13 @@ impl App {
             shown_pending: std::collections::HashSet::new(),
             stored_turn: 0,
             terminal_keeps_up: true,
+            fast_scroll: false,
+            last_wheel_at: None,
+            sidebar_cache: None,
+            transition: None,
+            available_update: None,
             log_floor: runeengine::proto::LogLevel::Info,
-            log_open: None,
+            log_open: std::collections::HashSet::new(),
             session_picker: None,
             pending_session_switch: None,
             active_branch: "main".into(),
@@ -2067,8 +2239,18 @@ impl App {
         self.session_picker = None;
         self.attached.clear();
         match d.view(id) {
-            Ok(view) => self.apply_view(&view),
-            Err(e) => self.note(format!("Could not read the session: {e}")),
+            Ok(view) => {
+                if let Some(t) = self.transition.as_mut().filter(|t| !t.is_panel) {
+                    t.ready_view = Some(view);
+                    t.done = true;
+                } else {
+                    self.apply_view(&view);
+                }
+            }
+            Err(e) => {
+                self.transition = None;
+                self.note(format!("Could not read the session: {e}"));
+            }
         }
         if let Ok(saved) = d.call(|request| Command::ComposerGet {
             id: request,
@@ -2390,6 +2572,20 @@ impl App {
                     .collect()
             })
             .unwrap_or_default();
+        self.unpriced_model_counts = usage
+            .get("unpriced_model_counts")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| {
+                        let model = v.get("model").and_then(Value::as_str)?.to_string();
+                        let requests = v.get("requests").and_then(Value::as_u64)?;
+                        Some((model, requests))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         self.priced_calls = usage
             .get("priced_calls")
             .and_then(Value::as_u64)
@@ -2544,6 +2740,7 @@ impl App {
         self.cost = 0.0;
         self.unpriced_calls = 0;
         self.unpriced_models.clear();
+        self.unpriced_model_counts.clear();
         self.priced_calls = 0;
         if !view["usage"].is_null() {
             self.restore_usage(&view["usage"]);
@@ -2560,6 +2757,16 @@ impl App {
         self.shell_open = None;
         self.sub_agents = serde_json::from_value(view["sub_agents"].clone()).unwrap_or_default();
         self.sub_agent_open = None;
+        self.logs.clear();
+        self.log_open.clear();
+        self.redo_files.clear();
+        self.undo_diff = None;
+        self.undo_armed = None;
+        self.undo_refused = None;
+        self.context_view = Value::Null;
+        self.rewind_turns.clear();
+        self.rewind_armed = None;
+        self.reset_plan_scroll();
 
         // The transcript is rebuilt: nothing from before is kept.
         self.blocks.clear();
@@ -2793,14 +3000,26 @@ impl App {
         let mut turn_started_at = 0i64;
         let mut turn_unfinished_work = false;
         let mut turn_had_error = false;
+        let mut carry_from_hidden_notif = false;
+        let mut acc_has_usage = false;
+        let mut acc_tok_in = 0u64;
+        let mut acc_tok_out = 0u64;
+        let mut acc_usage_at = 0i64;
         for (idx, m) in messages.iter().enumerate() {
             let turn = m["turn"].as_i64().unwrap_or(0);
             if current_turn != Some(turn) {
                 current_turn = Some(turn);
-                turn_start_block = self.blocks.len();
-                turn_started_at = m["created_at"].as_i64().unwrap_or(0);
-                turn_unfinished_work = false;
-                turn_had_error = false;
+                if !carry_from_hidden_notif {
+                    turn_start_block = self.blocks.len();
+                    turn_started_at = m["created_at"].as_i64().unwrap_or(0);
+                    turn_unfinished_work = false;
+                    turn_had_error = false;
+                    acc_has_usage = false;
+                    acc_tok_in = 0;
+                    acc_tok_out = 0;
+                    acc_usage_at = 0;
+                }
+                carry_from_hidden_notif = false;
             }
             if m["role"].as_str() == Some("assistant") {
                 if m["work"]["finished"] == Value::Bool(true) {
@@ -3036,7 +3255,8 @@ impl App {
                     }
                 }
             }
-            let next_turn = messages.get(idx + 1).and_then(|next| next["turn"].as_i64());
+            let next_msg = messages.get(idx + 1);
+            let next_turn = next_msg.and_then(|next| next["turn"].as_i64());
             if turn > 0 && next_turn != Some(turn) {
                 if let Some(items) = compactions_after_turn.remove(&turn) {
                     for (cid, through_turn) in items {
@@ -3045,19 +3265,31 @@ impl App {
                         });
                     }
                 }
+                if let Some((ti, to, ua)) = usage_by_turn.get(&turn).copied() {
+                    acc_has_usage = true;
+                    acc_tok_in = acc_tok_in.saturating_add(ti);
+                    acc_tok_out = acc_tok_out.saturating_add(to);
+                    acc_usage_at = acc_usage_at.max(ua);
+                }
+                let next_is_hidden_sub_agent = next_msg.is_some_and(|next| {
+                    next["role"].as_str() == Some("context")
+                        && next["context"]["kind"].as_str() == Some("notification")
+                        && Self::is_sub_agent_notification(next["content"].as_str().unwrap_or(""))
+                });
+                if next_is_hidden_sub_agent {
+                    carry_from_hidden_notif = true;
+                    continue;
+                }
                 let start_idx = turn_start_block.min(self.blocks.len());
                 let steps = self.blocks[start_idx..]
                     .iter()
                     .filter(|b| matches!(b, Block::Tool(_)))
                     .count();
-                let has_usage = usage_by_turn.contains_key(&turn);
-                let (tok_in, tok_out, usage_at) =
-                    usage_by_turn.get(&turn).copied().unwrap_or((0, 0, 0));
-                let has_agentic_work = has_usage && (tok_in > 0 || tok_out > 0);
+                let has_agentic_work = acc_has_usage && (acc_tok_in > 0 || acc_tok_out > 0);
                 if has_agentic_work {
                     let msg_at = m["created_at"].as_i64().unwrap_or(0);
-                    let completed_at_ms = if usage_at > 0 {
-                        usage_at.max(msg_at)
+                    let completed_at_ms = if acc_usage_at > 0 {
+                        acc_usage_at.max(msg_at)
                     } else if msg_at > 0 {
                         msg_at
                     } else {
@@ -3085,8 +3317,8 @@ impl App {
                     };
                     self.blocks.push(Block::TurnMetrics {
                         duration_ms,
-                        tok_in,
-                        tok_out,
+                        tok_in: acc_tok_in,
+                        tok_out: acc_tok_out,
                         steps,
                         status,
                         completed_at_ms,
@@ -3152,6 +3384,7 @@ impl App {
             return;
         };
         self.show_panel(Panel::Context);
+        self.begin_panel_loading("Loading context…");
         self.context_view = Value::Null;
         self.panel_view.reset();
         self.request(d, Awaiting::Context, |id| Command::SessionContext {
@@ -3178,6 +3411,7 @@ impl App {
             return;
         };
         self.show_panel(Panel::Shells);
+        self.begin_panel_loading("Loading shells…");
         self.shells_detail.clear();
         self.shell_open = None;
         self.panel_row = 0;
@@ -3205,6 +3439,41 @@ impl App {
         });
     }
 
+    pub fn log_key(entry: &runeengine::proto::LogEntry) -> LogEntryKey {
+        (
+            entry.at,
+            entry.source.clone(),
+            entry.code.clone(),
+            entry.message.clone(),
+        )
+    }
+
+    pub fn is_log_open(&self, entry: &runeengine::proto::LogEntry) -> bool {
+        self.log_open.contains(&Self::log_key(entry))
+    }
+
+    pub fn toggle_log_entry(&mut self, entry: &runeengine::proto::LogEntry) -> bool {
+        let key = Self::log_key(entry);
+        if !self.log_open.remove(&key) {
+            self.log_open.insert(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub fn open_log_at(&mut self, index: usize) {
+        let shown: Vec<&runeengine::proto::LogEntry> = self
+            .logs
+            .iter()
+            .filter(|entry| entry.level >= self.log_floor)
+            .collect();
+        if let Some(entry) = shown.get(index) {
+            self.log_open.insert(Self::log_key(entry));
+        }
+    }
+
     /// Toggle the live `/draft` inspector while keeping the bottom composer active.
     pub fn toggle_drafts(&mut self, d: &mut Driver) {
         if self.panel == Panel::Drafts {
@@ -3213,7 +3482,11 @@ impl App {
         }
         self.show_panel(Panel::Drafts);
         self.panel_view.reset();
-        if !self.project.is_empty() {
+        // Only an unsent draft window (`session.is_none()`) loads/mirrors the
+        // project's shared draft. A session window must never replace its own
+        // composer with a draft or trigger `DraftPromote` on Enter (owner,
+        // 2026-12-01).
+        if self.session.is_none() && !self.project.is_empty() {
             let project = self.project.clone();
             let token = self.composition.draft.as_ref().map(|dr| dr.token.clone());
             self.request(d, Awaiting::DraftOpened, |id| Command::DraftOpen {
@@ -3231,6 +3504,7 @@ impl App {
             return;
         };
         self.show_panel(Panel::SubAgents);
+        self.begin_panel_loading("Loading sub-agents…");
         self.sub_agent_open = None;
         self.panel_row = 0;
         self.panel_view.reset();
@@ -3240,13 +3514,92 @@ impl App {
         });
     }
 
+    /// Clear per-session transcript, sidebar, logs, and transient state when
+    /// switching to a fresh session (both `/new` and `DraftPromote`).
+    fn reset_session_display(&mut self) {
+        self.retry_status = None;
+        self.clear_status();
+        self.footer = footer::State::default();
+        self.busy = false;
+        self.compacting = None;
+        self.compacting_id = None;
+        self.label.clear();
+        self.queued_prompt = None;
+        self.pending_model_selection = None;
+        self.mcp_input = None;
+        self.questions = None;
+        self.stop_armed = false;
+        self.stop_armed_at = None;
+        self.warned_spend = false;
+        self.scroll = 0;
+        self.scroll_anchor = None;
+        self.glide = None;
+        self.drawn_rows = 0;
+        self.drawn_viewport = 0;
+        self.transcript_cache = None;
+        self.transcript_dirty = true;
+        self.reset_plan_scroll();
+        self.plan_max = 0;
+        self.blocks.clear();
+        self.stored_turn = 0;
+        self.round = 0;
+        self.shown_pending.clear();
+        self.notified.clear();
+        self.tasks.clear();
+        self.background_tasks.clear();
+        self.running_shells = 0;
+        self.shells_detail.clear();
+        self.shell_open = None;
+        self.sub_agents.clear();
+        self.sub_agent_open = None;
+        self.logs.clear();
+        self.log_open.clear();
+        self.undo_diff = None;
+        self.undo_armed = None;
+        self.undo_refused = None;
+        self.redo_files.clear();
+        self.file_changes.clear();
+        self.prompt_history.clear();
+        self.history_index = None;
+        self.history_draft.clear();
+        self.turn_started = None;
+        self.turn_start_block = 0;
+        self.turn_tok_in = 0;
+        self.turn_tok_out = 0;
+        self.turn_steps = 0;
+        self.pending = None;
+        self.input_tokens = 0;
+        self.output_tokens = 0;
+        self.cached_tokens = 0;
+        self.context_used = 0;
+        self.tok_in = 0;
+        self.tok_out = 0;
+        self.cache_in = 0;
+        self.cost = 0.0;
+        self.unpriced_calls = 0;
+        self.unpriced_models.clear();
+        self.unpriced_model_counts.clear();
+        self.priced_calls = 0;
+        self.title = None;
+        self.started_at = 0;
+        self.run_started_at = 0;
+        self.accumulated_seconds = 0;
+        self.steps = 0;
+        self.turns = 0;
+        self.active_branch = "main".into();
+        self.resync = true;
+    }
+
     /// Open the log panel, reading the session's whole log from disk.
     pub fn open_logs(&mut self, d: &mut Driver, floor: runeengine::proto::LogLevel) {
         self.show_panel(Panel::Logs);
         self.log_floor = floor;
-        self.log_open = None;
+        self.log_open.clear();
         self.panel_row = usize::MAX;
+        self.panel_view.reset();
+        self.panel_view.reveal();
         if let Some(session) = self.session {
+            self.begin_panel_loading("Loading logs…");
             self.request(d, Awaiting::Logs, |id| Command::SessionLogs {
                 id,
                 session,
@@ -3530,14 +3883,23 @@ impl App {
     }
 
     fn tick(&mut self) -> bool {
+        let now = Instant::now();
+        let active_slow_scroll = !self.terminal_keeps_up
+            && self.panel == Panel::None
+            && self
+                .last_wheel_at
+                .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(120));
         let glided = self.glide_step();
         let before = self.frame;
         self.frame = self.frame.wrapping_add(1);
         let mut changed = glided
-            || ((self.working()
-                || (self.panel == Panel::Settings && self.preferences.pending.is_some()))
+            || self.tick_transition(now)
+            || (!active_slow_scroll
+                && (self.working()
+                    || self.transition.is_some()
+                    || (self.panel == Panel::Settings && self.preferences.pending.is_some()))
                 && (before / 6 != self.frame / 6 || before / 38 != self.frame / 38));
-        if self.sidebar && (before / 60 != self.frame / 60) {
+        if self.sidebar && !active_slow_scroll && (before / 60 != self.frame / 60) {
             changed = true;
         }
         if self.panel == Panel::Shells {
@@ -3561,6 +3923,7 @@ impl App {
             self.drafts_refresh_due = true;
         }
         if self.panel == Panel::None
+            && !active_slow_scroll
             && self
                 .transcript_cache
                 .as_ref()
@@ -3568,27 +3931,32 @@ impl App {
         {
             changed = true;
         }
-        if self.frame.is_multiple_of(6) {
+        if !active_slow_scroll && self.frame.is_multiple_of(6) {
             changed |= self.reload_configuration(runtime_configuration());
         }
-        if self.frame.is_multiple_of(3) && self.composer_visible() && self.palette_cache_stale() {
+        if !active_slow_scroll
+            && self.frame.is_multiple_of(3)
+            && self.composer_visible()
+            && self.palette_cache_stale()
+        {
             changed = true;
         }
-        let now = Instant::now();
         changed |= self.preferences.expire_notice(now);
         changed |= undo::tick(self, now);
         changed |= rewind::tick(self, now);
-        for tool in self.blocks.iter_mut().filter_map(Block::tool_mut) {
-            changed |= tool.advance_counters(now);
-        }
-        if self.busy && changed {
-            self.transcript_dirty = true;
-        }
-        // A thinking's count climbing to Anthropic's report goes on climbing
-        // after the turn ended, until it is there.
-        if self.chase_thinking(now) {
-            changed = true;
-            self.transcript_dirty = true;
+        if !active_slow_scroll {
+            for tool in self.blocks.iter_mut().filter_map(Block::tool_mut) {
+                changed |= tool.advance_counters(now);
+            }
+            if self.busy && changed {
+                self.transcript_dirty = true;
+            }
+            // A thinking's count climbing to Anthropic's report goes on climbing
+            // after the turn ended, until it is there.
+            if self.chase_thinking(now) {
+                changed = true;
+                self.transcript_dirty = true;
+            }
         }
 
         changed |= self.tick_footer(now);
@@ -3633,6 +4001,103 @@ impl App {
         }
 
         changed
+    }
+
+    pub fn begin_transition(&mut self, label: impl Into<String>, min_dwell: Duration) {
+        let now = Instant::now();
+        self.transition = Some(Transition {
+            label: label.into(),
+            started: now,
+            show_after: Duration::ZERO,
+            min_until: Some(now + min_dwell),
+            ready_view: None,
+            done: false,
+            is_panel: false,
+        });
+        self.transcript_dirty = true;
+    }
+
+    pub fn begin_panel_loading(&mut self, label: impl Into<String>) {
+        let now = Instant::now();
+        self.transition = Some(Transition {
+            label: label.into(),
+            started: now,
+            show_after: Duration::from_millis(120),
+            min_until: None,
+            ready_view: None,
+            done: false,
+            is_panel: true,
+        });
+    }
+
+    pub fn finish_panel_loading(&mut self) {
+        let now = Instant::now();
+        let clear_now = match self.transition.as_mut() {
+            Some(t) if t.is_panel => {
+                if !t.visible_at(now) {
+                    true
+                } else {
+                    t.done = true;
+                    t.min_until.get_or_insert_with(|| {
+                        t.started + t.show_after + Duration::from_millis(200)
+                    });
+                    t.min_until.is_none_or(|u| now >= u)
+                }
+            }
+            _ => false,
+        };
+        if clear_now {
+            self.transition = None;
+            self.transcript_dirty = true;
+        }
+    }
+
+    pub fn active_loading_label(&self) -> Option<&str> {
+        let t = self.transition.as_ref()?;
+        t.visible_at(Instant::now()).then_some(t.label.as_str())
+    }
+
+    fn tick_transition(&mut self, now: Instant) -> bool {
+        let Some(t) = self.transition.as_mut() else {
+            return false;
+        };
+        if t.is_panel && t.visible_at(now) && t.min_until.is_none() {
+            t.min_until = Some(now + Duration::from_millis(200));
+        }
+        if t.done && t.min_until.is_none_or(|until| now >= until) {
+            let ready = t.ready_view.take();
+            self.transition = None;
+            if let Some(view) = ready {
+                self.apply_view(&view);
+            }
+            self.transcript_dirty = true;
+            return true;
+        }
+        t.visible_at(now)
+    }
+
+    pub fn effective_wheel_multiplier(&self, mods: input::Modifiers) -> usize {
+        if self.fast_scroll {
+            FAST_WHEEL
+        } else {
+            mods.wheel_multiplier()
+        }
+    }
+
+    pub fn toggle_fast_scroll(&mut self) {
+        self.fast_scroll = !self.fast_scroll;
+        if let Some(picker) = self.session_picker.as_mut() {
+            picker.fast_scroll = self.fast_scroll;
+        }
+        let cfg = runtime_configuration().snapshot();
+        let chord = shortcuts::active_chord("toggle_fast_scroll", &cfg);
+        if self.fast_scroll {
+            self.note(format!(
+                "Fast scroll on ({FAST_WHEEL}x wheel speed) · {chord} to disable"
+            ));
+        } else {
+            self.note("Fast scroll off (normal wheel speed)");
+        }
     }
 
     /// One notch of the wheel over the transcript.
@@ -4270,12 +4735,14 @@ impl App {
                 priced,
                 unpriced,
                 unpriced_models,
+                unpriced_model_counts,
                 ..
             } => {
                 self.cost = spend;
                 self.priced_calls = priced;
                 self.unpriced_calls = unpriced;
                 self.unpriced_models = unpriced_models;
+                self.unpriced_model_counts = unpriced_model_counts;
                 self.check_spend();
             }
             Event::Completion { .. } => {}
@@ -4637,8 +5104,24 @@ impl App {
             return;
         }
         if !ok {
+            if matches!(
+                what,
+                Awaiting::View
+                    | Awaiting::Sessions
+                    | Awaiting::Logs
+                    | Awaiting::Context
+                    | Awaiting::Shells
+                    | Awaiting::SubAgents
+                    | Awaiting::RewindPreview
+                    | Awaiting::UndoFiles { .. }
+                    | Awaiting::UndoDiff { .. }
+                    | Awaiting::Capabilities
+            ) {
+                self.transition = None;
+            }
             if matches!(what, Awaiting::Promoted) {
                 self.composition.promote_pending = false;
+                self.composition.promote_started = None;
             }
             if let Awaiting::Mode { previous, .. } = &what {
                 self.mode = previous.clone();
@@ -4693,38 +5176,41 @@ impl App {
         let data = data.unwrap_or(Value::Null);
         match what {
             Awaiting::DraftOpened => {
-                if let Some(draft) = data
-                    .get("draft")
-                    .and_then(|value| serde_json::from_value(value.clone()).ok())
-                {
-                    self.take_draft(draft, None);
+                if self.session.is_none() {
+                    if let Some(draft) = data
+                        .get("draft")
+                        .and_then(|value| serde_json::from_value(value.clone()).ok())
+                    {
+                        self.take_draft(draft, None);
+                    }
                 }
             }
             Awaiting::Promoted => {
                 self.composition.promote_pending = false;
+                self.composition.promote_started = None;
                 if let (Some(session), Some(token)) =
                     (data["session"].as_i64(), data["promotion"].as_str())
                 {
-                    self.session = Some(session);
-                    self.composition.draft = None;
-                    self.composition.flight = None;
-                    self.composition.promotion = Some(token.to_string());
+                    let submitted = self.composition.submitted.take();
+                    let submits = std::mem::take(&mut self.composition.submits);
+                    let visible = self.composer_snapshot();
                     let committed = runeengine::store::composer::Composer {
                         settings: serde_json::from_value(self.settings["settings"].clone())
                             .unwrap_or_default(),
                         mode: self.mode.clone(),
                         ..Default::default()
                     };
-                    let visible = self.composer_snapshot();
-                    let first_prompt = self
-                        .composition
-                        .submitted
-                        .as_ref()
-                        .map(|sent| sent.text.clone());
-                    let next = self.composition.submitted.take().map_or_else(
+                    let first_prompt = submitted.as_ref().map(|sent| sent.text.clone());
+                    let next = submitted.map_or_else(
                         || committed.clone(),
                         |sent| composer::rebase(&sent, &visible, &committed),
                     );
+                    self.reset_session_display();
+                    self.session = Some(session);
+                    self.composition.draft = None;
+                    self.composition.flight = None;
+                    self.composition.promotion = Some(token.to_string());
+                    self.composition.submits = submits;
                     self.restore_composer(next, false);
                     self.composition.authoritative = committed;
                     self.composition.ready = true;
@@ -4756,6 +5242,7 @@ impl App {
                 self.sync_active_models();
             }
             Awaiting::Capabilities => {
+                self.finish_panel_loading();
                 self.capability_view = data;
                 self.note("Capabilities updated");
             }
@@ -4811,9 +5298,16 @@ impl App {
                 self.clear_matching_status("Switching mode");
             }
             Awaiting::Restored { file, side } => undo::restored(self, side, &file, &data),
-            Awaiting::UndoFiles { side } => undo::listed(self, side, &data),
-            Awaiting::UndoDiff { file, side } => undo::diffed(self, side, file, data),
+            Awaiting::UndoFiles { side } => {
+                self.finish_panel_loading();
+                undo::listed(self, side, &data);
+            }
+            Awaiting::UndoDiff { file, side } => {
+                self.finish_panel_loading();
+                undo::diffed(self, side, file, data);
+            }
             Awaiting::RewindPreview => {
+                self.finish_panel_loading();
                 self.rewind_turns = data
                     .get("turns")
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -4843,6 +5337,7 @@ impl App {
                 self.scroll = 0;
                 self.scroll_anchor = None;
                 self.glide = None;
+                self.begin_transition(format!("Loading Turn {turn}…"), Duration::from_millis(280));
                 self.pending_rewind_reload = true;
                 let branch_id = data["branch_id"].as_str().unwrap_or("branch");
                 self.note(format!(
@@ -4863,68 +5358,14 @@ impl App {
                     self.input.clear();
                     self.attached.clear();
                     self.cursor = 0;
-                    self.retry_status = None;
-                    self.clear_status();
-                    self.footer = footer::State::default();
                     self.mode = data["mode"].as_str().unwrap_or("ask").to_string();
-                    self.busy = false;
-                    self.compacting = None;
-                    self.compacting_id = None;
-                    self.label.clear();
-                    self.queued_prompt = None;
-                    self.pending_model_selection = None;
-                    self.mcp_input = None;
-                    self.questions = None;
                     self.awaiting.clear();
-                    self.stop_armed = false;
-                    self.stop_armed_at = None;
-                    self.warned_spend = false;
-                    self.scroll = 0;
-                    self.scroll_anchor = None;
-                    self.glide = None;
-                    self.drawn_rows = 0;
-                    self.drawn_viewport = 0;
-                    self.transcript_cache = None;
-                    self.transcript_dirty = true;
-                    self.reset_plan_scroll();
-                    self.plan_max = 0;
-                    self.blocks.clear();
-                    self.stored_turn = 0;
-                    self.tasks.clear();
-                    self.background_tasks.clear();
-                    self.running_shells = 0;
-                    self.shells_detail.clear();
-                    self.shell_open = None;
-                    self.undo_diff = None;
-                    self.undo_armed = None;
-                    self.redo_files.clear();
-                    self.file_changes.clear();
                     // The prompt history belongs to a session, like the blocks
                     // above: pgup after `/new` must not recall the previous
                     // session's prompts into the new one, and the draft held
                     // for the history walk is that session's draft too.
-                    self.prompt_history.clear();
-                    self.history_index = None;
-                    self.history_draft.clear();
-                    self.turn_started = None;
-                    self.pending = None;
-                    self.input_tokens = 0;
-                    self.output_tokens = 0;
-                    self.cached_tokens = 0;
-                    self.context_used = 0;
-                    self.tok_in = 0;
-                    self.tok_out = 0;
-                    self.cache_in = 0;
-                    self.cost = 0.0;
-                    self.unpriced_calls = 0;
-                    self.unpriced_models.clear();
-                    self.priced_calls = 0;
+                    self.reset_session_display();
                     self.title = data.get("title").and_then(|v| v.as_str()).map(String::from);
-                    self.started_at = 0;
-                    self.run_started_at = 0;
-                    self.accumulated_seconds = 0;
-                    self.steps = 0;
-                    self.turns = 0;
                     if let Some(settings) = data.get("settings").cloned() {
                         if !settings.is_null() {
                             self.take_settings(settings);
@@ -4948,30 +5389,47 @@ impl App {
                 }
             }
             Awaiting::Sessions => {
+                self.finish_panel_loading();
                 let sessions = data["sessions"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .map(picker::SessionItem::from_json)
                     .collect();
-                self.session_picker = Some(picker::SessionPicker::new(
-                    sessions,
-                    Some(self.project.clone()),
-                ));
+                let mut picker = picker::SessionPicker::new(sessions, Some(self.project.clone()));
+                picker.fast_scroll = self.fast_scroll;
+                self.session_picker = Some(picker);
                 self.resync = true;
             }
             Awaiting::Logs => {
+                self.finish_panel_loading();
                 self.logs = data
                     .get("entries")
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                     .unwrap_or_default();
+                if self.panel == Panel::Logs {
+                    self.panel_view.reset();
+                    self.panel_view.reveal();
+                }
                 self.transcript_dirty = true;
             }
             Awaiting::View => {
                 self.awaiting_view = false;
-                self.apply_view(&data);
+                if let Some(t) = self.transition.as_mut().filter(|t| !t.is_panel) {
+                    let now = Instant::now();
+                    if t.min_until.is_none_or(|u| now >= u) {
+                        self.transition = None;
+                        self.apply_view(&data);
+                    } else {
+                        t.ready_view = Some(data);
+                        t.done = true;
+                    }
+                } else {
+                    self.apply_view(&data);
+                }
             }
             Awaiting::Context => {
+                self.finish_panel_loading();
                 if self.panel != Panel::Context {
                     return;
                 }
@@ -4980,6 +5438,7 @@ impl App {
                 self.transcript_dirty = true;
             }
             Awaiting::Shells => {
+                self.finish_panel_loading();
                 if self.panel != Panel::Shells {
                     return;
                 }
@@ -5000,6 +5459,7 @@ impl App {
                 self.transcript_dirty = true;
             }
             Awaiting::SubAgents => {
+                self.finish_panel_loading();
                 if self.panel != Panel::SubAgents {
                     return;
                 }

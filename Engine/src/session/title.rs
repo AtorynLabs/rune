@@ -180,12 +180,15 @@ pub fn generate_background(rt: Runtime, session_id: i64, prompt: String, setting
                 // Said, not swallowed: a title that silently never came was
                 // how the reasoning-budget bug stayed hidden (audit P8). Said in
                 // the log, not the conversation: the session goes on untitled.
-                Err(reason) => super::log::warn(
+                Err((reason, raw)) => super::log::record(
                     &rt,
                     session_id,
+                    crate::proto::LogLevel::Warn,
                     "title",
                     "title_failed",
                     format!("No session title was generated: {reason}"),
+                    raw.filter(|r| !r.trim().is_empty())
+                        .map(|r| serde_json::json!({ "raw": r })),
                 ),
             }
         });
@@ -196,7 +199,7 @@ fn call_title_prompt(
     session_id: i64,
     prompt: &str,
     settings: &ModelSettings,
-) -> Result<String, String> {
+) -> Result<String, (String, Option<String>)> {
     let config_now = rt.limits.config.snapshot();
     let max_chars = rt.limits.config.number("title.max_chars") as usize;
     let prompt_summary: String = prompt.chars().take(2000).collect();
@@ -216,10 +219,17 @@ fn call_title_prompt(
             inherit: false,
         },
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| {
+        let raw = e.raw_log_payload();
+        (e.to_string(), (!raw.trim().is_empty()).then_some(raw))
+    })?;
     let cleaned = answered_title(&out);
     if cleaned.is_empty() {
-        Err("the model answered with no title text".into())
+        let raw = out.text.trim();
+        Err((
+            "the model answered with no title text".into(),
+            (!raw.is_empty()).then(|| raw.to_string()),
+        ))
     } else {
         Ok(fit_title(&cleaned, max_chars))
     }

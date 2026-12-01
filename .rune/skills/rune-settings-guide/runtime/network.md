@@ -8,6 +8,7 @@ Scope: global. Settings → Runtime shows Stall limit, Connect timeout and Probe
 | `network.connect_timeout` |10s| Time allowed to establish a connection. |
 | `network.probe_timeout` |45s| Time allowed for an explicit provider test. |
 | `network.token_saver` |off| Request that supported routers retain complete tool results. On leaves compression to the router; it does not guarantee compression occurs. |
+| `updates.check` |on| Check `api.atoryn.com/Studio/version.json` on launch and every 5 minutes to display available release notices in the footer without sending machine or session data. |
 
 ## Change or reset
 Use the available Runtime row, or `rune -config set <key> <value>` for a global option. `rune -config reset <key>` restores its default. Inspect one key with `rune -config explain <key>`. Use [value formats](../config/values.md) for durations/sizes.
@@ -31,3 +32,4 @@ These are factory values, not a claim about the current user's saved choices. In
 | `network.stream_idle_timeout` | `"5m"` | Positive duration up to 24h |
 | `network.probe_timeout` | `"45s"` | Positive duration up to 24h |
 | `network.token_saver` | `"off"` | off / on |
+| `updates.check` | `true` | Boolean (`true` / `false`) |

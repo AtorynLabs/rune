@@ -157,6 +157,7 @@ Field { key:"ui.quit_lifetime", default:"\"4s\"", kind:Duration, help:"Quit conf
 Field { key:"ui.stop_lifetime", default:"\"3s\"", kind:Duration, help:"Stop confirmation lifetime." },
 Field { key:"ui.escape_timeout", default:"\"50ms\"", kind:Duration, help:"Escape-sequence timeout." },
 Field { key:"host.idle_lifetime", default:"\"60s\"", kind:Duration, help:"How long a detached session host waits with no client attached before exiting." },
+Field { key:"updates.check", default:"true", kind:Bool, help:"Check api.atoryn.com/Studio/version.json on launch and every 5 minutes to show available release notices without sending machine or session data." },
 Field { key:"ui.color_probe_timeout", default:"\"120ms\"", kind:Duration, help:"Background probe timeout." },
 Field { key:"ui.split_min_columns", default:"90", kind:Count(20,1000), help:"Minimum columns for sidebar split." },
 Field { key:"ui.scroll_margin", default:"3", kind:Count(0,100), help:"Picker scroll margin." },

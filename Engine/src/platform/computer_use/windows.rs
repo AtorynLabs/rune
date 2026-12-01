@@ -132,10 +132,28 @@ mod ffi {
     pub const CAPTUREBLT: u32 = 0x4000_0000;
     pub const DIB_RGB_COLORS: u32 = 0;
 
+    pub const DESKTOP_READOBJECTS: u32 = 0x0001;
+    pub const UOI_NAME: i32 = 2;
+    pub const ERROR_ACCESS_DENIED: u32 = 5;
+
     pub type EnumWindowsProc = unsafe extern "system" fn(Hwnd, isize) -> Bool;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn GetLastError() -> u32;
+    }
 
     #[link(name = "user32")]
     extern "system" {
+        pub fn OpenInputDesktop(dw_flags: u32, f_inherit: Bool, dw_desired_access: u32) -> Hwnd;
+        pub fn CloseDesktop(h_desktop: Hwnd) -> Bool;
+        pub fn GetUserObjectInformationW(
+            h_obj: Hwnd,
+            n_index: i32,
+            pv_info: *mut c_void,
+            n_length: u32,
+            lpn_length_needed: *mut u32,
+        ) -> Bool;
         pub fn SetProcessDpiAwarenessContext(value: isize) -> Bool;
         pub fn SetProcessDPIAware() -> Bool;
         pub fn EnumWindows(lp_enum_func: EnumWindowsProc, l_param: isize) -> Bool;
@@ -200,6 +218,37 @@ mod ffi {
                 let _ = SetProcessDPIAware();
             }
         });
+    }
+}
+
+pub fn is_screen_locked() -> bool {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        let desk = ffi::OpenInputDesktop(0, 0, ffi::DESKTOP_READOBJECTS);
+        if desk == 0 {
+            return ffi::GetLastError() == ffi::ERROR_ACCESS_DENIED;
+        }
+        let mut buf = [0u16; 128];
+        let mut needed: u32 = 0;
+        let ok = ffi::GetUserObjectInformationW(
+            desk,
+            ffi::UOI_NAME,
+            buf.as_mut_ptr() as *mut std::ffi::c_void,
+            (buf.len() * 2) as u32,
+            &mut needed,
+        );
+        let _ = ffi::CloseDesktop(desk);
+        if ok != 0 {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let name = String::from_utf16_lossy(&buf[..len]);
+            return name.eq_ignore_ascii_case("Winlogon")
+                || name.eq_ignore_ascii_case("Screen-saver");
+        }
+        false
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
     }
 }
 

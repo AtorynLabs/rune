@@ -553,7 +553,7 @@ pub fn key(app: &mut App, key: &Key, driver: &mut Driver) {
                 wheel(
                     app,
                     mouse.kind == Click::WheelUp,
-                    mouse.modifiers.wheel_multiplier(),
+                    app.effective_wheel_multiplier(mouse.modifiers),
                 );
             }
             _ => {}

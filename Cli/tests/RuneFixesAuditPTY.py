@@ -4,7 +4,7 @@
 
 Runs a real Rune binary inside a real terminal (PTY on Linux/macOS, ConPTY on
 Windows) against a real local HTTP SSE provider and verifies:
-  1. Sidebar `Not Priced: fake:fake-model` lists unpriced models.
+  1. Sidebar `Not Priced` lists unpriced models in the shared value column.
   2. Boundary-safe `<think>` / `<thought>` parser: leading `<think>` becomes
      Thought while literal `<thought>...</thought>` inside answer prose never
      splits the response.
@@ -117,7 +117,8 @@ def main():
         screen = window.screen.text()
         assert "LITERAL-PROSE" in screen and "<thought>...</thought>" in screen and "stays intact." in screen, screen
         assert "Thought" in screen, screen
-        assert "Not Priced: fake:fake-model" in screen, f"missing sidebar Not Priced:\n{screen}"
+        assert "Not Priced" in screen and "fake:fake-m" in screen, f"missing sidebar Not Priced:\n{screen}"
+        assert "• 2 Requests" in screen, f"missing per-model request count:\n{screen}"
         print("PASS 1&2: boundary-safe <think>/<thought> and sidebar Not Priced", flush=True)
 
         # 3. Seed enough chat lines to fill viewport, test in-flow `/` palette & non-destructive Esc
@@ -331,6 +332,25 @@ def main():
         )
         live.until(lambda: resumed.shows("A7"), "worker-alpha expanded on click with 1-col jitter", resumed)
         print("PASS 8: sub-agent compact bullet, jitter-tolerant click, and clean chat", flush=True)
+
+        # 9. /draft in an active session: Tab still switches mode, and Enter stays in session #1
+        with provider.lock:
+            provider.plan.clear()
+        paste(resumed, "/draft")
+        resumed.send(b"\r")
+        live.until(lambda: resumed.shows("DRAFT"), "/draft panel opened", resumed)
+        resumed.send(b"\t")
+        live.until(lambda: resumed.shows("Auto"), "Tab cycles mode while /draft is open", resumed)
+        live.ask(
+            resumed,
+            provider,
+            "after draft panel message",
+            live.text("STAYED_IN_SAME_SESSION"),
+            expect="STAYED_IN_SAME_SESSION",
+        )
+        live.settled(resumed)
+        assert resumed.shows("MAIN_WAKE_ACK"), "active session transcript must remain intact"
+        print("PASS 9: /draft allows Tab mode switch and never hijacks session submit", flush=True)
         print("PASS ALL RuneFixesAuditPTY E2E checks", flush=True)
     finally:
         for w in reversed(windows):

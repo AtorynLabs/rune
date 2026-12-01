@@ -712,7 +712,11 @@ pub(crate) fn absorb(value: &Value, state: &mut State) -> Result<Vec<Chunk>> {
             }
         }
         "message_delta" => {
-            if let Some(reason) = value.pointer("/delta/stop_reason").and_then(Value::as_str) {
+            if let Some(reason) = value
+                .pointer("/delta/stop_reason")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
                 state.completion = Some(super::Completion::from_native(reason));
             }
             if let Some(usage) = value.get("usage") {

@@ -135,6 +135,7 @@ struct SubAgentEntry {
     history: Vec<Message>,
     steers: Vec<String>,
     cancel: Arc<AtomicBool>,
+    stopped_by_parent: bool,
     pending_perm: Option<PendingApproval>,
     log_path: PathBuf,
     logs: Vec<String>,
@@ -248,6 +249,7 @@ impl SubAgentManager {
             let mut entries = panic::lock(&self.entries);
             for e in entries.iter_mut() {
                 e.cancel.store(true, Ordering::SeqCst);
+                e.stopped_by_parent = true;
                 if matches!(e.status.as_str(), "running" | "waiting_permission") {
                     e.status = "stopped".into();
                     e.finished_at = Some(crate::store::now_ms());
@@ -416,6 +418,7 @@ impl SubAgentManager {
                 history: vec![Message::user(initial_prompt)],
                 steers: Vec::new(),
                 cancel: Arc::new(AtomicBool::new(false)),
+                stopped_by_parent: false,
                 pending_perm: None,
                 log_path,
                 logs: Vec::new(),
@@ -425,6 +428,7 @@ impl SubAgentManager {
 
         let mut spawned_summaries = Vec::with_capacity(prepared.len());
         let mut to_launch = Vec::with_capacity(prepared.len());
+        let mut spawned_logs = Vec::with_capacity(prepared.len());
         {
             let mut entries = panic::lock(&self.entries);
             let active = entries
@@ -438,16 +442,23 @@ impl SubAgentManager {
                 )));
             }
             for (mut entry, ms) in prepared {
-                entry.append_log(&format!(
+                let line = format!(
                     "spawned {} (model={}, mode={}, scope={})",
                     entry.name,
                     entry.model,
                     entry.mode.as_str(),
                     entry.path.as_deref().unwrap_or("<workspace>")
-                ));
+                );
+                entry.append_log(&line);
+                spawned_logs.push(format!("Sub-agent {} ({}): {line}", entry.name, entry.id));
                 spawned_summaries.push(entry.summary());
                 to_launch.push((entry.id.clone(), ms));
                 entries.push(entry);
+            }
+        }
+        if let Some(rt) = panic::lock(&self.runtime).as_ref() {
+            for msg in spawned_logs {
+                super::log::info(rt, self.session, "sub_agent", "spawned", msg);
             }
         }
         self.emit_snapshot();
@@ -614,6 +625,7 @@ impl SubAgentManager {
                     let mut entries = panic::lock(&self.entries);
                     let entry = find_entry_mut(&mut entries, target)?;
                     entry.cancel.store(true, Ordering::SeqCst);
+                    entry.stopped_by_parent = true;
                     if let Some(p) = entry.pending_perm.as_mut() {
                         p.decision = Some((false, "stopped by main agent".into()));
                     }
@@ -662,6 +674,7 @@ impl SubAgentManager {
                     let (provider, model_id, ms) = self.resolve_active_model(&model_spec)?;
                     entry.model = format!("{provider}:{model_id}");
                     entry.cancel = Arc::new(AtomicBool::new(false));
+                    entry.stopped_by_parent = false;
                     entry.status = "running".into();
                     entry.finished_at = None;
                     entry.error = None;
@@ -802,6 +815,15 @@ impl SubAgentManager {
                 if should_warn {
                     self.emit_snapshot();
                     let log_path = self.log_dir.join(format!("{sa_id}.log"));
+                    super::log::warn(
+                        &rt,
+                        parent_st.id,
+                        "sub_agent",
+                        "step_warning",
+                        format!(
+                            "Sub-agent {name} ({model_name}, {sa_id}) reached step_warning ({threshold})."
+                        ),
+                    );
                     self.wake_parent(format!(
                         "Sub-agent {name} ({model_name}, id {sa_id}) reached step_warning ({threshold}). Use sub_agent_send to steer or sub_agent_status to check logs at {}.",
                         log_path.display()
@@ -842,6 +864,7 @@ impl SubAgentManager {
             let mut completion: Option<crate::provider::Completion> = None;
             let mut usage: Option<(u64, u64, u64, crate::provider::UsageDetails)> = None;
             let mut logged_retry: Option<u32> = None;
+            let mut hard_retry_abort: Option<(String, String)> = None;
             let max_stream = rt.limits.config.number("network.max_stream_size") as usize;
             let mut bytes = 0usize;
 
@@ -882,6 +905,7 @@ impl SubAgentManager {
                     Chunk::Retrying {
                         total,
                         of,
+                        keys,
                         reason,
                         error,
                         raw_error,
@@ -911,6 +935,26 @@ impl SubAgentManager {
                                 format!("Sub-agent {name} ({sa_id}) retry {total}/{of}: {error}"),
                                 Some(json!({ "reason": reason, "raw": raw_body })),
                             );
+                        }
+                        // Sub-agents run silently in the background; abort early on
+                        // repeated non-transient rejections (402 quota/credit, 401/403
+                        // auth, 400/404 invalid model/endpoint) once all keys in the
+                        // ring have been tried so the parent agent can switch models
+                        // immediately instead of hanging for retry.max_attempts.
+                        let hard_rejection = reason.contains("HTTP 402")
+                            || reason.contains("HTTP 401")
+                            || reason.contains("HTTP 403")
+                            || reason.contains("HTTP 400")
+                            || reason.contains("HTTP 404");
+                        let key_budget = keys.max(1).saturating_mul(2).max(2);
+                        if hard_rejection && total >= key_budget {
+                            let raw_body = raw_error
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or(error.as_str())
+                                .to_string();
+                            hard_retry_abort = Some((format!("{reason}: {error}"), raw_body));
+                            return Flow::Stop;
                         }
                     }
                     Chunk::Usage {
@@ -957,11 +1001,17 @@ impl SubAgentManager {
             }
 
             if let Err(err) = stream_res {
-                let err_str = err.to_string();
-                let raw_payload = err.raw_log_payload();
+                let (is_hard_abort, err_str, raw_payload, err_code) =
+                    if let Some((msg, raw)) = hard_retry_abort.take() {
+                        (true, msg, raw, "provider_rejected")
+                    } else {
+                        (false, err.to_string(), err.raw_log_payload(), err.code())
+                    };
                 let mut entries = panic::lock(&self.entries);
                 if let Some(entry) = entries.iter_mut().find(|e| e.id == sa_id) {
-                    if matches!(err, Error::Cancelled) || entry.cancel.load(Ordering::Relaxed) {
+                    if !is_hard_abort
+                        && (matches!(err, Error::Cancelled) || entry.cancel.load(Ordering::Relaxed))
+                    {
                         entry.status = "stopped".into();
                         finish_reason = Some("stopped".into());
                     } else {
@@ -973,13 +1023,13 @@ impl SubAgentManager {
                     entry.append_log(&format!("ended ({}): {err_str}", entry.status));
                 }
                 drop(entries);
-                if !matches!(err, Error::Cancelled) {
+                if is_hard_abort || !matches!(err, Error::Cancelled) {
                     super::log::record(
                         &rt,
                         parent_st.id,
                         crate::proto::LogLevel::Error,
                         "sub_agent",
-                        err.code(),
+                        err_code,
                         format!("Sub-agent {name} ({sa_id}) failed: {err_str}"),
                         (!raw_payload.trim().is_empty()).then(|| json!({ "raw": raw_payload })),
                     );
@@ -1108,6 +1158,16 @@ impl SubAgentManager {
                 entry.finished_at = Some(crate::store::now_ms());
                 entry.append_log("exceeded maximum step safety ceiling");
             }
+            drop(entries);
+            super::log::record(
+                &rt,
+                parent_st.id,
+                crate::proto::LogLevel::Error,
+                "sub_agent",
+                "step_ceiling",
+                format!("Sub-agent {sa_id} failed: exceeded maximum step safety ceiling"),
+                None,
+            );
             finish_reason = Some("error: exceeded maximum step safety ceiling".into());
         }
 
@@ -1125,6 +1185,7 @@ impl SubAgentManager {
             st_cost,
             st_duration_s,
             st_files,
+            stopped_by_parent,
         ) = {
             let entries = panic::lock(&self.entries);
             if let Some(entry) = entries.iter().find(|e| e.id == sa_id) {
@@ -1142,6 +1203,7 @@ impl SubAgentManager {
                     entry.cost_known.then_some(entry.cost_usd),
                     dur,
                     entry.files_modified.clone(),
+                    entry.stopped_by_parent,
                 )
             } else {
                 return;
@@ -1160,16 +1222,44 @@ impl SubAgentManager {
         } else {
             format!(" Files modified: {}.", st_files.join(", "))
         };
-        let wake_msg = match final_summary {
+        let wake_msg = match &final_summary {
             Some(sum) => format!(
                 "Sub-agent {st_name} ({st_model}, id {sa_id}) finished ({summary_line}) in {st_step} step(s), {st_duration_s}s ({metrics}).{files_note} Log: {log_path}\nSummary:\n{sum}"
             ),
             None => format!(
                 "Sub-agent {st_name} ({st_model}, id {sa_id}) ended with `{}` in {st_step} step(s), {st_duration_s}s ({metrics}).{files_note} Log: {log_path}. You can inspect logs via sub_agent_status or switch model/continue via sub_agent_control.",
-                finish_reason.unwrap_or(summary_line)
+                finish_reason.clone().unwrap_or_else(|| summary_line.clone())
             ),
         };
-        self.wake_parent(wake_msg);
+        if summary_line == "done" {
+            super::log::record(
+                &rt,
+                parent_st.id,
+                crate::proto::LogLevel::Info,
+                "sub_agent",
+                "done",
+                format!(
+                    "Sub-agent {st_name} ({st_model}, {sa_id}) finished in {st_step} step(s), {st_duration_s}s ({metrics})."
+                ),
+                final_summary
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| json!({ "text": s })),
+            );
+        } else if summary_line == "stopped" {
+            super::log::warn(
+                &rt,
+                parent_st.id,
+                "sub_agent",
+                "stopped",
+                format!(
+                    "Sub-agent {st_name} ({st_model}, {sa_id}) stopped after {st_step} step(s), {st_duration_s}s ({metrics})."
+                ),
+            );
+        }
+        if !stopped_by_parent {
+            self.wake_parent(wake_msg);
+        }
     }
 
     fn execute_sub_agent_tool(
@@ -1465,6 +1555,7 @@ impl SubAgentManager {
                     }
                 }
             }
+            parent_st.files.settled(rt, parent_st);
         }
         super::call::Finished::of(res).content
     }

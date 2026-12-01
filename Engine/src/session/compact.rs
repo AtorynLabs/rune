@@ -288,14 +288,7 @@ fn summarise(
             summary.len(),
             snapshot.parts.join(", ")
         ),
-        Some(serde_json::json!({
-            "compaction_id": compaction_id,
-            "through_turn": cut.through_turn,
-            "created_turn": created_turn,
-            "older_messages": older.len(),
-            "summary_bytes": summary.len(),
-            "context_bytes": snapshot.text.len(),
-        })),
+        Some(serde_json::json!({ "text": summary })),
     );
     {
         let db = panic::lock(&rt.db);

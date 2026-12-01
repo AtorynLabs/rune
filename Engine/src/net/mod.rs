@@ -35,6 +35,7 @@ pub mod cookies;
 mod interrupt;
 pub mod redact;
 pub mod sse;
+pub mod version_check;
 
 use std::io::Read;
 use std::time::Duration;
@@ -86,6 +87,8 @@ pub struct Response {
     /// Every `Set-Cookie` header, as sent. Read only by a fetch that asked to
     /// keep cookies ([`cookies::Jar`]); no client here keeps any on its own.
     pub set_cookies: Vec<String>,
+    /// The response `ETag` header, when present.
+    pub etag: Option<String>,
 }
 
 impl Response {
@@ -182,6 +185,11 @@ impl Http {
         self.decode_response(resp)
     }
 
+    pub fn with_max_response(mut self, max_response: u64) -> Self {
+        self.max_response = max_response;
+        self
+    }
+
     pub fn get(&self, url: &str, headers: &[(String, String)]) -> Result<Response> {
         let mut req = self.agent.get(url);
         for (k, v) in headers {
@@ -214,6 +222,11 @@ impl Http {
             .filter_map(|v| v.to_str().ok())
             .map(str::to_string)
             .collect();
+        let etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let text = resp
             .body_mut()
             .with_config()
@@ -228,6 +241,7 @@ impl Http {
             content_type,
             location,
             set_cookies,
+            etag,
         })
     }
 

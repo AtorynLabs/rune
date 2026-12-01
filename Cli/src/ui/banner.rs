@@ -35,7 +35,7 @@ fn logo_bytes_for(mode: ThemeMode) -> &'static [u8] {
 pub fn render(app: &super::App, cols: usize) -> Vec<String> {
     let mode = app.theme;
     // The build this window runs, never its host's (see `App::host_version`).
-    let version = runeengine::VERSION;
+    let version = runeengine::DISPLAY_VERSION;
     let model = if app.model().is_empty() {
         "Select Models"
     } else {

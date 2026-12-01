@@ -236,11 +236,28 @@ pub fn run_notification(rt: &Runtime, st: &SessionState, text: &str) -> Result<S
     start(rt, st, turn, text, true, false)
 }
 
-/// Store a notification of Rune's as the opening of its own turn.
+/// Store a notification of Rune's as the opening of its own turn (when the session was idle).
 fn persist_notification(rt: &Runtime, st: &SessionState, text: &str) -> Result<i64> {
+    let turn = {
+        let db = panic::lock(&rt.db);
+        db.next_turn(st.id)?
+    };
+    persist_notification_in_turn(rt, st, turn, text)?;
+    Ok(turn)
+}
+
+/// Append a notification of Rune's inside an already-running turn so mid-turn
+/// wakes (e.g. sub-agent or background task completions) never split the active
+/// turn number, never emit premature `Worked for` dividers on replay, and never
+/// truncate the turn's final answer on `/rewind`.
+fn persist_notification_in_turn(
+    rt: &Runtime,
+    st: &SessionState,
+    turn: i64,
+    text: &str,
+) -> Result<()> {
     use crate::store::sessions::{ContextKind, ContextMeta};
     let db = panic::lock(&rt.db);
-    let turn = db.next_turn(st.id)?;
     db.append_message(
         st.id,
         NewMessage::context(turn, text, ContextMeta::new(ContextKind::Notification)),
@@ -257,7 +274,7 @@ fn persist_notification(rt: &Runtime, st: &SessionState, text: &str) -> Result<i
             at: crate::store::now_ms(),
         },
     );
-    Ok(turn)
+    Ok(())
 }
 
 /// Announce a prompt a window stored before any host ran it: a promoted draft's
@@ -358,7 +375,7 @@ fn start(
             if !matches!(stop, StopReason::End | StopReason::Refused) {
                 break (stop, last);
             }
-            match take_steer_turn(rt, st) {
+            match take_steer_turn(rt, st, turn) {
                 Ok(Some(next)) => turn = next,
                 Ok(None) => break (stop, last),
                 Err(e) => {
@@ -377,12 +394,15 @@ fn start(
                 // run or starts an idle job.
                 super::Settle::Compact => {
                     if let Err(e) = compact::maybe_compact(rt, st, &st.settings(), "", true) {
-                        super::log::warn(
+                        let raw = e.raw_log_payload();
+                        super::log::record(
                             rt,
                             st.id,
+                            crate::proto::LogLevel::Warn,
                             "compact",
                             "compact_failed",
                             format!("Could not compact history: {e}"),
+                            (!raw.trim().is_empty()).then(|| serde_json::json!({ "raw": raw })),
                         );
                     }
                 }
@@ -444,6 +464,21 @@ fn finish_run(
     stop: StopReason,
     queued: Vec<super::Queued>,
 ) {
+    if stop == StopReason::Cancelled {
+        let why = st.cancel_reason();
+        let why = if why.trim().is_empty() {
+            "user or host cancel".to_string()
+        } else {
+            why
+        };
+        super::log::warn(
+            rt,
+            st.id,
+            "turn",
+            "cancelled",
+            format!("Turn {turn} cancelled by {why}."),
+        );
+    }
     store_unanswered(rt, st, queued);
     let spent = (crate::store::now_ms().saturating_sub(began) + 500) / 1000;
     if let Ok(db) = rt.db.lock() {
@@ -793,20 +828,28 @@ fn persist_queued(rt: &Runtime, st: &SessionState, queued: &super::Queued) -> Re
 }
 
 /// Drain queued messages up through the first `!` manual shell (if any),
-/// persisting each turn in FIFO order and executing that manual shell right
-/// here before the next API call. Returns the latest turn allocated, or `None`
-/// when nothing is waiting.
-fn take_steer_turn(rt: &Runtime, st: &SessionState) -> Result<Option<i64>> {
-    let mut last = None;
+/// persisting each user message as a new turn in FIFO order while keeping
+/// mid-turn Rune notifications attached to `active_turn` so they never split
+/// the active turn or truncate it on `/rewind`.
+fn take_steer_turn(rt: &Runtime, st: &SessionState, active_turn: i64) -> Result<Option<i64>> {
+    let mut current = active_turn;
+    let mut took_any = false;
     for queued in speakable(st, st.take_queued_through_manual()) {
-        // `persist_queued` announces the turn as it stores it.
-        let turn = persist_queued(rt, st, &queued)?;
-        if queued.manual_shell {
-            super::manual_shell::execute(rt, st, turn, &queued.text)?;
+        took_any = true;
+        match queued.origin {
+            super::Origin::User => {
+                let turn = persist_queued(rt, st, &queued)?;
+                if queued.manual_shell {
+                    super::manual_shell::execute(rt, st, turn, &queued.text)?;
+                }
+                current = turn;
+            }
+            super::Origin::Rune => {
+                persist_notification_in_turn(rt, st, current, &queued.text)?;
+            }
         }
-        last = Some(turn);
     }
-    Ok(last)
+    Ok(took_any.then_some(current))
 }
 
 /// Cadence B for loop warnings:
@@ -991,12 +1034,15 @@ fn drive(rt: &Runtime, st: &SessionState, mut turn: i64) -> Result<(StopReason, 
                 }
                 Err(Error::Cancelled) => return Ok((StopReason::Cancelled, turn)),
                 Err(e) => {
-                    super::log::warn(
+                    let raw = e.raw_log_payload();
+                    super::log::record(
                         rt,
                         st.id,
+                        crate::proto::LogLevel::Warn,
                         "compact",
                         e.code(),
                         format!("Could not summarise history: {e}"),
+                        (!raw.trim().is_empty()).then(|| serde_json::json!({ "raw": raw })),
                     );
                     match compact::ask_retry(rt, st, &e) {
                         // Asked for again on purpose: due or not by the
@@ -1220,7 +1266,7 @@ fn drive(rt: &Runtime, st: &SessionState, mut turn: i64) -> Result<(StopReason, 
                             output,
                             cached,
                             cost,
-                            details.reasoning,
+                            &details,
                         );
                         let warm = warm_route.as_ref().is_some_and(|(provider, model, tools)| {
                             provider == &settings.provider
@@ -1339,6 +1385,16 @@ fn drive(rt: &Runtime, st: &SessionState, mut turn: i64) -> Result<(StopReason, 
                                 continuation = None;
                                 completion = None;
                                 restart_request = true;
+                                super::log::info(
+                                    rt,
+                                    st.id,
+                                    "retry",
+                                    "settings_changed",
+                                    format!(
+                                        "Restarting request with updated model selection: {}:{}.",
+                                        latest.provider, latest.model
+                                    ),
+                                );
                                 emit(
                                     rt,
                                     Event::Retrying {
@@ -1416,6 +1472,16 @@ fn drive(rt: &Runtime, st: &SessionState, mut turn: i64) -> Result<(StopReason, 
             // Longer than the model's context: compact, once, and send again.
             // A second overflow after compacting is reported as it is.
             Err(error @ Error::ContextOverflow(_)) if !overflow_compacted => {
+                let raw = error.raw_log_payload();
+                super::log::record(
+                    rt,
+                    st.id,
+                    crate::proto::LogLevel::Warn,
+                    "context",
+                    "context_overflow",
+                    format!("Request exceeded model context limit; compacting history and retrying: {error}"),
+                    (!raw.trim().is_empty()).then(|| serde_json::json!({ "raw": raw })),
+                );
                 overflow_compacted = true;
                 overflow_rejection = Some(error);
                 continue;
@@ -1564,12 +1630,15 @@ fn drive(rt: &Runtime, st: &SessionState, mut turn: i64) -> Result<(StopReason, 
         // after the calls — runs it and asks whether to retry if it fails.
         if st.take_compaction() {
             if let Err(e) = compact::maybe_compact(rt, st, &settings, &system, true) {
-                super::log::warn(
+                let raw = e.raw_log_payload();
+                super::log::record(
                     rt,
                     st.id,
+                    crate::proto::LogLevel::Warn,
                     "compact",
                     "compact_failed",
                     format!("Could not compact history: {e}"),
+                    (!raw.trim().is_empty()).then(|| serde_json::json!({ "raw": raw })),
                 );
                 if !matches!(e, Error::Cancelled) {
                     st.ask_compaction();
@@ -1588,6 +1657,18 @@ fn drive(rt: &Runtime, st: &SessionState, mut turn: i64) -> Result<(StopReason, 
         if !descriptors.is_empty() {
             if let Err(e) = crate::perm::classifier::prepare(rt, st, turn, &settings, &descriptors)
             {
+                if !matches!(e, Error::Cancelled) {
+                    let raw = e.raw_log_payload();
+                    super::log::record(
+                        rt,
+                        st.id,
+                        crate::proto::LogLevel::Warn,
+                        "classifier",
+                        e.code(),
+                        format!("Classifier supervision unavailable: {e}"),
+                        (!raw.trim().is_empty()).then(|| serde_json::json!({ "raw": raw })),
+                    );
+                }
                 let config = crate::perm::classifier::configuration(rt);
                 for c in &mut calls {
                     if c.refusal.is_none()
@@ -1618,7 +1699,7 @@ fn drive(rt: &Runtime, st: &SessionState, mut turn: i64) -> Result<(StopReason, 
             {
                 continue;
             }
-            turn = match take_steer_turn(rt, st)? {
+            turn = match take_steer_turn(rt, st, turn)? {
                 Some(next) => next,
                 None => {
                     return Ok((
@@ -1687,6 +1768,34 @@ fn drive(rt: &Runtime, st: &SessionState, mut turn: i64) -> Result<(StopReason, 
                     // there is no report left to ask for, only a wake to await.
                     let is_bg_poll = call.name == "process_control";
                     pending_loop_warnings.push((call.name.clone(), times, firm, is_bg_poll));
+                }
+                if !finished.ok {
+                    let code = finished
+                        .detail
+                        .as_ref()
+                        .and_then(|d| d["code"].as_str())
+                        .unwrap_or("");
+                    if matches!(code, "denied" | "classifier_denied" | "jail" | "internal")
+                        || code.starts_with("classifier_")
+                    {
+                        super::log::record(
+                            rt,
+                            st.id,
+                            if code == "internal" {
+                                crate::proto::LogLevel::Error
+                            } else {
+                                crate::proto::LogLevel::Warn
+                            },
+                            if code.starts_with("classifier") {
+                                "classifier"
+                            } else {
+                                "perm"
+                            },
+                            code,
+                            format!("{}: {}", call.name, finished.summary),
+                            Some(serde_json::json!({ "text": finished.content })),
+                        );
+                    }
                 }
                 reported?;
 
@@ -1759,7 +1868,7 @@ fn drive(rt: &Runtime, st: &SessionState, mut turn: i64) -> Result<(StopReason, 
         // A steer queued while the tools were running joins the conversation
         // here: it becomes the next user turn, and the next call sees the tool
         // results and the steer together.
-        if let Some(next) = take_steer_turn(rt, st)? {
+        if let Some(next) = take_steer_turn(rt, st, turn)? {
             turn = next;
         }
     }
@@ -1769,16 +1878,19 @@ fn drive(rt: &Runtime, st: &SessionState, mut turn: i64) -> Result<(StopReason, 
 /// model learns it from the call that needs the server, which fails saying so.
 fn report_unavailable(rt: &Runtime, st: &SessionState, errors: &[serde_json::Value]) {
     for error in errors {
-        super::log::warn(
+        let server = error["server"].as_str().unwrap_or("?");
+        let stderr = st.capabilities.mcp_stderr_tail(server);
+        super::log::record(
             rt,
             st.id,
+            crate::proto::LogLevel::Warn,
             "mcp",
             "mcp_unavailable",
             format!(
-                "MCP server {} is unavailable: {}",
-                error["server"].as_str().unwrap_or("?"),
+                "MCP server {server} is unavailable: {}",
                 error["error"].as_str().unwrap_or("unknown error")
             ),
+            stderr.map(|raw| serde_json::json!({ "raw": raw })),
         );
     }
 }
@@ -2069,6 +2181,7 @@ fn settle_media(
         .iter()
         .rposition(|m| m.role == Role::User || !m.media.is_empty());
     let max_files = rt.limits.config.number("attachments.max_history_files") as usize;
+    let mut evicted_names = Vec::new();
     for (i, index) in crate::media::evictions(out, current, budget, max_files) {
         let Some(&message) = i.checked_sub(first_row).and_then(|k| ids.get(k)) else {
             continue;
@@ -2077,6 +2190,20 @@ fn settle_media(
             .jsonl
             .append_eviction(st.id, &MediaEviction { message, index })?;
         out[i].media[index].evicted = true;
+        evicted_names.push(out[i].media[index].name.clone());
+    }
+    if !evicted_names.is_empty() {
+        super::log::info(
+            rt,
+            st.id,
+            "context",
+            "media_evicted",
+            format!(
+                "Omitted {} older attachment(s) from request payload to stay within limits: {}.",
+                evicted_names.len(),
+                evicted_names.join(", ")
+            ),
+        );
     }
     Ok(())
 }

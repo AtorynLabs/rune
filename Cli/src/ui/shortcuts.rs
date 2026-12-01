@@ -88,6 +88,13 @@ pub const ALL: &[ShortcutDef] = &[
         description: "Scroll to the newest conversation row",
         kind: Kind::Global("jump_latest"),
     },
+    ShortcutDef {
+        id: "toggle_fast_scroll",
+        title: "Fast scroll",
+        default_chord: "Ctrl+F",
+        description: "Toggle faster mouse wheel scrolling",
+        kind: Kind::Global("toggle_fast_scroll"),
+    },
     // Text editing shortcuts
     ShortcutDef {
         id: "edit_line_start",
