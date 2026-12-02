@@ -54,7 +54,10 @@ fn run(args: args::Args) -> Result<(), String> {
         // without touching the home.
         Cmd::UpgradeCheck => return build::check(args.db.as_deref()),
         Cmd::Version => {
-            println!("rune {}", runeengine::VERSION);
+            // What a person reads everywhere else: the release label. The
+            // machine identifier (archives, URLs, RUNE_VERSION, the API's
+            // `version`) stays the bare semver inside `VERSION`.
+            println!("rune {}", runeengine::DISPLAY_VERSION);
             return Ok(());
         }
         Cmd::SandboxRunner { ref pipe } => {

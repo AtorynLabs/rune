@@ -3052,6 +3052,101 @@ fn confinable_shell(h: &mut Harness) {
     wait_for_ack(&h.events, 77);
 }
 
+#[test]
+fn resume_without_a_branch_keeps_the_last_one_and_refuses_foreign_writes() {
+    let fixture = json!({ "responses": [{ "chunks": [{ "text": "ok" }] }] });
+    let mut h = harness("resume-keeps-branch", fixture);
+    let project = h.project.to_string_lossy().to_string();
+
+    h.engine.handle(Command::Prompt {
+        id: 1,
+        session: h.session,
+        text: "first".into(),
+        attach: Vec::new(),
+    });
+    loop {
+        if let Event::Done { .. } = h
+            .events
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .unwrap()
+        {
+            break;
+        }
+    }
+
+    // Rewind archives the pre-rewind timeline as b1 and stays on main.
+    h.engine.handle(Command::SessionRewind {
+        id: 2,
+        session: h.session,
+        turn: 1,
+        branch: None,
+    });
+    let ack = wait_for_ack(&h.events, 2);
+    let archived = ack["branch_id"].as_str().unwrap_or_default().to_string();
+    assert_eq!(archived, "b1", "the rewind archives a safe branch");
+
+    // A window switches to the archived branch.
+    h.engine.handle(Command::SessionResume {
+        id: 3,
+        session: h.session,
+        project: Some(project.clone()),
+        branch: Some(archived.clone()),
+    });
+    let ack = wait_for_ack(&h.events, 3);
+    assert_eq!(ack["branch"].as_str(), Some(archived.as_str()));
+
+    // `/session` then Enter, `rune -resume <id>` and a detached host all send
+    // `branch: None`. That must reopen the branch last left active, never
+    // silently reset the session to `main`.
+    h.engine.handle(Command::SessionResume {
+        id: 4,
+        session: h.session,
+        project: Some(project),
+        branch: None,
+    });
+    let ack = wait_for_ack(&h.events, 4);
+    assert_eq!(
+        ack["branch"].as_str(),
+        Some(archived.as_str()),
+        "resuming without a branch keeps the session's last active branch"
+    );
+
+    // A message composed while the window showed `main` must not be written
+    // into the branch that is actually active.
+    h.engine.handle(Command::PromptSteer {
+        id: 5,
+        session: h.session,
+        text: "wrong branch".into(),
+        attach: Vec::new(),
+        branch: Some("main".into()),
+    });
+    let (accepted, error) = wait_for_ack_result(&h.events, 5);
+    assert!(!accepted, "a write from another branch must be refused");
+    assert!(
+        error.unwrap_or_default().contains("branch"),
+        "the refusal names the branch, so the window can sync and keep the text"
+    );
+
+    h.engine.handle(Command::SessionHistory {
+        id: 6,
+        session: h.session,
+    });
+    let ack = wait_for_ack(&h.events, 6);
+    let said: Vec<&str> = ack["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    assert!(
+        !said.contains(&"wrong branch"),
+        "the refused message never reached the active branch: {said:?}"
+    );
+
+    h.engine.shutdown();
+}
+
 fn wait_for_ack(rx: &std::sync::mpsc::Receiver<Event>, id: u64) -> Value {
     loop {
         match rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap() {

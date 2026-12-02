@@ -646,7 +646,8 @@ jobs:
           home="$RUNNER_TEMP/home"
           mkdir -p "$home"
           env -i HOME="$home" PATH=/usr/bin:/bin RUNE_LIBC=${{ matrix.libc }} sh -c 'curl -fsSL http://127.0.0.1:18766/Studio/install.sh | sh'
-          test "$(env -i HOME="$home" RUNE_HOME="$home/rune" PATH=/usr/bin:/bin "$home/.local/bin/rune" --version)" = "rune $version"
+          got="$(env -i HOME="$home" RUNE_HOME="$home/rune" PATH=/usr/bin:/bin "$home/.local/bin/rune" --version)"
+          case "$got" in "rune $version"|"rune $version Preview") ;; *) echo "unexpected version: $got"; exit 1;; esac
           env -i HOME="$home" RUNE_HOME="$home/rune" PATH=/usr/bin:/bin "$home/.local/bin/rune" -config check
           test -f "$home/.local/share/runeagent/LICENSE.txt"
 
@@ -701,7 +702,8 @@ jobs:
           mkdir -p "$home"
           env -i HOME="$home" PATH=/usr/bin:/bin:/usr/sbin:/sbin sh -c 'curl -fsSL http://127.0.0.1:18766/Studio/install.sh | sh' | tee "$RUNNER_TEMP/install.log"
           grep -q "for macOS $([ ${{ matrix.arch }} = aarch64 ] && echo 'Apple silicon' || echo Intel)" "$RUNNER_TEMP/install.log"
-          test "$(env -i HOME="$home" RUNE_HOME="$home/rune" PATH=/usr/bin:/bin "$home/.local/bin/rune" --version)" = "rune $version"
+          got="$(env -i HOME="$home" RUNE_HOME="$home/rune" PATH=/usr/bin:/bin "$home/.local/bin/rune" --version)"
+          case "$got" in "rune $version"|"rune $version Preview") ;; *) echo "unexpected version: $got"; exit 1;; esac
           env -i HOME="$home" RUNE_HOME="$home/rune" PATH=/usr/bin:/bin "$home/.local/bin/rune" -config check
           test -f "$home/.local/share/runeagent/LICENSE.txt"
 
@@ -793,7 +795,7 @@ jobs:
           env -i HOME="$home" PATH=/usr/bin:/bin TERM=dumb sh "$RUNNER_TEMP/install.sh" >"$out" 2>&1 ||
             { cat "$out"; exit 1; }
           got="$(env -i HOME="$home" RUNE_HOME="$home/rune" PATH=/usr/bin:/bin "$home/.local/bin/rune" --version)"
-          test "$got" = "rune $latest" || { echo "installed '$got', published 'rune $latest'"; cat "$out"; exit 1; }
+          case "$got" in "rune $version"|"rune $version Preview") ;; *) echo "unexpected version: $got"; exit 1;; esac
           echo "installed and started: $got"
           if grep -q 'is not on your PATH' "$out"; then
             grep -q 'export PATH=' "$out" || { echo "no one-line guidance printed"; cat "$out"; exit 1; }
@@ -829,7 +831,7 @@ jobs:
           $exe = Join-Path $dir 'rune.exe'
           if (-not (Test-Path -LiteralPath $exe)) { throw "no rune.exe at $exe" }
           $version = (& $exe --version | Out-String).Trim()
-          if ($version -notmatch '^rune \d+\.\d+\.\d+$') { throw "unexpected version: $version" }
+          if ($version -notmatch '^rune \d+\.\d+\.\d+( Preview)?$') { throw "unexpected version: $version" }
           $onPath = @($env:PATH -split ';' | Where-Object { $_ -and $_.TrimEnd('\') -ieq $dir.TrimEnd('\') }).Count -gt 0
           if (-not $onPath) { throw "the installer did not add $dir to this window's PATH" }
           Write-Host "::notice::installed $version and this window resolves rune"
