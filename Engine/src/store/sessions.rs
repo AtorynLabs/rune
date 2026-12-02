@@ -2077,7 +2077,10 @@ mod tests {
             "draft on main"
         );
         db.activate_branch(s.id, "b1").unwrap();
-        assert_eq!(db.jsonl.composer(s.id).unwrap().unwrap().text, "draft on b1");
+        assert_eq!(
+            db.jsonl.composer(s.id).unwrap().unwrap().text,
+            "draft on b1"
+        );
     }
 
     #[test]
