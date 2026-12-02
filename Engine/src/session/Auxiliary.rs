@@ -508,6 +508,93 @@ mod tests {
         }
     }
 
+    /// A compaction that had to retry (or rotate its key) must say so: the log
+    /// keeps the provider's failure, and the status line receives it for the
+    /// compact role, exactly like the agent's own requests (owner, 2026-12-02:
+    /// "kenapa compact bisa gagal? bukannya system retry terus?").
+    #[test]
+    fn a_compaction_retry_is_logged_and_told_to_the_status_line() {
+        let config = Configuration::default();
+        let mut settings = crate::settings::Settings::empty();
+        let mut provider = crate::settings::providers::preset("openai")
+            .unwrap()
+            .build("");
+        provider.models.push(crate::settings::providers::ModelInfo {
+            id: "fixture".into(),
+            ..Default::default()
+        });
+        let mut active = ModelSettings::for_provider(&provider);
+        active.model = "fixture".into();
+        settings.providers.list.push(provider);
+        let settings = Arc::new(Mutex::new(settings));
+        let db = Arc::new(Mutex::new(crate::store::Db::memory().unwrap()));
+        let session = crate::panic::lock(&db).create_session("/f").unwrap().id;
+        let scripted = Arc::new(
+            Scripted::from_value(
+                &json!({"responses":[{"chunks":[
+                    {"retrying": {"attempt":1,"of":4,"wait_ms":0,"rotated":true,"per_key":2,"key":2,"keys":2,"total":1,"label":"Work","reason":"rate limited","error":"429 too many requests","raw_error":"{\"status\":429}"}},
+                    {"text":"SUMMARY"}
+                ]}]}),
+                "fixture".into(),
+            )
+            .unwrap(),
+        );
+        let limits = Arc::new(crate::limits::Limits::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runtime = Runtime {
+            mcp: crate::capabilities::mcp::Runtime::new().unwrap(),
+            db: Arc::clone(&db),
+            registry: Arc::new(crate::tools::Registry::read_only(
+                limits.clone(),
+                settings.clone(),
+            )),
+            limits,
+            provider: scripted,
+            settings,
+            events: crate::session::live::Bus::new(tx),
+        };
+
+        let out = run(
+            &runtime,
+            &config,
+            Job {
+                session,
+                turn: 1,
+                role: "compact",
+                active: &active,
+                system: "summarise".into(),
+                input: "transcript".into(),
+                media: Vec::new(),
+                tools: Vec::new(),
+                cancel: Arc::new(AtomicBool::new(false)),
+                inherit: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(out.text.trim(), "SUMMARY");
+
+        let events: Vec<crate::proto::Event> = rx.try_iter().collect();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                crate::proto::Event::Retrying { reason, rotated, .. }
+                    if reason.contains("Compacting") && *rotated
+            )),
+            "the compact retry never reached the status line: {events:?}"
+        );
+
+        let logs = crate::panic::lock(&db)
+            .jsonl
+            .read_logs(session, 10)
+            .unwrap();
+        assert!(
+            logs.iter().any(|l| l.code == "retrying"
+                && l.message.contains("compact request failed")
+                && l.message.contains("429")),
+            "the provider's failure was not kept in /logs: {logs:?}"
+        );
+    }
+
     #[test]
     fn every_auxiliary_role_preserves_mandatory_reasoning_and_records_its_own_usage() {
         let config = Configuration::default();
