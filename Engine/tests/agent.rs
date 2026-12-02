@@ -1523,6 +1523,7 @@ fn prompt_steer_while_busy_is_accepted_and_injected_into_next_step() {
         session: h.session,
         text: "tambah 2".into(),
         attach: Vec::new(),
+        branch: None,
     });
 
     let steer_ack = wait_for_ack_result(&h.events, 2);
@@ -1620,6 +1621,7 @@ fn three_rapid_steers_become_three_separate_user_messages() {
             session: h.session,
             text: text.into(),
             attach: Vec::new(),
+            branch: None,
         });
     }
     for id in 2..=4 {
@@ -1702,6 +1704,7 @@ fn steer_while_busy_never_drops_the_running_answer() {
         session: h.session,
         text: "tambah 2".into(),
         attach: Vec::new(),
+        branch: None,
     });
 
     // One run: the steered continuation shares turn one's `done`, with the
@@ -1827,6 +1830,7 @@ fn steer_persists_as_user_turn_when_cancelled_and_is_remembered_in_next_chat() {
                     session: h.session,
                     text: "important steer instruction".into(),
                     attach: Vec::new(),
+                    branch: None,
                 });
                 steered = true;
                 std::thread::sleep(std::time::Duration::from_millis(300));

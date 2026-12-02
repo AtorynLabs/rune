@@ -773,6 +773,59 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
         content_rows
     };
 
+    if let Some(loading_label) = app.active_loading_label().map(String::from) {
+        let show_sidebar = split && app.transition.as_ref().is_some_and(|t| t.is_panel);
+        let right = if show_sidebar {
+            let panel_rows = (content_rows + panel_extra).saturating_sub(1);
+            let side = sidebar_content_cached(app, right_w, panel_rows);
+            app.sidebar_cols = Some((left_w as u16 + 2, cols as u16));
+            app.sidebar_last_row = (content_rows + panel_extra) as u16;
+            side
+        } else {
+            app.sidebar_cols = None;
+            SidebarSnapshot::default()
+        };
+        let content_w = if show_sidebar { text_w } else { cols };
+        let spin = pulse::spinner(app.frame);
+        let msg = format!("{ACCENT}{BOLD}{spin}{RESET}  {MUTED}{loading_label}{RESET}");
+        let msg_w = ansi::width(&msg);
+        let pad_left = content_w.saturating_sub(msg_w) / 2;
+        let centered = format!("{}{msg}", " ".repeat(pad_left));
+        let mid_row = content_rows / 2;
+        let mut lines = Vec::with_capacity(rows);
+        for i in 0..content_rows {
+            let l = if i == mid_row {
+                ansi::truncate(&centered, content_w)
+            } else {
+                String::new()
+            };
+            let line = if show_sidebar {
+                let r_tamed = right.tamed_lines.get(i).map(String::as_str).unwrap_or("");
+                beside(&l, left_w, r_tamed, right_w)
+            } else {
+                l
+            };
+            lines.push(line);
+        }
+        if top_pad && show_sidebar {
+            let r_tamed = right
+                .tamed_lines
+                .get(content_rows)
+                .map(String::as_str)
+                .unwrap_or("");
+            footer[0] = beside("", left_w, r_tamed, right_w);
+        }
+        let mut load_hits = vec![Hit::None; content_rows];
+        load_hits.extend(footer_hits);
+        load_hits.resize(lines.len() + footer.len(), Hit::None);
+        let mut load_copy = vec![Vec::new(); content_rows];
+        load_copy.extend(footer_copy);
+        lines.extend(footer);
+        app.hits = load_hits;
+        app.jump_hint = None;
+        return finish_frame(app, lines, load_copy);
+    }
+
     // The transcript is kept, not rebuilt. A reader who has scrolled up is
     // asking for history, so the whole of it is laid out at once (`whole` —
     // without it the anchor this frame must find can sit in a part of the
@@ -898,48 +951,6 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
         app.sidebar_cols = None;
         SidebarSnapshot::default()
     };
-
-    if let Some(loading_label) = app.active_loading_label() {
-        let spin = pulse::spinner(app.frame);
-        let msg = format!("{ACCENT}{BOLD}{spin}{RESET}  {MUTED}{loading_label}{RESET}");
-        let msg_w = ansi::width(&msg);
-        let pad_left = text_w.saturating_sub(msg_w) / 2;
-        let centered = format!("{}{msg}", " ".repeat(pad_left));
-        let mid_row = content_rows / 2;
-        let mut lines = Vec::with_capacity(rows);
-        for i in 0..content_rows {
-            let l = if i == mid_row {
-                ansi::truncate(&centered, text_w)
-            } else {
-                String::new()
-            };
-            let line = if split {
-                let r_tamed = right.tamed_lines.get(i).map(String::as_str).unwrap_or("");
-                beside(&l, left_w, r_tamed, right_w)
-            } else {
-                l
-            };
-            lines.push(line);
-        }
-        if top_pad && split {
-            let r_tamed = right
-                .tamed_lines
-                .get(content_rows)
-                .map(String::as_str)
-                .unwrap_or("");
-            footer[0] = beside("", left_w, r_tamed, right_w);
-        }
-        let mut load_hits = vec![Hit::None; content_rows];
-        load_hits.extend(footer_hits);
-        load_hits.resize(lines.len() + footer.len(), Hit::None);
-        let mut load_copy = vec![Vec::new(); content_rows];
-        load_copy.extend(footer_copy);
-        lines.extend(footer);
-        app.hits = load_hits;
-        app.jump_hint = None;
-        app.transcript_cache = transcript;
-        return finish_frame(app, lines, load_copy);
-    }
 
     // Each row's left column as drawn, for what is laid over it afterwards.
     let mut lefts: Vec<String> = Vec::with_capacity(content_rows);
@@ -1157,6 +1168,97 @@ fn jump_hint(app: &App, text_w: usize) -> Option<(String, u16)> {
     let label =
         format!("{RESET} {MUTED}Press {ACCENT}{BOLD}Ctrl+↓{RESET}{MUTED} Jump to latest{RESET} ");
     Some((label, first as u16))
+}
+
+pub(crate) fn paint_loading_frame(
+    rows: u16,
+    cols: u16,
+    frame_idx: usize,
+    label: &str,
+    clear: bool,
+) {
+    let rows = rows.max(6) as usize;
+    let cols = cols.max(20) as usize;
+    let mid_row = (rows.saturating_sub(2) / 2).max(1) + 1;
+    let spin = pulse::spinner(frame_idx);
+    let msg = format!("{ACCENT}{BOLD}{spin}{RESET}  {MUTED}{label}{RESET}");
+    let msg_w = ansi::width(&msg);
+    let pad_left = cols.saturating_sub(msg_w) / 2;
+    let centered = ansi::truncate(&format!("{}{msg}", " ".repeat(pad_left)), cols);
+
+    let mut out = String::with_capacity(256);
+    out.push_str("\x1b[?2026h\x1b[?25l");
+    if clear {
+        out.push_str(ansi::CLEAR_SCREEN);
+        let ver = runeengine::DISPLAY_VERSION;
+        let ver_w = ansi::width(ver);
+        if cols > ver_w + 2 {
+            let ver_pad = cols.saturating_sub(ver_w + 1);
+            out.push_str(&format!(
+                "\x1b[{rows};1H\x1b[2K{}{FAINT}{ver}{RESET}",
+                " ".repeat(ver_pad)
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "\x1b[{mid_row};1H\x1b[2K{centered}{RESET}\x1b[?2026l"
+    ));
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(out.as_bytes());
+    let _ = stdout.flush();
+}
+
+/// Run `work` on a scoped background thread while animating a smooth centered
+/// loading transition on the terminal (zero main-thread freeze, zero flicker).
+pub(crate) fn run_with_loading_transition<T: Send, F: FnOnce() -> T + Send>(
+    term: Option<&super::term::Term>,
+    label: &str,
+    show_after: std::time::Duration,
+    min_dwell: std::time::Duration,
+    work: F,
+) -> T {
+    let Some(term) = term else {
+        return work();
+    };
+    let started = std::time::Instant::now();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let done_ref = &done;
+        let handle = scope.spawn(move || {
+            let out = work();
+            done_ref.store(true, std::sync::atomic::Ordering::Release);
+            out
+        });
+        let mut shown = false;
+        let mut shown_at: Option<std::time::Instant> = None;
+        let mut frame_idx: usize = 0;
+        let mut last_size = term.size();
+        loop {
+            let now = std::time::Instant::now();
+            let finished = done.load(std::sync::atomic::Ordering::Acquire);
+            if finished {
+                match shown_at {
+                    None => break,
+                    Some(at) if now.saturating_duration_since(at) >= min_dwell => break,
+                    Some(_) => {}
+                }
+            }
+            if !shown && now.saturating_duration_since(started) >= show_after {
+                last_size = term.size();
+                paint_loading_frame(last_size.0, last_size.1, frame_idx, label, true);
+                shown = true;
+                shown_at = Some(now);
+            } else if shown {
+                let sz = term.size();
+                let resized = sz != last_size;
+                last_size = sz;
+                frame_idx = frame_idx.wrapping_add(6);
+                paint_loading_frame(sz.0, sz.1, frame_idx, label, resized);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(75));
+        }
+        handle.join().expect("loading worker panicked")
+    })
 }
 
 /// One real frame, for tests in another UI module that need the layout to have

@@ -17,7 +17,7 @@ use serde_json::Value;
 /// changed field. A frontend compares it with the `protocol` its session host
 /// reports and hands itself over to the installed build on a mismatch, instead
 /// of silently skipping lines it cannot parse.
-pub const PROTOCOL: u32 = 24;
+pub const PROTOCOL: u32 = 25;
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // FRONTEND → ENGINE
@@ -74,6 +74,8 @@ pub enum Command {
         session: i64,
         text: String,
         submission: String,
+        #[serde(default)]
+        branch: Option<String>,
     },
     #[serde(rename = "draft.shell_promote")]
     DraftShellPromote {
@@ -88,6 +90,8 @@ pub enum Command {
         session: i64,
         base: u64,
         changes: Vec<crate::store::composer::Edit>,
+        #[serde(default)]
+        branch: Option<String>,
     },
     #[serde(rename = "prompt.committed")]
     PromptCommitted {
@@ -161,6 +165,8 @@ pub enum Command {
         id: u64,
         session: i64,
         turn: i64,
+        #[serde(default)]
+        branch: Option<String>,
     },
 
     /// Stored messages of a session, oldest first.
@@ -310,6 +316,8 @@ pub enum Command {
         text: String,
         #[serde(default)]
         attach: Vec<String>,
+        #[serde(default)]
+        branch: Option<String>,
     },
 
     /// Cancel the running turn of a session. Safe to send when nothing is running.
@@ -1432,6 +1440,11 @@ pub enum Event {
         branch_id: String,
     },
 
+    /// Active branch of `session` changed (e.g. switched from another window);
+    /// connected windows reload their view and composer to stay on the active branch.
+    #[serde(rename = "session_branch_changed")]
+    SessionBranchChanged { session: i64, branch: String },
+
     /// Live summary of sub-agents in this session (`/sub-agent`).
     #[serde(rename = "sub_agents")]
     SubAgents {
@@ -1558,6 +1571,7 @@ impl Event {
             | Event::BackgroundTasks { session, .. }
             | Event::SubAgents { session, .. }
             | Event::SessionRewound { session, .. }
+            | Event::SessionBranchChanged { session, .. }
             | Event::HostUpgrading { session }
             | Event::StreamReset { session } => Some(*session),
             Event::Error { session, .. } | Event::Log { session, .. } => *session,

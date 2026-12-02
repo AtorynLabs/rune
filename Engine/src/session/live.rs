@@ -218,7 +218,7 @@ fn fold(accounts: &mut HashMap<i64, Account>, session: i64, event: &Event) {
         Event::Done { .. } => account.run = None,
         // Rewind invalidates pre-rewind cached state (tasks, file_changes, waiting
         // notifications, in-flight run) so subsequent `session.view` reads fresh store state.
-        Event::SessionRewound { .. } => {
+        Event::SessionRewound { .. } | Event::SessionBranchChanged { .. } => {
             account.run = None;
             account.waiting.clear();
             account.last.remove("tasks");

@@ -69,8 +69,14 @@ pub fn from_store(
         .filter(|c| earlier(c.created_turn))
         .collect();
     let row = db.get_session(session)?;
+    let active_branch = db
+        .jsonl
+        .read_meta(session)?
+        .and_then(|m| m.active_branch)
+        .unwrap_or_else(|| "main".into());
     Ok(json!({
         "session": session,
+        "branch": active_branch,
         "version": crate::VERSION,
         "protocol": crate::proto::PROTOCOL,
         "project": st.project,

@@ -325,11 +325,13 @@ impl App {
                     self.composition.dirty_since = None;
                     return true;
                 }
+                let active_branch = self.active_branch.clone();
                 let sent = d.call(|id| Command::ComposerEdit {
                     id,
                     session,
                     base: latest.revision,
                     changes,
+                    branch: Some(active_branch.clone()),
                 });
                 match sent {
                     Ok(data) if data["applied"].as_bool() == Some(true) => {
@@ -371,11 +373,13 @@ impl App {
         }
         self.composition.dirty_since = None;
         let base = self.composition.authoritative.clone();
+        let active_branch = self.active_branch.clone();
         let id = d.ask(|id| Command::ComposerEdit {
             id,
             session,
             base: base.revision,
             changes,
+            branch: Some(active_branch),
         });
         self.awaiting.insert(id, Awaiting::ComposerEdit);
         self.composition.flight = Some((id, base, visible));
@@ -490,6 +494,18 @@ impl App {
             .get("composer")
             .and_then(|state| serde_json::from_value::<Composer>(state.clone()).ok())
         {
+            if let Some(actual_branch) = data
+                .get("branch")
+                .and_then(|v| v.as_str())
+                .filter(|b| *b != self.active_branch)
+            {
+                self.active_branch = actual_branch.to_string();
+                self.composition.deferred.clear();
+                self.composition.dirty_since = None;
+                self.restore_composer(saved, true);
+                self.pending_rewind_reload = true;
+                return;
+            }
             let applied = data["applied"].as_bool().unwrap_or(true);
             let mut states = std::mem::take(&mut self.composition.deferred);
             if states

@@ -246,9 +246,17 @@ fn run(args: args::Args) -> Result<(), String> {
                 let project = driver::workspace(args.project.clone()).ok();
                 if ui::term::is_tty() {
                     let picked = ui::picker::pick(&mut d, project.as_deref())?;
-                    if let Some((session_id, branch_id)) = picked {
+                    if let Some((session_id, branch_id, term)) = picked {
                         let project = driver::workspace(args.project)?;
-                        return ui::run(d, project, Some(session_id), branch_id, None, None);
+                        return ui::run_with_term(
+                            d,
+                            project,
+                            Some(session_id),
+                            branch_id,
+                            None,
+                            None,
+                            Some(term),
+                        );
                     }
                     Ok(())
                 } else {

@@ -294,11 +294,13 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
                 let Some(session) = app.session else {
                     return true;
                 };
+                let active_branch = app.active_branch.clone();
                 app.note(format!("Rewinding to Turn {turn}…"));
                 app.request(d, Awaiting::Rewound { turn }, |id| Command::SessionRewind {
                     id,
                     session,
                     turn,
+                    branch: Some(active_branch),
                 });
             } else {
                 app.rewind_armed = Some(Arm {

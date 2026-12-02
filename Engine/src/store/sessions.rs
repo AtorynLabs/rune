@@ -1024,8 +1024,7 @@ impl Db {
         Ok(())
     }
 
-    pub fn activate_branch(&self, session: i64, branch: Option<&str>) -> Result<()> {
-        let target = branch.unwrap_or("main");
+    pub fn activate_branch(&self, session: i64, target: &str) -> Result<()> {
         self.sync_meta_from_db(session)?;
         let Some((previous_branch, target_meta)) = self.jsonl.activate_branch(session, target)?
         else {
@@ -1223,8 +1222,12 @@ impl Db {
             .filter(|m| m.turn <= cutoff)
             .cloned()
             .collect();
+        let first_removed_ts: Option<i64> = messages
+            .iter()
+            .filter(|m| m.turn > cutoff && m.created_at > 0)
+            .map(|m| m.created_at)
+            .min();
         let max_kept_id = kept_msgs.iter().map(|m| m.id).max().unwrap_or(0);
-        let cutoff_ts = kept_msgs.iter().map(|m| m.created_at).max().unwrap_or(0);
         self.jsonl.write_messages(session, &kept_msgs)?;
 
         let toolcalls = self.jsonl.read_toolcalls(session)?;
@@ -1249,7 +1252,18 @@ impl Db {
         let restored_tasks = Self::restore_tasks_as_of(&kept_tc, &kept_msgs);
         self.jsonl.write_tasks(session, &restored_tasks)?;
 
-        // Trim logs written after the rewound turn boundary so `/logs` stays consistent.
+        // Clear any queued pending prompts on the rewound branch (the pre-rewind
+        // composer snapshot is already preserved in `branches/<branch_id>/composer.json`).
+        if let Some(mut comp) = self.jsonl.composer(session)? {
+            comp.pending.clear();
+            comp.operations.clear();
+            comp.revision = comp.revision.saturating_add(1);
+            self.jsonl.write_composer(session, &comp)?;
+        }
+
+        // Trim logs strictly from the start of the first removed turn (`turn > cutoff`)
+        // onward so every log recorded during or after `cutoff` (before `turn > cutoff`
+        // started) remains intact in `/logs`.
         let logs = self.jsonl.read_logs(session, usize::MAX)?;
         if !logs.is_empty() {
             let kept_logs: Vec<crate::proto::LogEntry> = logs
@@ -1257,8 +1271,8 @@ impl Db {
                 .filter(|entry| {
                     if let Some(t) = entry.turn {
                         t <= cutoff
-                    } else if cutoff_ts > 0 {
-                        entry.at <= cutoff_ts
+                    } else if let Some(removed_start) = first_removed_ts {
+                        entry.at < removed_start
                     } else {
                         true
                     }
@@ -1766,9 +1780,9 @@ mod tests {
         assert_eq!(branches[1].branch_id, "b1");
         assert_eq!(branches[1].turns, 3);
 
-        db.activate_branch(s.id, Some("b1")).unwrap();
+        db.activate_branch(s.id, "b1").unwrap();
         assert_eq!(db.history(s.id).unwrap().len(), 6);
-        db.activate_branch(s.id, None).unwrap();
+        db.activate_branch(s.id, "main").unwrap();
         assert_eq!(db.history(s.id).unwrap().len(), 2);
     }
 
@@ -1981,18 +1995,89 @@ mod tests {
         assert_eq!(db.tasks(s.id).unwrap().len(), 1);
 
         // Switching to archived branch `b1` restores full turn 1+2 usage, files, and plan!
-        db.activate_branch(s.id, Some("b1")).unwrap();
+        db.activate_branch(s.id, "b1").unwrap();
         let b1_usage = db.session_usage(s.id, &prices).unwrap();
         assert_eq!(b1_usage.tok_in, 6000);
         assert_eq!(db.session_files(s.id).unwrap().len(), 2);
         assert_eq!(db.tasks(s.id).unwrap().len(), 2);
 
         // Switching back to `main` restores exact turn 1 usage, files, and plan with zero leakage!
-        db.activate_branch(s.id, Some("main")).unwrap();
+        db.activate_branch(s.id, "main").unwrap();
         let back_usage = db.session_usage(s.id, &prices).unwrap();
         assert_eq!(back_usage.tok_in, 1000);
         assert_eq!(db.session_files(s.id).unwrap().len(), 1);
         assert_eq!(db.tasks(s.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rewind_keeps_logs_written_during_the_cutoff_turn_and_drops_later_ones() {
+        let db = Db::memory().unwrap();
+        let s = db.create_session("/tmp/proj-logs-rewind").unwrap();
+        db.append_message(s.id, NewMessage::plain(1, Role::User, "first"))
+            .unwrap();
+        db.append_message(s.id, NewMessage::plain(2, Role::User, "second"))
+            .unwrap();
+        let removed_at = db
+            .history(s.id)
+            .unwrap()
+            .into_iter()
+            .find(|m| m.turn == 2)
+            .map(|m| m.created_at)
+            .expect("second turn");
+        let entry = |at: i64, message: &str| crate::proto::LogEntry {
+            at,
+            level: crate::proto::LogLevel::Info,
+            source: "test".into(),
+            code: "line".into(),
+            message: message.into(),
+            turn: None,
+            detail: None,
+        };
+        // One line belongs to the turn we keep; the other was written after the
+        // first removed turn had already started.
+        db.jsonl
+            .append_log(s.id, &entry(removed_at - 1_000, "kept"))
+            .unwrap();
+        db.jsonl
+            .append_log(s.id, &entry(removed_at + 1_000, "trimmed"))
+            .unwrap();
+
+        db.create_safe_branch_and_rewind(s.id, 1).unwrap();
+
+        let logs = db.jsonl.read_logs(s.id, usize::MAX).unwrap();
+        let messages: Vec<&str> = logs.iter().map(|l| l.message.as_str()).collect();
+        assert_eq!(messages, vec!["kept"], "the cutoff turn's log was trimmed");
+    }
+
+    #[test]
+    fn switching_branches_keeps_each_branch_composer_draft() {
+        let db = Db::memory().unwrap();
+        let s = db.create_session("/tmp/proj-branch-draft").unwrap();
+        db.append_message(s.id, NewMessage::plain(1, Role::User, "first"))
+            .unwrap();
+        db.append_message(s.id, NewMessage::plain(2, Role::User, "second"))
+            .unwrap();
+        let mut main_draft = db.jsonl.composer(s.id).unwrap().unwrap_or_default();
+        main_draft.text = "draft on main".into();
+        db.jsonl.write_composer(s.id, &main_draft).unwrap();
+
+        db.create_safe_branch_and_rewind(s.id, 1).unwrap();
+        db.activate_branch(s.id, "b1").unwrap();
+        let mut b1_draft = db.jsonl.composer(s.id).unwrap().unwrap_or_default();
+        assert_eq!(
+            b1_draft.text, "draft on main",
+            "the archived branch keeps the draft that existed at rewind time"
+        );
+        b1_draft.text = "draft on b1".into();
+        db.jsonl.write_composer(s.id, &b1_draft).unwrap();
+
+        db.activate_branch(s.id, "main").unwrap();
+        assert_eq!(
+            db.jsonl.composer(s.id).unwrap().unwrap().text,
+            "draft on main"
+        );
+        db.activate_branch(s.id, "b1").unwrap();
+        assert_eq!(db.jsonl.composer(s.id).unwrap().unwrap().text, "draft on b1");
     }
 
     #[test]

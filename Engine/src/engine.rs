@@ -625,9 +625,31 @@ impl Engine {
                 session,
                 base,
                 changes,
+                branch,
             } => {
                 let state = self.resume(session)?;
                 let db = panic::lock(&self.rt.db);
+                if let Some(ref expected) = branch {
+                    let actual = db
+                        .jsonl
+                        .read_meta(session)?
+                        .and_then(|m| m.active_branch)
+                        .unwrap_or_else(|| "main".into());
+                    if *expected != actual {
+                        let composer = db.jsonl.composer(session)?.unwrap_or_else(|| {
+                            crate::store::composer::Composer {
+                                settings: state.state.settings(),
+                                mode: state.state.mode().as_str().into(),
+                                ..Default::default()
+                            }
+                        });
+                        return Ok(Some(json!({
+                            "applied": false,
+                            "branch": actual,
+                            "composer": composer
+                        })));
+                    }
+                }
                 let composer = db.jsonl.composer(session)?.unwrap_or_else(|| {
                     crate::store::composer::Composer {
                         settings: state.state.settings(),
@@ -820,6 +842,9 @@ impl Engine {
                             "Nothing to compact: no older complete part of the history can be summarised safely.",
                         ),
                         Err(e) => {
+                            let is_user_cancel = matches!(e, Error::Cancelled)
+                                && state.cancel_reason() == "the stop key";
+                            let msg = format!("Could not compact history: {e}");
                             let raw = e.raw_log_payload();
                             log::record(
                                 &rt,
@@ -827,9 +852,16 @@ impl Engine {
                                 crate::proto::LogLevel::Warn,
                                 "compact",
                                 "compact_failed",
-                                format!("Could not compact history: {e}"),
+                                msg.clone(),
                                 (!raw.trim().is_empty()).then(|| json!({ "raw": raw })),
                             );
+                            if !is_user_cancel {
+                                let _ = rt.events.send(Event::Error {
+                                    session: Some(session),
+                                    code: "compact_failed".into(),
+                                    message: msg,
+                                });
+                            }
                         }
                     }
                 });
@@ -861,13 +893,7 @@ impl Engine {
                         .read_meta(session)?
                         .and_then(|m| m.active_branch)
                         .unwrap_or_else(|| "main".into());
-                    if let Some(ref b) = requested_branch {
-                        prev != *b
-                    } else if project.is_some() {
-                        prev != "main"
-                    } else {
-                        false
-                    }
+                    requested_branch.as_ref().is_some_and(|b| prev != *b)
                 };
                 if will_switch_branch {
                     if let Some(existing) = self.sessions.get(&session) {
@@ -875,8 +901,7 @@ impl Engine {
                         if existing.state.is_busy() {
                             existing
                                 .state
-                                .cancel
-                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                                .request_cancel_because("switching session branch");
                             if let Some(handle) = self.running.remove(&session) {
                                 let _ = handle.join();
                             }
@@ -895,6 +920,7 @@ impl Engine {
                     session_project,
                     active_branch,
                     switched_branch,
+                    branch_composer,
                 ) = {
                     let db = panic::lock(&self.rt.db);
                     let row = db.get_session(session)?;
@@ -920,16 +946,8 @@ impl Engine {
                             .read_meta(session)?
                             .and_then(|m| m.active_branch)
                             .unwrap_or_else(|| "main".into());
-                        db.activate_branch(session, Some(b.as_str()))?;
+                        db.activate_branch(session, b.as_str())?;
                         prev != *b
-                    } else if project.is_some() {
-                        let prev = db
-                            .jsonl
-                            .read_meta(session)?
-                            .and_then(|m| m.active_branch)
-                            .unwrap_or_else(|| "main".into());
-                        db.activate_branch(session, None)?;
-                        prev != "main"
                     } else {
                         false
                     };
@@ -938,6 +956,14 @@ impl Engine {
                         .read_meta(session)?
                         .and_then(|m| m.active_branch)
                         .unwrap_or_else(|| "main".into());
+                    let branch_composer = switched_branch
+                        .then(|| db.jsonl.composer(session).ok().flatten())
+                        .flatten();
+                    let row = if switched_branch {
+                        db.get_session(session)?
+                    } else {
+                        row
+                    };
                     let usage = db.session_usage(session, &prices).ok();
                     let toolcalls = db.count_toolcalls(session).unwrap_or(0);
                     let assistants = db.count_assistant_messages(session).unwrap_or(0);
@@ -952,6 +978,7 @@ impl Engine {
                         row.project,
                         meta_branch,
                         switched_branch,
+                        branch_composer,
                     )
                 };
                 let _ = session_project;
@@ -976,6 +1003,24 @@ impl Engine {
                     crate::perm::classifier::session_status(&self.rt, &s.state).ok();
                 if switched_branch {
                     s.state.checkpoints.clear_tallies(session);
+                    crate::session::log::info(
+                        &self.rt,
+                        session,
+                        "branch",
+                        "branch_switched",
+                        format!("Switched session to branch {active_branch}."),
+                    );
+                    let _ = self.rt.events.send(Event::SessionBranchChanged {
+                        session,
+                        branch: active_branch.clone(),
+                    });
+                    if let Some(comp) = branch_composer {
+                        self.emit(Event::Composer {
+                            session,
+                            request: 0,
+                            composer: Box::new(comp),
+                        });
+                    }
                 }
                 let file_changes = if switched_branch {
                     s.state.files.force_refresh(&self.rt, &s.state)?
@@ -1014,13 +1059,19 @@ impl Engine {
                 Ok(Some(serde_json::to_value(preview)?))
             }
 
-            Command::SessionRewind { session, turn, .. } => {
+            Command::SessionRewind {
+                session,
+                turn,
+                branch,
+                ..
+            } => {
+                if let Some(ref expected) = branch {
+                    self.ensure_active_branch(session, expected)?;
+                }
                 let s = self.resume(session)?;
                 s.state.sub_agents.stop_all();
                 if s.state.is_busy() {
-                    s.state
-                        .cancel
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    s.state.request_cancel_because("session rewind");
                     if let Some(handle) = self.running.remove(&session) {
                         let _ = handle.join();
                     }
@@ -1032,12 +1083,15 @@ impl Engine {
                     let db = panic::lock(&self.rt.db);
                     db.create_safe_branch_and_rewind(session, turn)?
                 };
-                let active_branch = {
+                let (active_branch, rewound_composer) = {
                     let db = panic::lock(&self.rt.db);
-                    db.jsonl
+                    let active = db
+                        .jsonl
                         .read_meta(session)?
                         .and_then(|m| m.active_branch)
-                        .unwrap_or_else(|| "main".into())
+                        .unwrap_or_else(|| "main".into());
+                    let comp = db.jsonl.composer(session)?;
+                    (active, comp)
                 };
                 let restored_files = {
                     let jail = s.state.jail();
@@ -1063,6 +1117,13 @@ impl Engine {
                     turn,
                     branch_id: branch_id.clone(),
                 });
+                if let Some(comp) = rewound_composer {
+                    self.emit(Event::Composer {
+                        session,
+                        request: 0,
+                        composer: Box::new(comp),
+                    });
+                }
                 let file_changes = s.state.files.force_refresh(&self.rt, &s.state)?;
                 let _ = self.rt.events.send(Event::Tasks {
                     session,
@@ -1183,19 +1244,21 @@ impl Engine {
                 text,
                 attach,
                 ..
-            }
-            | Command::PromptSteer {
+            } => self.submit_frontend(session, text, attach, None, None),
+            Command::PromptSteer {
                 session,
                 text,
                 attach,
+                branch,
                 ..
-            } => self.submit_frontend(session, text, attach, None),
+            } => self.submit_frontend(session, text, attach, None, branch),
             Command::ShellSubmit {
                 session,
                 text,
                 submission,
+                branch,
                 ..
-            } => self.submit_frontend(session, text, Vec::new(), Some(submission)),
+            } => self.submit_frontend(session, text, Vec::new(), Some(submission), branch),
 
             Command::Cancel { session, call, .. } => {
                 let s = self.session(session)?;
@@ -2352,13 +2415,31 @@ impl Engine {
         })))
     }
 
+    fn ensure_active_branch(&self, session: i64, expected: &str) -> Result<()> {
+        let actual = panic::lock(&self.rt.db)
+            .jsonl
+            .read_meta(session)?
+            .and_then(|m| m.active_branch)
+            .unwrap_or_else(|| "main".into());
+        if actual != expected {
+            return Err(Error::invalid(format!(
+                "Session #{session} is currently on branch `{actual}`, not `{expected}`. Switch branches or wait for this window to sync before sending."
+            )));
+        }
+        Ok(())
+    }
+
     fn submit_frontend(
         &mut self,
         session: i64,
         text: String,
         attach: Vec<String>,
         manual_request: Option<String>,
+        expected_branch: Option<String>,
     ) -> Result<Option<Value>> {
+        if let Some(ref expected) = expected_branch {
+            self.ensure_active_branch(session, expected)?;
+        }
         let s = self.session(session)?;
         let manual_shell = manual_request.is_some();
         if manual_shell {

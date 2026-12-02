@@ -250,6 +250,7 @@ pub fn run(rt: &Runtime, config: &Configuration, job: Job<'_>) -> Result<Output>
     let mut usage = None;
     let mut overflow = false;
     let mut bytes = 0usize;
+    let mut logged_attempt: Option<u32> = None;
     let max = config.number("network.max_event_size") as usize;
     let start = Instant::now();
     let result = rt.provider.stream(&request, &mut |chunk| {
@@ -289,6 +290,66 @@ pub fn run(rt: &Runtime, config: &Configuration, job: Job<'_>) -> Result<Output>
                 output.calls.clear();
                 bytes = 0;
                 overflow = false;
+            }
+            Chunk::Retrying {
+                attempt,
+                of,
+                wait_ms,
+                rotated,
+                reason,
+                error,
+                raw_error,
+                per_key,
+                key,
+                keys,
+                label,
+                total,
+            } => {
+                if logged_attempt != Some(total) {
+                    logged_attempt = Some(total);
+                    let raw_body = raw_error
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(error.as_str());
+                    super::log::record(
+                        rt,
+                        job.session,
+                        crate::proto::LogLevel::Warn,
+                        "retry",
+                        "retrying",
+                        format!(
+                            "{} request failed: {error}; attempt {attempt} of {per_key} on {} ({total} of {of} overall) in {}s{}.",
+                            job.role,
+                            if label.is_empty() {
+                                format!("key {key} of {keys}")
+                            } else {
+                                format!("{label}, key {key} of {keys}")
+                            },
+                            wait_ms.div_ceil(1000),
+                            if rotated { " with the next API key" } else { "" }
+                        ),
+                        Some(serde_json::json!({
+                            "role": job.role,
+                            "reason": reason,
+                            "raw": raw_body,
+                        })),
+                    );
+                }
+                if job.role == "compact" {
+                    let _ = rt.events.send(crate::proto::Event::Retrying {
+                        session: job.session,
+                        attempt,
+                        of,
+                        wait_ms,
+                        rotated,
+                        reason: format!("Compacting · {reason}"),
+                        per_key,
+                        key,
+                        keys,
+                        label,
+                        total,
+                    });
+                }
             }
             _ => {}
         }

@@ -5704,8 +5704,8 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
                     .unwrap_or(0);
                 if action == CHOICES_FOCUS {
                     let e = app.preferences.editor.as_mut().unwrap();
-                    e.confirm_apply_at = None;
                     if e.is_multi_choice() {
+                        e.confirm_apply_at = None;
                         if let Some(choice) = e.choices.get(e.cursor).cloned() {
                             if choice == "+ Add new..." {
                                 if let Field::ModelCustomReasoning { provider, model } =
@@ -5731,8 +5731,12 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
                             toggle_tool(&mut e.text, &choice);
                         }
                         return true;
-                    } else if let Some(choice) = e.choices.get(e.cursor).cloned() {
+                    }
+                    if let Some(choice) = e.choices.get(e.cursor).cloned() {
                         e.text = choice;
+                    }
+                    if e.is_aux() {
+                        e.button = 0;
                     }
                     if check_aux_confirmation(app) {
                         save_editor(app, d);
@@ -5786,7 +5790,6 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
             }
             Key::Down | Key::Up | Key::PageUp | Key::PageDown => {
                 let e = app.preferences.editor.as_mut().unwrap();
-                e.confirm_apply_at = None;
                 let choices = e.choices.len();
                 let buttons = if e.clearable { 3 } else { 2 };
                 let total = choices + buttons;
@@ -5807,10 +5810,10 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
                 if next < choices {
                     e.button = CHOICES_FOCUS;
                     e.cursor = next;
-                    if !e.is_multi_choice() {
-                        e.text = e.choices[next].clone();
-                    }
                 } else {
+                    // Moving focus to Apply/Cancel/Use default never rewrites the
+                    // chosen value (owner, 2026-12-02: it always landed on the
+                    // last item, so a lower effort could not be applied).
                     e.button = next - choices;
                 }
             }
@@ -5847,7 +5850,8 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
                     e.button = CHOICES_FOCUS;
                 }
             }
-            // Space, Left, and Right cycle the choice in single-choice lists.
+            // Space checks the focused item (or cycles when already checked);
+            // Left and Right cycle the checked choice across the list.
             Key::Left | Key::Right | Key::Char(' ')
                 if app
                     .preferences
@@ -5857,6 +5861,14 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
             {
                 let e = app.preferences.editor.as_mut().unwrap();
                 e.confirm_apply_at = None;
+                if *key == Key::Char(' ') && e.button == CHOICES_FOCUS {
+                    if let Some(focused) = e.choices.get(e.cursor).cloned() {
+                        if e.text != focused {
+                            e.text = focused;
+                            return true;
+                        }
+                    }
+                }
                 let at = e.choices.iter().position(|v| v == &e.text).unwrap_or(0);
                 let next = if *key == Key::Left {
                     (at + e.choices.len() - 1) % e.choices.len()
@@ -11577,10 +11589,14 @@ mod tests {
         assert_eq!(ed.choices, vec!["off", "on"]);
         assert_eq!(ed.cursor, 1);
 
-        // Move cursor down to "off"
+        // Move the highlight to "off": the value itself is untouched until Enter.
         app.on_key(Key::Up, &mut d);
         assert_eq!(app.preferences.editor.as_ref().unwrap().cursor, 0);
-        assert_eq!(app.preferences.editor.as_ref().unwrap().text, "off");
+        assert_eq!(
+            app.preferences.editor.as_ref().unwrap().text,
+            "on",
+            "the arrows move the highlight, not the chosen value"
+        );
 
         // Press Enter on "off" -> MUST SAVE AND CLOSE IMMEDIATELY!
         app.on_key(Key::Enter, &mut d);
@@ -12386,6 +12402,43 @@ mod tests {
             0,
             "PageUp returns to the first tool"
         );
+        d.engine.shutdown();
+    }
+
+    /// Walking the arrow keys down to Apply must not silently replace the
+    /// choice with the last item; Enter on a focused item selects it, Apply
+    /// commits it (owner, 2026-12-02: thinking effort always landed on `max`).
+    #[test]
+    fn arrows_to_apply_never_overwrite_a_single_choice() {
+        let mut app = app();
+        let mut d = super::super::test_driver("preferences-choice-apply");
+        app.preferences.navigate(Page::Generation);
+        settle(&mut app);
+        let row = rows(&app)
+            .into_iter()
+            .find(|r| matches!(&r.kind, Kind::Edit(Field::Global(k)) if k == "classifier.enabled"))
+            .expect("classifier.enabled row");
+        open(&mut app, &row, &mut d);
+
+        let first = app.preferences.editor.as_ref().unwrap().choices[0].clone();
+        let last = app.preferences.editor.as_ref().unwrap().choices[1].clone();
+        {
+            let e = app.preferences.editor.as_mut().unwrap();
+            e.text = first.clone();
+            e.cursor = 0;
+            e.button = CHOICES_FOCUS;
+        }
+
+        // One Down reaches the last item, the next reaches Apply.
+        app.on_key(Key::Down, &mut d);
+        app.on_key(Key::Down, &mut d);
+        let e = app.preferences.editor.as_ref().unwrap();
+        assert_eq!(e.button, 0, "focus reached Apply");
+        assert_eq!(e.text, first, "moving to Apply must keep the chosen value");
+        assert_ne!(e.text, last, "the last item was written over the choice");
+
+        // Enter on Apply commits the choice that was actually chosen.
+        app.on_key(Key::Enter, &mut d);
         d.engine.shutdown();
     }
 

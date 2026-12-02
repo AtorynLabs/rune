@@ -160,6 +160,7 @@ pub struct Transition {
     pub ready_view: Option<Value>,
     pub done: bool,
     pub is_panel: bool,
+    pub was_drawn: bool,
 }
 
 impl Transition {
@@ -842,99 +843,217 @@ impl App {
     }
 }
 
+type StartupLoad = (
+    Option<i64>,
+    Option<Value>,
+    runeengine::proto::SandboxReport,
+    Value,
+    Option<Value>,
+    Option<runeengine::store::composer::Composer>,
+    Option<Result<Value, String>>,
+    Option<Value>,
+);
+
+/// The old connection and what switching a session/branch read: the resume, the
+/// view, and the branch's own composer.
+type SwitchLoad = (
+    Option<crate::session_ipc::SessionClient>,
+    i64,
+    Value,
+    Result<Value, String>,
+    Option<runeengine::store::composer::Composer>,
+);
+
 /// Open the window. `handed` is what a previous window handed over when it
 /// activated this build (`crate::handover`); `refused` says why a handover
 /// could not be read, when one could not.
 pub fn run(
-    mut d: Driver,
+    d: Driver,
     project: String,
     resume: Option<i64>,
     branch: Option<String>,
     handed: Option<crate::handover::Window>,
     refused: Option<String>,
 ) -> Result<(), String> {
-    if !term::is_tty() {
+    run_with_term(d, project, resume, branch, handed, refused, None)
+}
+
+pub fn run_with_term(
+    mut d: Driver,
+    project: String,
+    resume: Option<i64>,
+    branch: Option<String>,
+    handed: Option<crate::handover::Window>,
+    refused: Option<String>,
+    existing_term: Option<term::Term>,
+) -> Result<(), String> {
+    if existing_term.is_none() && !term::is_tty() {
         return Err(
             "rune's screen needs a terminal. Use `rune -p \"…\"` in a pipe, or `rune -host`."
                 .into(),
         );
     }
 
-    // One resume answers everything: the session id, the session's mode,
-    // title, tallies, usage and its file ledger. It used to be asked for
-    // twice — once for the id, once for the payload — and the file ledger
-    // means each ask re-reads every changed file and diffs it, so the
-    // duplication was the single largest line on the startup clock.
-    let (session, resume_res) = match resume {
-        Some(id) => {
-            #[cfg(not(test))]
-            {
-                // Back from its own handover, this window's host is most likely
-                // between builds too: it is looked for as a reconnecting window
-                // looks, patiently, before another is started beside it.
-                let found = if handed.is_some() {
-                    crate::driver::find_host(id, crate::driver::RESUME_DEADLINE)
-                } else {
-                    crate::session_ipc::SessionClient::connect(id).ok()
-                };
-                if let Some((client, rx)) = found {
-                    d.client = Some(client);
-                    let local = std::mem::replace(&mut d.events, rx);
-                    d.local_events = Some(local);
-                } else {
-                    d.attach_detached(id, &project)?;
-                }
-            }
-            let (id, res) = match d.resume_branch(id, Some(project.clone()), branch.clone()) {
-                Ok(pair) => pair,
-                #[cfg(not(test))]
-                Err(e)
-                    if d.client.is_some()
-                        && !e.starts_with("not found:")
-                        && !e.starts_with("invalid:") =>
-                {
-                    if let Some(old) = d.client.take() {
-                        old.disconnect();
-                    }
-                    // A timeout does not prove the owner is dead. Never unlink
-                    // its socket and start a second writer for the same session.
-                    return Err(format!(
-                        "Session #{id} host did not complete resume: {e}. The existing host and session data were left untouched."
-                    ));
-                }
-                Err(e) => return Err(e),
-            };
-            (Some(id), Some(res))
+    let initial_limits = settings_home()
+        .and_then(|home| runeengine::limits::Limits::load(&home))
+        .unwrap_or_default();
+    if let Some(tm) = theme::ThemeMode::parse(&initial_limits.theme()) {
+        theme::set_theme(tm);
+    }
+    term::guard_panics();
+    let mut terminal = match existing_term {
+        Some(t) => {
+            term::set_mouse(initial_limits.mouse());
+            Some(t)
         }
-        None => {
-            let data = d.call(|id| Command::DraftOpen {
-                id,
-                project: project.clone(),
-                token: handed.as_ref().and_then(|w| w.draft.clone()),
-            })?;
-            (None, Some(data))
+        None => Some(term::enter_or_report(initial_limits.mouse())?),
+    };
+
+    let startup_label = match (resume, branch.as_deref()) {
+        (Some(id), Some(b)) if b != "main" => format!("Loading session #{id} (branch {b})…"),
+        (Some(id), _) => format!("Loading session #{id}…"),
+        (None, _) => "Starting Rune…".to_string(),
+    };
+    let (show_after, min_dwell) = if resume.is_some() && handed.is_none() {
+        (Duration::ZERO, Duration::from_millis(280))
+    } else {
+        (Duration::from_millis(120), Duration::from_millis(200))
+    };
+    let handed_token = handed.as_ref().and_then(|w| w.draft.clone());
+    #[cfg(not(test))]
+    let is_handover = handed.is_some();
+    let project_for_load = project.clone();
+    let branch_for_load = branch.clone();
+
+    let loaded = draw::run_with_loading_transition(
+        terminal.as_ref(),
+        &startup_label,
+        show_after,
+        min_dwell,
+        || -> Result<StartupLoad, String> {
+            let (session, resume_res) = match resume {
+                Some(id) => {
+                    #[cfg(not(test))]
+                    {
+                        let found = if is_handover {
+                            crate::driver::find_host(id, crate::driver::RESUME_DEADLINE)
+                        } else {
+                            crate::session_ipc::SessionClient::connect(id).ok()
+                        };
+                        if let Some((client, rx)) = found {
+                            d.client = Some(client);
+                            let local = std::mem::replace(&mut d.events, rx);
+                            d.local_events = Some(local);
+                        } else {
+                            d.attach_detached(id, &project_for_load)?;
+                        }
+                    }
+                    let (id, res) = match d.resume_branch(
+                        id,
+                        Some(project_for_load.clone()),
+                        branch_for_load.clone(),
+                    ) {
+                        Ok(pair) => pair,
+                        #[cfg(not(test))]
+                        Err(e)
+                            if d.client.is_some()
+                                && !e.starts_with("not found:")
+                                && !e.starts_with("invalid:") =>
+                        {
+                            if let Some(old) = d.client.take() {
+                                old.disconnect();
+                            }
+                            return Err(format!(
+                                "Session #{id} host did not complete resume: {e}. The existing host and session data were left untouched."
+                            ));
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    (Some(id), Some(res))
+                }
+                None => {
+                    let data = d.call(|id| Command::DraftOpen {
+                        id,
+                        project: project_for_load.clone(),
+                        token: handed_token,
+                    })?;
+                    (None, Some(data))
+                }
+            };
+            #[cfg(not(test))]
+            if let Some(session) = session.filter(|_| d.client.is_none()) {
+                d.attach_detached(session, &project_for_load)?;
+            }
+            let report = session
+                .and_then(|session| d.engine.sandbox_of(session).ok())
+                .map(|s| s.report().clone())
+                .unwrap_or_else(|| runeengine::proto::SandboxReport {
+                    kind: "none".into(),
+                    abi: 0,
+                    enforced: false,
+                    reason: None,
+                    escapes: Vec::new(),
+                });
+            let providers = d
+                .call(|id| Command::ProviderList { id })
+                .unwrap_or(Value::Null);
+            let (session_settings, session_composer, session_view, session_hist) =
+                if let Some(sid) = session {
+                    let st = Some(
+                        d.call(|id| Command::SettingsGet { id, session: sid })
+                            .unwrap_or(Value::Null),
+                    );
+                    let comp = d
+                        .call(|id| Command::ComposerGet { id, session: sid })
+                        .ok()
+                        .and_then(|saved| {
+                            saved
+                                .get("composer")
+                                .and_then(|state| serde_json::from_value(state.clone()).ok())
+                        });
+                    let vw = Some(d.view(sid));
+                    let hist = d
+                        .call(|id| Command::SessionHistory { id, session: sid })
+                        .ok();
+                    (st, comp, vw, hist)
+                } else {
+                    (None, None, None, None)
+                };
+            Ok((
+                session,
+                resume_res,
+                report,
+                providers,
+                session_settings,
+                session_composer,
+                session_view,
+                session_hist,
+            ))
+        },
+    );
+
+    let (
+        session,
+        resume_res,
+        report,
+        providers,
+        session_settings,
+        session_composer,
+        session_view,
+        session_hist,
+    ) = match loaded {
+        Ok(tuple) => tuple,
+        Err(e) => {
+            drop(terminal);
+            return Err(e);
         }
     };
-    #[cfg(not(test))]
-    if let Some(session) = session.filter(|_| d.client.is_none()) {
-        d.attach_detached(session, &project)?;
-    }
-    let report = session
-        .and_then(|session| d.engine.sandbox_of(session).ok())
-        .map(|s| s.report().clone())
-        .unwrap_or_else(|| runeengine::proto::SandboxReport {
-            kind: "none".into(),
-            abi: 0,
-            enforced: false,
-            reason: None,
-            escapes: Vec::new(),
-        });
 
     let mut app = App::new(session, project, &report);
     if handed.is_some() {
         app.note_transition(format!(
             "Rune CLI updated to v{} (live).",
-            runeengine::VERSION
+            runeengine::DISPLAY_VERSION
         ));
     }
     if let Some(why) = refused {
@@ -943,32 +1062,24 @@ pub fn run(
         ));
     }
     theme::set_theme(app.theme);
-    // Through the same door the ack takes, so the first frame is not missing
-    // what every later one has: the context meter had no denominator until the
-    // user happened to change a setting.
-    app.providers = d
-        .call(|id| Command::ProviderList { id })
-        .unwrap_or(Value::Null);
-    if let Some(session) = session {
-        app.take_settings(
-            d.call(|id| Command::SettingsGet { id, session })
-                .unwrap_or(Value::Null),
-        );
-        if let Ok(saved) = d.call(|id| Command::ComposerGet { id, session }) {
-            if let Some(composer) = saved
-                .get("composer")
-                .and_then(|state| serde_json::from_value(state.clone()).ok())
-            {
-                app.restore_composer(composer, true);
-            }
+    app.providers = providers;
+    if session.is_some() {
+        if let Some(st) = session_settings {
+            app.take_settings(st);
+        }
+        if let Some(composer) = session_composer {
+            app.restore_composer(composer, true);
         }
     } else if let Some(saved) = resume_res.as_ref() {
-        let draft =
-            serde_json::from_value(saved["draft"].clone()).map_err(|error| error.to_string())?;
+        let draft = match serde_json::from_value(saved["draft"].clone()) {
+            Ok(d) => d,
+            Err(error) => {
+                drop(terminal);
+                return Err(error.to_string());
+            }
+        };
         app.take_draft(draft, saved.get("settings").cloned());
     }
-    // Over whatever the composer restored: what was on screen a moment ago
-    // is what the person was looking at.
     if let Some(window) = handed {
         app.restore_handover(window);
     }
@@ -985,22 +1096,14 @@ pub fn run(
             app.active_branch = b.to_string();
         }
     }
-    // Everything else the screen shows of the session — the state, the
-    // conversation, and the turn that may be running right now — is the
-    // engine's one answer, taken at one place in the stream.
-    if let Some(session) = session {
-        match d.view(session) {
+    if let Some(vw) = session_view {
+        match vw {
             Ok(view) => app.apply_view(&view),
             Err(e) => app.note(format!("Could not read the session: {e}")),
         }
     }
-    // Pre-populate prompt history from this session alone: pgup replays what
-    // was said *here*, never what the workspace's other sessions said. A new
-    // session therefore starts with a composer that has nothing behind it.
-    // (`replay` above has already filled this on a resume; the fetch below is
-    // the belt for the paths it does not cover.)
-    if let Some(session) = session.filter(|_| app.prompt_history.is_empty()) {
-        if let Ok(hist) = d.call(|id| Command::SessionHistory { id, session }) {
+    if session.is_some() && app.prompt_history.is_empty() {
+        if let Some(hist) = session_hist {
             if let Some(msgs) = hist["messages"].as_array() {
                 for m in msgs {
                     if m["role"].as_str() == Some("user") {
@@ -1017,8 +1120,6 @@ pub fn run(
         }
     }
 
-    term::guard_panics();
-    let mut terminal = Some(term::enter_or_report(app.mouse)?);
     let (tx, rx) = channel::<Msg>();
     for ev in std::mem::take(&mut d.pending_events) {
         let _ = tx.send(Msg::Event(ev));
@@ -1204,14 +1305,9 @@ pub fn run(
             return Ok(());
         }
         let switched = if let Some((target, branch)) = app.pending_session_switch.take() {
-            let label = match &branch {
-                Some(b) if b != "main" => format!("Loading session #{target} (branch {b})…"),
-                _ => format!("Loading session #{target}…"),
-            };
             app.session_picker = None;
-            app.begin_transition(label, Duration::from_millis(320));
-            let _ = screen.paint(&mut app, rows, cols, true);
-            if app.switch_session_branch(target, branch, &mut d) {
+            app.transition = None;
+            if app.switch_session_branch_animated(target, branch, &mut d, terminal.as_ref()) {
                 for event in std::mem::take(&mut d.pending_events) {
                     app.on_event(event);
                 }
@@ -1220,10 +1316,11 @@ pub fn run(
                     std::mem::replace(&mut d.events, channel().1),
                     Some(target),
                 );
+                app.resync = true;
                 repaint = true;
                 true
             } else {
-                app.transition = None;
+                app.resync = true;
                 repaint = true;
                 false
             }
@@ -1685,7 +1782,7 @@ fn finish_reconnect(
             id,
             session,
             project: Some(app.project.clone()),
-            branch: (app.active_branch != "main").then(|| app.active_branch.clone()),
+            branch: None,
         },
     );
     // The window was away: what the stream said meanwhile it never heard. Its
@@ -2162,14 +2259,28 @@ impl App {
         self.switch_session_branch(target_session, None, d);
     }
 
+    #[cfg(test)]
     pub fn switch_session_branch(
         &mut self,
         target_session: i64,
         target_branch: Option<String>,
         d: &mut Driver,
     ) -> bool {
-        let wanted_branch = target_branch.as_deref().unwrap_or("main");
-        if Some(target_session) == self.session && wanted_branch == self.active_branch {
+        self.switch_session_branch_animated(target_session, target_branch, d, None)
+    }
+
+    pub fn switch_session_branch_animated(
+        &mut self,
+        target_session: i64,
+        target_branch: Option<String>,
+        d: &mut Driver,
+        term: Option<&term::Term>,
+    ) -> bool {
+        if Some(target_session) == self.session
+            && target_branch
+                .as_deref()
+                .is_none_or(|b| b == self.active_branch.as_str())
+        {
             self.note(format!("Already in session #{target_session}"));
             return false;
         }
@@ -2179,46 +2290,80 @@ impl App {
         if !self.sync_composer(d, true) {
             return false;
         }
-        let previous = d.client.take();
-        #[cfg(not(test))]
-        {
-            if let Ok((client, events)) = crate::session_ipc::SessionClient::connect(target_session)
-            {
-                d.client = Some(client);
-                d.events = events;
-            } else {
-                let target = Driver::start(crate::driver::Options {
-                    db: Some(d.db_path.clone()),
-                    script: d.script.clone(),
-                    read_only: d.read_only,
-                    request_next: None,
-                })
-                .and_then(|mut staged| {
-                    staged.attach_detached(target_session, &self.project)?;
-                    Ok(staged)
-                });
-                match target {
-                    Ok(mut staged) => {
-                        d.client = staged.client.take();
-                        d.events = std::mem::replace(&mut staged.events, channel().1);
-                    }
-                    Err(e) => {
-                        d.client = previous;
-                        self.note(e);
-                        return false;
+        let label = match &target_branch {
+            Some(b) if b != "main" => format!("Loading session #{target_session} (branch {b})…"),
+            Some(b) if Some(target_session) == self.session => {
+                format!("Loading session #{target_session} (branch {b})…")
+            }
+            _ => format!("Loading session #{target_session}…"),
+        };
+        let project = self.project.clone();
+        let target_branch_clone = target_branch.clone();
+        let outcome = draw::run_with_loading_transition(
+            term,
+            &label,
+            Duration::ZERO,
+            Duration::from_millis(280),
+            || -> Result<SwitchLoad, String> {
+                let previous = d.client.take();
+                #[cfg(not(test))]
+                {
+                    if let Ok((client, events)) =
+                        crate::session_ipc::SessionClient::connect(target_session)
+                    {
+                        d.client = Some(client);
+                        d.events = events;
+                    } else {
+                        let target = Driver::start(crate::driver::Options {
+                            db: Some(d.db_path.clone()),
+                            script: d.script.clone(),
+                            read_only: d.read_only,
+                            request_next: None,
+                        })
+                        .and_then(|mut staged| {
+                            staged.attach_detached(target_session, &project)?;
+                            Ok(staged)
+                        });
+                        match target {
+                            Ok(mut staged) => {
+                                d.client = staged.client.take();
+                                d.events = std::mem::replace(&mut staged.events, channel().1);
+                            }
+                            Err(e) => {
+                                d.client = previous;
+                                return Err(e);
+                            }
+                        }
                     }
                 }
-            }
-        }
-        let (id, res) = match d.resume_branch(
-            target_session,
-            Some(self.project.clone()),
-            target_branch.clone(),
-        ) {
-            Ok(pair) => pair,
+                let (id, res) =
+                    match d.resume_branch(target_session, Some(project), target_branch_clone) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            d.client = previous;
+                            d.pending_events.clear();
+                            return Err(e);
+                        }
+                    };
+                let view_res = d.view(id);
+                let comp = d
+                    .call(|request| Command::ComposerGet {
+                        id: request,
+                        session: id,
+                    })
+                    .ok()
+                    .and_then(|saved| {
+                        saved
+                            .get("composer")
+                            .and_then(|value| serde_json::from_value(value.clone()).ok())
+                    });
+                Ok((previous, id, res, view_res, comp))
+            },
+        );
+        let (previous, id, res, view_res, saved_composer) = match outcome {
+            Ok(ok) => ok,
             Err(e) => {
-                d.client = previous;
-                d.pending_events.clear();
+                self.transition = None;
                 self.note(e);
                 return false;
             }
@@ -2238,7 +2383,7 @@ impl App {
         self.on_ack(u64::MAX, true, None, Some(res.clone()));
         self.session_picker = None;
         self.attached.clear();
-        match d.view(id) {
+        match view_res {
             Ok(view) => {
                 if let Some(t) = self.transition.as_mut().filter(|t| !t.is_panel) {
                     t.ready_view = Some(view);
@@ -2252,16 +2397,8 @@ impl App {
                 self.note(format!("Could not read the session: {e}"));
             }
         }
-        if let Ok(saved) = d.call(|request| Command::ComposerGet {
-            id: request,
-            session: id,
-        }) {
-            if let Some(composer) = saved
-                .get("composer")
-                .and_then(|value| serde_json::from_value(value.clone()).ok())
-            {
-                self.restore_composer(composer, true);
-            }
+        if let Some(composer) = saved_composer {
+            self.restore_composer(composer, true);
         }
         self.composition.promote_pending = false;
         self.composition.promote_started = None;
@@ -2715,6 +2852,11 @@ impl App {
     /// events — through the same handlers a live stream goes through, so a
     /// window that joins now looks exactly like one that watched from the start.
     pub fn apply_view(&mut self, view: &Value) {
+        let prev_branch = self.active_branch.clone();
+        if let Some(branch) = view["branch"].as_str() {
+            self.active_branch = branch.to_string();
+        }
+        let branch_switched = self.active_branch != prev_branch;
         if let Some(mode) = view["mode"].as_str() {
             self.mode = mode.to_string();
         }
@@ -2770,6 +2912,7 @@ impl App {
 
         // The transcript is rebuilt: nothing from before is kept.
         self.blocks.clear();
+        self.stored_turn = 0;
         self.prompt_history.clear();
         self.input_editor.reset();
         self.history_index = None;
@@ -2810,6 +2953,9 @@ impl App {
         if let Ok(composer) = serde_json::from_value::<runeengine::store::composer::Composer>(
             view["composer"].clone(),
         ) {
+            if branch_switched {
+                self.restore_composer(composer.clone(), true);
+            }
             let mut taken: Vec<String> = view["live"]["events"]
                 .as_array()
                 .unwrap_or(&empty)
@@ -4013,6 +4159,7 @@ impl App {
             ready_view: None,
             done: false,
             is_panel: false,
+            was_drawn: false,
         });
         self.transcript_dirty = true;
     }
@@ -4027,6 +4174,7 @@ impl App {
             ready_view: None,
             done: false,
             is_panel: true,
+            was_drawn: false,
         });
     }
 
@@ -4061,7 +4209,8 @@ impl App {
         let Some(t) = self.transition.as_mut() else {
             return false;
         };
-        if t.is_panel && t.visible_at(now) && t.min_until.is_none() {
+        let now_visible = t.visible_at(now);
+        if t.is_panel && now_visible && t.min_until.is_none() {
             t.min_until = Some(now + Duration::from_millis(200));
         }
         if t.done && t.min_until.is_none_or(|until| now >= until) {
@@ -4073,7 +4222,11 @@ impl App {
             self.transcript_dirty = true;
             return true;
         }
-        t.visible_at(now)
+        if now_visible && !t.was_drawn {
+            t.was_drawn = true;
+            return true;
+        }
+        false
     }
 
     pub fn effective_wheel_multiplier(&self, mods: input::Modifiers) -> usize {
@@ -4432,7 +4585,17 @@ impl App {
                     term::now_hm()
                 };
 
-                if turn <= self.stored_turn {
+                let matches_queued = !notification
+                    && text.as_ref().is_some_and(|t| {
+                        self.queued_prompt.as_ref().is_some_and(|q| {
+                            q.steers.iter().any(|steer| steer.text.trim() == t.trim())
+                        })
+                    });
+                if matches_queued {
+                    if let Some(t) = text {
+                        self.adopt_or_draw_user(t, media, time);
+                    }
+                } else if turn <= self.stored_turn {
                     // Already drawn from the stored conversation (see
                     // `stored_turn`): the turn starts, its message is on screen.
                 } else if let (Some(t), true) = (&text, notification) {
@@ -5069,6 +5232,8 @@ impl App {
             } => {
                 self.busy = false;
                 self.rewind_armed = None;
+                self.stored_turn = self.stored_turn.min(turn);
+                self.queued_prompt = None;
                 self.rewind_turns.retain(|t| t.turn <= turn);
                 if self.panel == Panel::Rewind {
                     self.show_panel(Panel::None);
@@ -5081,6 +5246,28 @@ impl App {
                     "Rewound to Turn {turn} (pre-rewind state saved in branch {branch_id})."
                 ));
                 self.transcript_dirty = true;
+            }
+            Event::SessionBranchChanged { branch, .. } => {
+                if self.active_branch != branch {
+                    self.active_branch = branch.clone();
+                    self.busy = false;
+                    self.stored_turn = 0;
+                    self.queued_prompt = None;
+                    self.composition = composer::State::default();
+                    self.input_editor.reset();
+                    self.input.clear();
+                    self.attached.clear();
+                    self.cursor = 0;
+                    if matches!(self.panel, Panel::Rewind | Panel::Logs | Panel::Context) {
+                        self.show_panel(Panel::None);
+                    }
+                    self.scroll = 0;
+                    self.scroll_anchor = None;
+                    self.glide = None;
+                    self.pending_rewind_reload = true;
+                    self.note(format!("Session switched to branch {branch}."));
+                    self.transcript_dirty = true;
+                }
             }
         }
     }
@@ -5324,6 +5511,8 @@ impl App {
             Awaiting::Rewound { turn } => {
                 self.busy = false;
                 self.rewind_armed = None;
+                self.stored_turn = self.stored_turn.min(turn);
+                self.queued_prompt = None;
                 if let Some(fc) = data.get("file_changes").and_then(|v| v.as_array()) {
                     self.file_changes = fc.clone();
                 }

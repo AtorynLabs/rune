@@ -416,8 +416,7 @@ impl SessionPicker {
                     if let Some(s) = self.sessions.iter().find(|s| s.id == sid) {
                         if let Some(b) = s.branches.get(self.branch_selected) {
                             self.selected_id = Some(s.id);
-                            self.selected_branch =
-                                (b.branch_id != "main").then(|| b.branch_id.clone());
+                            self.selected_branch = Some(b.branch_id.clone());
                             self.done = true;
                         }
                     }
@@ -436,8 +435,7 @@ impl SessionPicker {
                             if let Some(s) = self.sessions.iter().find(|s| s.id == sid) {
                                 if let Some(b) = s.branches.get(item) {
                                     self.selected_id = Some(s.id);
-                                    self.selected_branch =
-                                        (b.branch_id != "main").then(|| b.branch_id.clone());
+                                    self.selected_branch = Some(b.branch_id.clone());
                                     self.done = true;
                                 }
                             }
@@ -456,8 +454,9 @@ impl SessionPicker {
             Key::Alt('s') => {
                 let filtered = self.filtered_indices();
                 if let Some(&idx) = filtered.get(self.selected) {
-                    self.branch_view = Some(self.sessions[idx].id);
-                    self.branch_selected = 0;
+                    let s = &self.sessions[idx];
+                    self.branch_view = Some(s.id);
+                    self.branch_selected = s.branches.iter().position(|b| b.active).unwrap_or(0);
                 }
             }
             Key::Ctrl('r') => {
@@ -904,26 +903,43 @@ impl SessionPicker {
     }
 }
 
-/// Runs the interactive terminal picker. Returns `Some((id, branch))` if a session/branch was chosen.
+/// Runs the interactive terminal picker. Returns `Some((id, branch, term))` if a session/branch was chosen.
 pub fn pick(
     d: &mut Driver,
     project: Option<&str>,
-) -> Result<Option<(i64, Option<String>)>, String> {
-    let out = d.call(|id| Command::SessionList {
-        id,
-        project: project.map(String::from),
-    })?;
+) -> Result<Option<(i64, Option<String>, term::Term)>, String> {
+    super::theme::init();
+    term::guard_panics();
+    let mut term = term::enter_or_report(true)?;
+
+    let out = super::draw::run_with_loading_transition(
+        Some(&term),
+        "Loading sessions…",
+        Duration::ZERO,
+        Duration::from_millis(220),
+        || {
+            d.call(|id| Command::SessionList {
+                id,
+                project: project.map(String::from),
+            })
+        },
+    );
+    let out = match out {
+        Ok(val) => val,
+        Err(e) => {
+            drop(term);
+            return Err(e);
+        }
+    };
     let raw_list = out["sessions"].as_array().cloned().unwrap_or_default();
     let sessions: Vec<SessionItem> = raw_list.iter().map(SessionItem::from_json).collect();
 
     if sessions.is_empty() {
+        drop(term);
         println!("No sessions yet in this workspace.");
         return Ok(None);
     }
 
-    super::theme::init();
-    term::guard_panics();
-    let mut term = term::enter_or_report(true)?;
     let (tx, rx) = std::sync::mpsc::channel();
     crate::ui::input::spawn(tx);
 
@@ -1016,10 +1032,13 @@ pub fn pick(
     // What was typed after the choice belongs to the window it opens, which
     // takes the reader only once its session is reached: kept for it.
     crate::ui::input::release(&rx);
-    drop(term);
-    Ok(picker
-        .selected_id
-        .map(|id| (id, picker.selected_branch.take())))
+    match picker.selected_id {
+        Some(id) => Ok(Some((id, picker.selected_branch.take(), term))),
+        None => {
+            drop(term);
+            Ok(None)
+        }
+    }
 }
 
 /// The build to activate, when a release installed another one where this one

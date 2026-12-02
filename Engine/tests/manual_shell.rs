@@ -163,6 +163,7 @@ fn submit(h: &mut Harness, id: u64, text: String) -> Vec<Event> {
         session: h.session,
         text,
         submission: format!("fixture-manual-token-{id}"),
+        branch: None,
     });
     until_done(h)
 }
@@ -225,6 +226,7 @@ fn manual_shell_runs_outside_workspace_once_and_ai_sees_the_result_after_executi
         session: h.session,
         text,
         submission: "fixture-manual-token-101".into(),
+        branch: None,
     });
     let receipt = ack(&mut h, 101);
     assert_eq!(receipt["already_accepted"], true);
@@ -376,6 +378,7 @@ fn manual_submission_receipts_reject_different_scripts_and_bad_tokens() {
             session: h.session,
             text: text.into(),
             submission: token.into(),
+            branch: None,
         });
         loop {
             if let Event::Ack { id: got, ok, .. } =
@@ -653,6 +656,7 @@ fn a_manual_submission_waits_behind_an_active_turn_and_preserves_later_prompt_or
         session: h.session,
         text: format!("! echo concurrent > '{}'", marker.display()),
         submission: "fixture-manual-token-502".into(),
+        branch: None,
     });
     // Manual `!` submitted while AI is active must queue in strict FIFO order
     // behind the in-flight response — it must NOT execute before the active

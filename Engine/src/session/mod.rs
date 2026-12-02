@@ -742,6 +742,9 @@ impl SessionState {
         admission.period += 1;
         crate::perm::classifier::pin_config(self, &self.config.snapshot());
         self.cancel.store(false, Ordering::Relaxed);
+        if let Ok(mut held) = self.cancel_reason.lock() {
+            held.clear();
+        }
         self.background.resume();
         Some(admission.period)
     }

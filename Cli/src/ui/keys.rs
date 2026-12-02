@@ -3859,6 +3859,7 @@ impl App {
                 }
             }
         }
+        let active_branch = self.active_branch.clone();
         self.request(
             d,
             Awaiting::Prompt {
@@ -3872,6 +3873,7 @@ impl App {
                         session,
                         text,
                         submission: runeengine::platform::new_tree_mark(),
+                        branch: Some(active_branch.clone()),
                     }
                 } else {
                     Command::PromptSteer {
@@ -3879,6 +3881,7 @@ impl App {
                         session,
                         text,
                         attach,
+                        branch: Some(active_branch.clone()),
                     }
                 }
             },
@@ -4221,8 +4224,11 @@ impl App {
                         return;
                     }
                 };
-                let wanted_branch = branch.as_deref().unwrap_or("main");
-                if Some(target_session) == self.session && wanted_branch == self.active_branch {
+                if Some(target_session) == self.session
+                    && branch
+                        .as_deref()
+                        .is_none_or(|b| b == self.active_branch.as_str())
+                {
                     self.note(format!("Already in session #{target_session}"));
                     return;
                 }
@@ -8470,6 +8476,54 @@ mod tests {
             })
             .collect();
         assert_eq!(drawn, typed_messages);
+    }
+
+    /// A window that reopens a long branch keeps a high `stored_turn`; a new
+    /// message drawn while it is still high must still sit above the steps of
+    /// its own turn (owner, 2026-12-02: the message appeared under the steps).
+    #[test]
+    fn a_queued_message_stays_above_its_steps_when_the_stored_turn_is_higher() {
+        let mut d = test_driver("queued-turn-start-above-steps");
+        let mut app = App::for_test_with(serde_json::json!({
+            "settings": { "provider": "mimo", "model": "mimo-v2.5-pro" }
+        }));
+        let session = app.session.expect("a test session");
+        app.busy = true;
+        app.stored_turn = 16;
+        press(&mut app, &mut d, &typed("pesan baru"));
+        press(&mut app, &mut d, &[Key::Enter]);
+        let user_at = app
+            .blocks
+            .iter()
+            .position(|b| matches!(b, super::super::blocks::Block::User { .. }))
+            .expect("the queued message is on screen");
+
+        app.on_event(runeengine::proto::Event::TurnStart {
+            session,
+            turn: 2,
+            text: Some("pesan baru".into()),
+            notification: false,
+            media: Vec::new(),
+            at: 0,
+        });
+        app.on_event(runeengine::proto::Event::Text {
+            session,
+            delta: "jawaban".into(),
+        });
+
+        assert!(
+            app.queued_prompt.is_none(),
+            "the engine took the message, so the window must let it go"
+        );
+        let text_at = app
+            .blocks
+            .iter()
+            .position(|b| matches!(b, super::super::blocks::Block::Text { .. }))
+            .expect("the answer is on screen");
+        assert!(
+            text_at > user_at,
+            "the answer was drawn above the message that asked for it"
+        );
     }
 
     #[test]

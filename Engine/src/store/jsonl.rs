@@ -721,6 +721,7 @@ impl JsonlStore {
             "tasks.json",
             "logs.jsonl",
             "meta.json",
+            COMPOSER,
         ] {
             let src = dir.join(file);
             let dst = branch_dir.join(file);
@@ -854,6 +855,8 @@ impl JsonlStore {
             .map(|m| m.turn)
             .max()
             .unwrap_or(0);
+        let previous_composer = self.composer(session_id)?;
+        let old_rev = previous_composer.as_ref().map_or(0, |c| c.revision);
         let existing_current = fs::read(dir.join("branches").join(&current).join("branch.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<BranchInfo>(&b).ok());
@@ -869,9 +872,13 @@ impl JsonlStore {
                         current.clone()
                     }
                 }),
-            parent_turn: existing_current.and_then(|b| b.parent_turn),
+            parent_turn: existing_current.as_ref().and_then(|b| b.parent_turn),
             turns: current_turns,
-            created_at: meta.updated_at,
+            created_at: existing_current
+                .as_ref()
+                .map(|b| b.created_at)
+                .filter(|&t| t > 0)
+                .unwrap_or(meta.created_at),
             active: false,
         };
         self.save_branch_snapshot(session_id, &current, &current_info)?;
@@ -891,6 +898,22 @@ impl JsonlStore {
                 let _ = fs::remove_file(&dst);
             }
         }
+        let mut target_composer = fs::read(target_dir.join(COMPOSER))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<super::composer::Composer>(&b).ok())
+            .unwrap_or_else(|| super::composer::Composer {
+                settings: previous_composer
+                    .as_ref()
+                    .map(|c| c.settings.clone())
+                    .unwrap_or_default(),
+                mode: meta.mode.clone(),
+                ..Default::default()
+            });
+        target_composer.pending.clear();
+        target_composer.operations.clear();
+        target_composer.revision = target_composer.revision.max(old_rev).saturating_add(1);
+        self.write_composer(session_id, &target_composer)?;
+
         let target_meta = fs::read(target_dir.join("meta.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<SessionMeta>(&b).ok());
