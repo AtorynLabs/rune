@@ -1754,6 +1754,7 @@ pub fn attach_devtools_active_port_dir_for_profile(
                                     &st.id,
                                     Some(pk_raw),
                                     None,
+                                    target_url,
                                     Duration::from_secs(6),
                                 )?;
                             }
@@ -2820,6 +2821,7 @@ fn wait_for_ready_state(
     tab_id: &str,
     profile: Option<&str>,
     prev_marker: Option<&str>,
+    expect_url: Option<&str>,
     timeout: Duration,
 ) -> Result<(String, String, bool)> {
     let tab = resolve_tab_for_profile(port, Some(tab_id), profile)?;
@@ -2858,12 +2860,19 @@ fn wait_for_ready_state(
             Some(old) if !old.is_empty() => marker != old,
             _ => true,
         };
-        if transitioned
-            && url != "about:blank"
-            && !url.is_empty()
-            && ready == "complete"
-            && has_body
-        {
+        let url_ok = expect_url.is_none_or(|want| url == want);
+        // Explicit accept matrix over (expect_url, prev_marker):
+        //  - navigate with a known previous document: URL matches target
+        //    (same-URL / hash-only) OR a fresh document (redirect landed us
+        //    elsewhere). The old document fails both, so we never latch onto it.
+        //  - new tab / launch (no previous marker): the target URL is required.
+        //  - back/forward/reload (no expected URL): a fresh document is required.
+        let accepted = match (expect_url, prev_marker) {
+            (Some(_), Some(_)) => url_ok || transitioned,
+            (Some(_), None) => url_ok,
+            (None, _) => transitioned,
+        };
+        if accepted && url != "about:blank" && !url.is_empty() && ready == "complete" && has_body {
             return Ok((url, title, true));
         }
         if Instant::now() >= deadline {
@@ -2942,17 +2951,13 @@ pub fn browser_navigate_for_profile(
         }
     };
     std::thread::sleep(Duration::from_millis(80));
-    let expect_new_doc = matches!(action_name, "reload" | "back" | "forward")
-        || target.eq_ignore_ascii_case(&tab.url);
+    let is_nav = action_name == "navigate";
     let (final_url, final_title, verified) = wait_for_ready_state(
         port,
         &tab.id,
         profile,
-        if expect_new_doc {
-            Some(nav_marker.as_str())
-        } else {
-            None
-        },
+        Some(nav_marker.as_str()),
+        if is_nav { Some(target) } else { None },
         Duration::from_secs(6),
     )?;
     Ok(BrowserActionReport {
@@ -3336,6 +3341,7 @@ pub fn browser_action_for_profile(
                         &new_id,
                         prof_clean,
                         None,
+                        Some(target_url),
                         Duration::from_secs(6),
                     )?;
                     if !u.is_empty() {

@@ -1018,26 +1018,83 @@ fn e2e_exhaustive_real_chrome_cdp_stress_suite() {
         }
 
         // 7. Inner overflow:auto container scroll via mouseWheel + main scroll
+        let scroll_url = format!("http://127.0.0.1:{web_port}/scroll");
         let (ok, _, _, _) = h.invoke(json!({
             "operation": "browser_navigate",
-            "url": format!("http://127.0.0.1:{web_port}/scroll")
+            "url": scroll_url.clone()
         }));
         assert!(ok);
-        let (ok, sum, cont, _) = h.invoke(json!({
-            "operation": "browser_action",
-            "browser_do": "scroll",
-            "selector": "#inner",
-            "scroll_delta": 4
-        }));
+        // Preamble: confirm the active document is really `/scroll` and exposes `#inner`
+        // before touching it. A stale/other document (e.g. an about:blank or prior page)
+        // makes `document.getElementById('inner')` null and flakes the scroll below.
+        let mut ready = false;
+        let mut last_state = json!(null);
+        let mut last_cont = String::new();
+        for i in 0..20 {
+            let (_, _, c, ev) = h.invoke(json!({
+                "operation": "browser_action",
+                "browser_do": "eval",
+                "text": "({href:String(location.href||''), has:Boolean(document.getElementById('inner'))})"
+            }));
+            last_cont = c;
+            last_state = ev["value"].clone();
+            let href = last_state["href"].as_str().unwrap_or("");
+            let has = last_state["has"].as_bool().unwrap_or(false);
+            if href.contains("/scroll") && has {
+                ready = true;
+                break;
+            }
+            if i % 5 == 4 {
+                let _ = h.invoke(json!({
+                    "operation": "browser_navigate",
+                    "url": scroll_url.clone()
+                }));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            ready,
+            "scroll page not ready after navigate (href must contain `/scroll` and #inner must exist): last state={last_state:?} | {last_cont}"
+        );
+        let mut ok = false;
+        let mut sum = String::new();
+        let mut cont = String::new();
+        for _ in 0..5 {
+            let (o, s, c, _) = h.invoke(json!({
+                "operation": "browser_action",
+                "browser_do": "scroll",
+                "selector": "#inner",
+                "scroll_delta": 4
+            }));
+            ok = o;
+            sum = s;
+            cont = c;
+            if ok {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
         assert!(ok, "inner container scroll failed: {sum} | {cont}");
         std::thread::sleep(Duration::from_millis(120));
-        let (_, _, cont, inner_top) = h.invoke(json!({
-            "operation": "browser_action",
-            "browser_do": "eval",
-            "text": "Math.round(document.getElementById('inner').scrollTop)"
-        }));
+        let mut value = 0i64;
+        let mut cont = String::new();
+        let mut inner_top = json!(null);
+        for _ in 0..20 {
+            let (_, _, c, it) = h.invoke(json!({
+                "operation": "browser_action",
+                "browser_do": "eval",
+                "text": "Math.round(document.getElementById('inner').scrollTop)"
+            }));
+            cont = c;
+            value = it["value"].as_i64().unwrap_or(0);
+            inner_top = it;
+            if value > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         assert!(
-            inner_top["value"].as_i64().unwrap_or(0) > 0,
+            value > 0,
             "mouseWheel on #inner must scroll inner container (scrollTop={inner_top:?}) | {cont}"
         );
         passed += 2;
@@ -1233,12 +1290,26 @@ fn e2e_exhaustive_real_chrome_cdp_stress_suite() {
             }));
             assert!(ok_a, "attach acct-a failed: {sa} | {ca}");
 
+            let (ok_nav_a, sna, cna, _) = h.invoke(json!({
+                "operation": "browser_navigate",
+                "chrome_profile": "e2e-acct-a",
+                "url": format!("http://127.0.0.1:{web_port}/page2")
+            }));
+            assert!(ok_nav_a, "navigate acct-a failed: {sna} | {cna}");
+
             let (ok_b, sb, cb, _) = h.invoke(json!({
                 "operation": "launch_chrome",
                 "debug_port": port_b,
                 "chrome_profile": "e2e-acct-b"
             }));
             assert!(ok_b, "attach acct-b failed: {sb} | {cb}");
+
+            let (ok_nav_b, snb, cnb, _) = h.invoke(json!({
+                "operation": "browser_navigate",
+                "chrome_profile": "e2e-acct-b",
+                "url": format!("http://127.0.0.1:{web_port}/page3")
+            }));
+            assert!(ok_nav_b, "navigate acct-b failed: {snb} | {cnb}");
 
             // Opening acct-b MUST NOT overwrite acct-a routing
             let (ok_ta, _, _, det_ta) = h.invoke(json!({
