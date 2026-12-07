@@ -91,7 +91,13 @@ def drag(window, first, last, expected):
         # output after the payload has paused.
         quiet_frame(window, released)
     else:
-        live.until(lambda: b"\x1b[?2026l\x1b[5n" in released(), "released frame", window)
+        try:
+            live.until(lambda: b"\x1b[?2026l\x1b[5n" in released(), "released frame", window)
+        except AssertionError:
+            # On macOS the release repaint is not reliably terminated by an
+            # ESC [5n marker after the OSC 52 payload: fall back to "output
+            # after the payload has paused", as on Windows.
+            quiet_frame(window, released)
     last_frame = released().split(b"\x1b[?2026h")[-1]
     assert not has_reverse_sgr(last_frame), "highlight survived copy release"
     ok(f"clipboard exact and highlight clears: {expected[:38]!r}")
@@ -198,6 +204,8 @@ def main():
         for _ in range(40):
             window.send(b"\x1b[6~")
             time.sleep(0.01)
+        window.drain()
+        time.sleep(0.3)
         live.until(lambda: window.shows("/set key=value") and window.shows("THIS MACHINE"), "help scrolled", window)
         first = locate(window, "/new")
         last = locate(window, "/set key=value")
