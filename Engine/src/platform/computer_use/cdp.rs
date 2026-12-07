@@ -1198,6 +1198,10 @@ fn is_stale_session_error(err: &Error) -> bool {
         || msg.contains("session not found")
         || msg.contains("no target with given id")
         || msg.contains("target closed")
+        || msg.contains("cannot find context with specified id")
+        || msg.contains("execution context was destroyed")
+        || msg.contains("inspected target navigated or closed")
+        || msg.contains("no session with given id")
 }
 
 fn get_or_connect_direct_tab_ws(

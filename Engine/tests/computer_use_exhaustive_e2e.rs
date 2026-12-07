@@ -1031,14 +1031,14 @@ fn e2e_exhaustive_real_chrome_cdp_stress_suite() {
         }));
         assert!(ok, "inner container scroll failed: {sum} | {cont}");
         std::thread::sleep(Duration::from_millis(120));
-        let (_, _, _, inner_top) = h.invoke(json!({
+        let (_, _, cont, inner_top) = h.invoke(json!({
             "operation": "browser_action",
             "browser_do": "eval",
             "text": "Math.round(document.getElementById('inner').scrollTop)"
         }));
         assert!(
             inner_top["value"].as_i64().unwrap_or(0) > 0,
-            "mouseWheel on #inner must scroll inner container (scrollTop={inner_top:?})"
+            "mouseWheel on #inner must scroll inner container (scrollTop={inner_top:?}) | {cont}"
         );
         passed += 2;
 
