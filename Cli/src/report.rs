@@ -47,6 +47,41 @@ pub fn tools(out: &Value) {
     }
 }
 
+fn format_session_branch_info(s: &Value) -> String {
+    let branches = s["branches"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let active_branch = s["active_branch"]
+        .as_str()
+        .filter(|b| !b.is_empty())
+        .or_else(|| {
+            branches
+                .iter()
+                .find(|b| b["active"].as_bool() == Some(true))
+                .and_then(|b| b["branch_id"].as_str())
+        })
+        .unwrap_or("main");
+    let active_label = branches
+        .iter()
+        .find(|b| {
+            b["branch_id"].as_str() == Some(active_branch) || b["active"].as_bool() == Some(true)
+        })
+        .and_then(|b| b["label"].as_str())
+        .map(|l| if l == "primary session" { "current" } else { l })
+        .filter(|l| !l.is_empty() && *l != active_branch);
+    let branch_count = s["branch_count"]
+        .as_u64()
+        .or_else(|| (!branches.is_empty()).then_some(branches.len() as u64))
+        .unwrap_or(1)
+        .max(1);
+    let mut parts = match active_label {
+        Some(label) => format!("branch {active_branch} ({label})"),
+        None => format!("branch {active_branch}"),
+    };
+    if branch_count > 1 {
+        parts.push_str(&format!(" · {branch_count} branches"));
+    }
+    parts
+}
+
 pub fn session(
     d: &mut Driver,
     what: Session,
@@ -67,11 +102,13 @@ pub fn session(
             for s in list {
                 let size_bytes = s["size_bytes"].as_u64().unwrap_or(0);
                 let size_str = crate::ui::picker::format_session_size(size_bytes);
+                let branch_info = format_session_branch_info(&s);
                 println!(
-                    "{:>5}  {:>8}  {:<35} {}",
+                    "{:>5}  {:>8}  {:<35} {}  {}",
                     s["id"].as_i64().unwrap_or(0),
                     size_str,
                     s["title"].as_str().unwrap_or("(untitled)"),
+                    dim(&branch_info),
                     dim(s["project"].as_str().unwrap_or(""))
                 );
             }
@@ -678,5 +715,31 @@ mod tests {
         let tavily = json!({"search":{"added":1,"route":null},"fetch":{"added":2,"route":null},
             "routes":{"search":[],"fetch":[]}});
         assert_eq!(serves(&tavily), "search, fetch");
+    }
+
+    #[test]
+    fn session_branch_info_formats_active_branch_label_and_count() {
+        let single = json!({
+            "id": 1,
+            "active_branch": "main",
+            "branch_count": 1,
+            "branches": [{"branch_id": "main", "label": "current", "active": true}]
+        });
+        assert_eq!(format_session_branch_info(&single), "branch main (current)");
+
+        let multi = json!({
+            "id": 2,
+            "active_branch": "b1",
+            "branch_count": 3,
+            "branches": [
+                {"branch_id": "main", "label": "primary session", "active": false},
+                {"branch_id": "b1", "label": "fix auth", "active": true},
+                {"branch_id": "b2", "label": "alt", "active": false}
+            ]
+        });
+        assert_eq!(
+            format_session_branch_info(&multi),
+            "branch b1 (fix auth) · 3 branches"
+        );
     }
 }

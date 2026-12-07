@@ -428,6 +428,9 @@ def run():
         window.send(b"\r")
         live.until(lambda: window.shows("Resume session"), "picker", window)
         for case in CASES:
+            if case[0] == "redo":
+                # Alt+R renames in the picker, so text redo is unavailable here.
+                continue
             name, expected = case_keys(window, case)
             wait_field(window, expected, "⌕ ")
             ok("picker search " + name)
@@ -437,7 +440,7 @@ def run():
         wait_field(window,"abcdefX","⌕ ")
         ok("picker search mouse drag copies without moving caret or replacing source")
         clear(window)
-        window.send(b"\x12")
+        window.send(b"\x1br")
         live.until(lambda: window.shows("New title:"), "rename", window)
         for case in CASES:
             name, expected = case_keys(window, case)

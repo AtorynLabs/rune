@@ -374,54 +374,100 @@ fn send(key: Key) {
 #[derive(Debug, Default)]
 struct PasteBurst {
     last_read: Option<std::time::Instant>,
-    fast_bytes: usize,
+    machine_fast_bytes: usize,
+    saw_multi_char: bool,
     active_until: Option<std::time::Instant>,
 }
 
 const PASTE_GAP: std::time::Duration = std::time::Duration::from_millis(30);
+const MACHINE_PASTE_GAP: std::time::Duration = std::time::Duration::from_millis(8);
 const PASTE_HOLD: std::time::Duration = std::time::Duration::from_millis(120);
 const CR_DWELL_MS: i32 = 25;
 
+fn is_printable_byte(b: u8) -> bool {
+    (b >= 0x20 && b != 0x7f) || b == b'\t'
+}
+
+fn is_printable_char_lead(b: u8) -> bool {
+    (b >= 0x20 && b != 0x7f && !(0x80..0xc0).contains(&b)) || b == b'\t'
+}
+
+fn should_dwell_trailing_cr(
+    slice: &[u8],
+    before: &[u8],
+    burst: &PasteBurst,
+    now: std::time::Instant,
+) -> bool {
+    if slice != *b"\r" || burst.is_active(now) {
+        return false;
+    }
+    let text_before = !before.contains(&0x1b) && before.iter().any(|&b| is_printable_byte(b));
+    text_before || burst.recently_fast(now)
+}
+
 impl PasteBurst {
+    fn clear_fast(&mut self) {
+        self.machine_fast_bytes = 0;
+        self.saw_multi_char = false;
+    }
+
     fn observe_chunk(&mut self, chunk: &[u8], now: std::time::Instant) {
         let gap_fast = self
             .last_read
             .is_some_and(|prev| now.saturating_duration_since(prev) <= PASTE_GAP);
-        self.last_read = Some(now);
+        let machine_gap = self
+            .last_read
+            .is_some_and(|prev| now.saturating_duration_since(prev) <= MACHINE_PASTE_GAP);
         let has_esc = chunk.contains(&0x1b);
-        let text_bytes = chunk
+        let has_control = chunk
             .iter()
-            .filter(|&&b| b >= 0x20 || b == b'\t' || b == b'\r' || b == b'\n')
-            .count();
-        if has_esc {
-            // Bracketed paste (`ESC[200~…ESC[201~`) already delimits its own
-            // payload inside `decode_csi`, so it must NEVER arm unbracketed
-            // paste-burst mode — otherwise a `\r` immediately following
-            // `ESC[201~` (or within 120ms after a paste) is misdecoded as
-            // `Key::NewLine` instead of submitting `Key::Enter`.
+            .any(|&b| (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7f);
+        if has_esc || has_control {
+            // Bracketed paste (`ESC[200~…ESC[201~`), escape/navigation keys,
+            // Backspace, or Ctrl shortcuts never belong to an unbracketed paste
+            // payload — clear both active burst and fast-burst tracking so a
+            // following `\r` immediately emits `Key::Enter` with 0ms dwell.
             self.active_until = None;
-            self.fast_bytes = 0;
+            self.clear_fast();
+            self.last_read = None;
             return;
         }
-        let printable = chunk.iter().filter(|&&b| b >= 0x20 || b == b'\t').count();
+        let text_bytes = chunk
+            .iter()
+            .filter(|&&b| is_printable_byte(b) || b == b'\r' || b == b'\n')
+            .count();
+        let printable = chunk.iter().filter(|&&b| is_printable_byte(b)).count();
+        let printable_chars = chunk.iter().filter(|&&b| is_printable_char_lead(b)).count();
         let break_count = chunk.iter().filter(|&&b| b == b'\r' || b == b'\n').count();
         let has_text_before_break = chunk
             .iter()
             .position(|&b| b == b'\r' || b == b'\n')
-            .is_some_and(|idx| chunk[..idx].iter().any(|&b| b >= 0x20 || b == b'\t'));
+            .is_some_and(|idx| chunk[..idx].iter().any(|&b| is_printable_byte(b)));
         let has_text_after_break = chunk
             .iter()
             .position(|&b| b == b'\r' || b == b'\n')
-            .is_some_and(|idx| chunk[idx + 1..].iter().any(|&b| b >= 0x20 || b == b'\t'));
+            .is_some_and(|idx| chunk[idx + 1..].iter().any(|&b| is_printable_byte(b)));
         // Never treat bare Enter-only chunks (`\r`, `\r\r`) as paste bursts so
         // rapid double-Enter confirmations (/undo, /rewind) always stay Key::Enter.
+        // Do NOT refresh `last_read` on bare `\r`, and clear stale fast state once
+        // the gap exceeds PASTE_GAP, so paused typing never triggers CR dwell.
         if printable == 0 {
+            if !gap_fast {
+                self.clear_fast();
+            }
             return;
         }
+        self.last_read = Some(now);
+        let multi_char = printable_chars >= 2;
         if gap_fast {
-            self.fast_bytes = self.fast_bytes.saturating_add(text_bytes);
+            self.saw_multi_char |= multi_char;
         } else {
-            self.fast_bytes = text_bytes;
+            self.saw_multi_char = multi_char;
+        }
+        if machine_gap {
+            self.machine_fast_bytes = self.machine_fast_bytes.saturating_add(text_bytes);
+        } else {
+            self.machine_fast_bytes = text_bytes;
         }
         // Only arm paste-burst mode directly when the chunk itself proves multi-line
         // paste (2+ line breaks or printable text BOTH before and after a break) or
@@ -446,10 +492,10 @@ impl PasteBurst {
 
     fn recently_fast(&self, now: std::time::Instant) -> bool {
         self.is_active(now)
-            || (self.fast_bytes >= 2
-                && self
-                    .last_read
-                    .is_some_and(|prev| now.saturating_duration_since(prev) <= PASTE_GAP))
+            || (self
+                .last_read
+                .is_some_and(|prev| now.saturating_duration_since(prev) <= PASTE_GAP)
+                && (self.saw_multi_char || self.machine_fast_bytes >= 4))
     }
 }
 
@@ -495,7 +541,7 @@ pub fn spawn(tx: Sender<Key>) {
                     }
                     if !waiting(CR_DWELL_MS) {
                         pending.clear();
-                        burst.fast_bytes = 0;
+                        burst.clear_fast();
                         send(Key::Enter);
                         continue;
                     }
@@ -521,7 +567,7 @@ pub fn spawn(tx: Sender<Key>) {
                         // reply (`ESC[0n`) must NEVER arm burst.
                         if had_held_cr
                             && !chunk.starts_with(b"\x1b")
-                            && chunk.iter().any(|&b| b >= 0x20 || b == b'\t')
+                            && chunk.iter().any(|&b| is_printable_byte(b))
                         {
                             burst.arm(now);
                         }
@@ -533,13 +579,11 @@ pub fn spawn(tx: Sender<Key>) {
                         while at < pending.len() {
                             let slice = &pending[at..];
                             let before = &pending[..at];
-                            if slice == *b"\r" && !burst.is_active(now) {
-                                // Only hold `\r` for dwell check if preceded by
-                                // characters in this chunk or a rapid burst;
-                                // a human's standalone Enter stays 0ms-instant.
-                                if !before.is_empty() || burst.recently_fast(now) {
-                                    break;
-                                }
+                            // Only hold `\r` for dwell check if preceded by
+                            // printable text in this chunk or an active/paste-like burst;
+                            // human typing, navigation + Enter, and double-Enter stay 0ms-instant.
+                            if should_dwell_trailing_cr(slice, before, &burst, now) {
+                                break;
                             }
                             let decoded = if slice.first() == Some(&b'\r') && burst.is_active(now) {
                                 if slice.starts_with(b"\r\n") {
@@ -609,13 +653,13 @@ pub fn decode_at(bytes: &[u8], before: &[u8]) -> Decoded {
         b'\r'
             if !before.is_empty()
                 && !before.contains(&0x1b)
-                && before.iter().any(|&b| b >= 0x20 || b == b'\t')
+                && before.iter().any(|&b| is_printable_byte(b))
                 && bytes.len() > 1
                 && !bytes[1..].starts_with(b"\x1b")
                 && bytes[1..]
                     .iter()
                     .take_while(|&&b| b != 0x1b)
-                    .any(|&b| b >= 0x20 || b == b'\t') =>
+                    .any(|&b| is_printable_byte(b)) =>
         {
             Decoded::Key(Key::NewLine, 1)
         }
@@ -1515,5 +1559,83 @@ mod tests {
         let t1 = t0 + std::time::Duration::from_millis(10);
         paste.observe_chunk(b"line three\r", t1);
         assert!(paste.is_active(t1));
+    }
+
+    #[test]
+    fn fast_human_typing_and_navigation_stay_instant_while_paste_bursts_hold_cr() {
+        let t0 = std::time::Instant::now();
+
+        // 1. Fast key-by-key typing (e.g. filtering a picker at 15ms/key) + Enter stays 0ms-instant.
+        let mut typing = PasteBurst::default();
+        for (i, ch) in [b"f", b"i", b"l", b"t", b"e", b"r"].iter().enumerate() {
+            let ti = t0 + std::time::Duration::from_millis((i as u64) * 15);
+            typing.observe_chunk(*ch, ti);
+        }
+        let enter_at = t0 + std::time::Duration::from_millis(90);
+        typing.observe_chunk(b"\r", enter_at);
+        assert!(!typing.recently_fast(enter_at));
+        assert!(!should_dwell_trailing_cr(b"\r", b"", &typing, enter_at));
+
+        // 2. Single multi-byte UTF-8 char (e.g. 'é' = 2 bytes, 1 char) must not count as multi-char paste.
+        let mut utf8_char = PasteBurst::default();
+        utf8_char.observe_chunk("é".as_bytes(), t0);
+        let t_utf8_enter = t0 + std::time::Duration::from_millis(15);
+        utf8_char.observe_chunk(b"\r", t_utf8_enter);
+        assert!(!utf8_char.recently_fast(t_utf8_enter));
+
+        // 3. Multi-char chunk followed by a normal pause (> PASTE_GAP) + Enter must not dwell,
+        //    even though `\r` arrived right after that pause.
+        let mut paused = PasteBurst::default();
+        paused.observe_chunk(b"hello", t0);
+        let after_pause = t0 + std::time::Duration::from_millis(45);
+        paused.observe_chunk(b"\r", after_pause);
+        assert!(!paused.recently_fast(after_pause));
+        assert!(!should_dwell_trailing_cr(b"\r", b"", &paused, after_pause));
+
+        // 4. Backspace or navigation escape sequence clears fast-paste tracking immediately.
+        let mut edited = PasteBurst::default();
+        edited.observe_chunk(b"hello", t0);
+        let t_bs = t0 + std::time::Duration::from_millis(5);
+        edited.observe_chunk(b"\x7f", t_bs);
+        let t_bs_enter = t0 + std::time::Duration::from_millis(10);
+        edited.observe_chunk(b"\r", t_bs_enter);
+        assert!(!edited.recently_fast(t_bs_enter));
+
+        let mut navigated = PasteBurst::default();
+        navigated.observe_chunk(b"hello", t0);
+        let t_nav = t0 + std::time::Duration::from_millis(5);
+        navigated.observe_chunk(b"\x1b[B", t_nav);
+        let t_nav_enter = t0 + std::time::Duration::from_millis(10);
+        navigated.observe_chunk(b"\r", t_nav_enter);
+        assert!(!navigated.recently_fast(t_nav_enter));
+
+        // 5. Coalesced `\r\r` or `\x1b[B\r` does not dwell; coalesced `line one\r` does dwell.
+        let clean = PasteBurst::default();
+        assert!(!should_dwell_trailing_cr(b"\r", b"\r", &clean, t0));
+        assert!(!should_dwell_trailing_cr(b"\r", b"\x1b[B", &clean, t0));
+        assert!(should_dwell_trailing_cr(b"\r", b"line one", &clean, t0));
+
+        // 6. Multi-chunk Termux unbracketed paste (`line one` -> `\r`) holds `\r` for CR_DWELL_MS.
+        let mut split_paste = PasteBurst::default();
+        split_paste.observe_chunk(b"line one", t0);
+        let t_cr = t0 + std::time::Duration::from_millis(5);
+        split_paste.observe_chunk(b"\r", t_cr);
+        assert!(split_paste.recently_fast(t_cr));
+        assert!(should_dwell_trailing_cr(b"\r", b"", &split_paste, t_cr));
+
+        // 7. Machine-speed byte-by-byte stream (<= 8ms gap, >= 4 bytes) holds `\r`.
+        let mut byte_stream = PasteBurst::default();
+        for (i, ch) in [b"a", b"b", b"c", b"d"].iter().enumerate() {
+            byte_stream.observe_chunk(*ch, t0 + std::time::Duration::from_millis(i as u64));
+        }
+        let t_stream_cr = t0 + std::time::Duration::from_millis(5);
+        byte_stream.observe_chunk(b"\r", t_stream_cr);
+        assert!(byte_stream.recently_fast(t_stream_cr));
+        assert!(should_dwell_trailing_cr(
+            b"\r",
+            b"",
+            &byte_stream,
+            t_stream_cr
+        ));
     }
 }

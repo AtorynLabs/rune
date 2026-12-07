@@ -152,6 +152,15 @@ pub enum Command {
         session: i64,
     },
 
+    #[serde(rename = "session.branch_rename")]
+    SessionBranchRename {
+        #[serde(default)]
+        id: u64,
+        session: i64,
+        branch: String,
+        label: String,
+    },
+
     #[serde(rename = "session.rewind_preview")]
     SessionRewindPreview {
         #[serde(default)]
@@ -859,6 +868,7 @@ impl Command {
             | Command::SessionList { id, .. }
             | Command::SessionResume { id, .. }
             | Command::SessionBranches { id, .. }
+            | Command::SessionBranchRename { id, .. }
             | Command::SessionRewindPreview { id, .. }
             | Command::SessionRewind { id, .. }
             | Command::SessionReturning { id, .. }
@@ -1440,10 +1450,17 @@ pub enum Event {
         branch_id: String,
     },
 
-    /// Active branch of `session` changed (e.g. switched from another window);
-    /// connected windows reload their view and composer to stay on the active branch.
+    /// Active branch of `session` changed (e.g. switched from another window),
+    /// or a branch label was renamed; connected windows reload or refresh to stay in sync.
     #[serde(rename = "session_branch_changed")]
-    SessionBranchChanged { session: i64, branch: String },
+    SessionBranchChanged {
+        session: i64,
+        branch: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_branch: Option<String>,
+    },
 
     /// Live summary of sub-agents in this session (`/sub-agent`).
     #[serde(rename = "sub_agents")]
@@ -1815,5 +1832,29 @@ mod tests {
     fn decision_round_trips() {
         let d: Decision = serde_json::from_str(r#""allow_always""#).unwrap();
         assert_eq!(d, Decision::AllowAlways);
+    }
+
+    #[test]
+    fn session_branch_rename_parses_and_event_carries_optional_label() {
+        let cmd: Command = serde_json::from_str(
+            r#"{"cmd":"session.branch_rename","id":42,"session":7,"branch":"b1","label":"refactor"}"#,
+        )
+        .unwrap();
+        assert_eq!(cmd.request_id(), 42);
+        assert!(matches!(
+            cmd,
+            Command::SessionBranchRename { id: 42, session: 7, ref branch, ref label }
+            if branch == "b1" && label == "refactor"
+        ));
+        let ev = Event::SessionBranchChanged {
+            session: 7,
+            branch: "b1".into(),
+            label: Some("refactor".into()),
+            active_branch: Some("main".into()),
+        };
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(json.contains("refactor"));
+        let parsed: Event = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.session(), Some(7));
     }
 }

@@ -433,29 +433,66 @@ pub fn resolve_editing(
     None
 }
 
+fn surface_conflict(id: &str, key: &Key, chord: &str) -> Option<String> {
+    match key {
+        Key::Alt(c) => match c.to_ascii_lowercase() {
+            'f' => Some("Alt+F is used for Search in Settings.".into()),
+            'r' if id != "edit_redo" => Some("Alt+R is used for Rename in SessionPicker.".into()),
+            's' => Some(
+                "Alt+S is used for Branches in SessionPicker and Diff toggle in Undo/Redo.".into(),
+            ),
+            'h' => Some("Alt+H is used to collapse or expand the Questions wizard.".into()),
+            'n' => Some("Alt+N is used for Notice pagination in Settings.".into()),
+            'c' => Some("Alt+C is used for Model configuration in Settings.".into()),
+            _ => None,
+        },
+        Key::AltLeft | Key::AltRight => {
+            Some(format!("{chord} is used to switch questions in Questions."))
+        }
+        Key::Ctrl(c) if c.eq_ignore_ascii_case(&'g') && id != "open_settings" => {
+            Some("Ctrl+G is used to open or close Settings.".into())
+        }
+        Key::ShiftTab => {
+            Some("Shift+Tab is used for focus, form, and Settings tab navigation.".into())
+        }
+        _ => None,
+    }
+}
+
 /// Validates a newly captured key for shortcut `id`, enforcing >= 2 key
 /// combinations, blocking terminal-unsafe/reserved chords, and rejecting
-/// conflicts with any other Rune shortcut or fixed editing chord.
+/// conflicts with any hardcoded UI surface chord, Rune shortcut, or fixed editing chord.
 pub fn validate_rebind(
     id: &str,
     key: &Key,
     config: &runeengine::settings::configuration::Configuration,
 ) -> Result<String, String> {
     let Some(chord) = format_key(key) else {
-        return Err("Requires a 2-3 key combination (e.g. Ctrl+K, Alt+D, Shift+Tab).".into());
+        return Err("Requires a 2-3 key combination (e.g. Ctrl+K, Alt+D, Alt+M).".into());
     };
-    // Enforce >= 2 keys when rebinding (bare Tab is only a legacy default).
-    if matches!(key, Key::Tab) {
-        return Err("Single keys are not allowed when rebinding; use at least 2 keys (e.g. Shift+Tab, Alt+M).".into());
+    let canonical = parse_chord(&chord).unwrap_or_else(|| key.clone());
+    // Enforce >= 2 keys when rebinding (bare Tab is only a legacy default and is also
+    // reserved for focus/form/Settings tab navigation).
+    if matches!(canonical, Key::Tab) {
+        return Err(
+            "Tab is a single key and is reserved for focus, form, and Settings tab navigation; use at least 2 keys (e.g. Ctrl+K, Alt+M)."
+                .into(),
+        );
     }
-    if matches!(key, Key::Ctrl('c' | 's' | 'h' | 'i' | 'j' | 'm') | Key::Esc) {
+    if matches!(
+        canonical,
+        Key::Ctrl('c' | 's' | 'h' | 'i' | 'j' | 'm') | Key::Esc
+    ) {
         return Err(format!(
             "{chord} is reserved by the terminal or quit control."
         ));
     }
+    if let Some(reason) = surface_conflict(id, &canonical, &chord) {
+        return Err(reason);
+    }
     // Also guard fixed Shift-arrow selection bindings in editing::BINDINGS.
     if super::editing::BINDINGS.iter().any(|(_, k, act)| {
-        k == key
+        k == &canonical
             && matches!(
                 act,
                 EditAction::Left
@@ -481,7 +518,8 @@ pub fn validate_rebind(
     }) {
         // Check if it's a fixed non-rebindable navigation/selection binding:
         let is_rebindable_editing = ALL.iter().any(|d| {
-            matches!(d.kind, Kind::Editing(_)) && active_key(d.id, config).as_ref() == Some(key)
+            matches!(d.kind, Kind::Editing(_))
+                && active_key(d.id, config).as_ref() == Some(&canonical)
         });
         if !is_rebindable_editing {
             return Err(format!(
@@ -493,7 +531,7 @@ pub fn validate_rebind(
         if def.id == id {
             continue;
         }
-        if active_key(def.id, config).as_ref() == Some(key) {
+        if active_key(def.id, config).as_ref() == Some(&canonical) {
             return Err(format!(
                 "Conflict: {chord} is already assigned to \"{}\".",
                 def.title
@@ -569,5 +607,86 @@ mod tests {
             validate_rebind("toggle_drafts", &Key::Alt('b'), &cfg).unwrap(),
             "Alt+B"
         );
+    }
+
+    #[test]
+    fn rebind_rejects_all_hardcoded_ui_surface_conflicts() {
+        let cfg = runeengine::settings::configuration::Configuration::default();
+
+        for (key, expected_terms) in [
+            (Key::Alt('f'), &["Search", "Settings"][..]),
+            (Key::Alt('F'), &["Search", "Settings"][..]),
+            (Key::Alt('r'), &["Rename", "SessionPicker"][..]),
+            (Key::Alt('s'), &["SessionPicker", "Undo/Redo"][..]),
+            (Key::Alt('h'), &["Questions"][..]),
+            (Key::Alt('n'), &["Notice", "Settings"][..]),
+            (Key::Alt('c'), &["Model", "Settings"][..]),
+            (Key::AltLeft, &["Questions"][..]),
+            (Key::AltRight, &["Questions"][..]),
+            (Key::Ctrl('g'), &["Settings"][..]),
+            (Key::Tab, &["Settings", "tab"][..]),
+            (Key::ShiftTab, &["focus", "Settings", "tab"][..]),
+        ] {
+            for target in ["toggle_drafts", "edit_yank"] {
+                let err = validate_rebind(target, &key, &cfg).unwrap_err();
+                for term in expected_terms {
+                    assert!(
+                        err.contains(term),
+                        "expected {term:?} in error for {target} -> {key:?}, got: {err}"
+                    );
+                }
+            }
+        }
+
+        // Shift+Tab and Tab are also rejected when rebinding cycle_mode itself.
+        assert!(validate_rebind("cycle_mode", &Key::Tab, &cfg).is_err());
+        assert!(validate_rebind("cycle_mode", &Key::ShiftTab, &cfg).is_err());
+
+        // Built-in owning bindings keep their own chords.
+        assert_eq!(
+            validate_rebind("open_settings", &Key::Ctrl('g'), &cfg).unwrap(),
+            "Ctrl+G"
+        );
+        assert_eq!(
+            validate_rebind("edit_redo", &Key::Alt('r'), &cfg).unwrap(),
+            "Alt+R"
+        );
+    }
+
+    #[test]
+    fn rebind_still_blocks_ctrl_g_and_alt_r_even_when_defaults_are_overridden() {
+        let home = std::env::temp_dir().join(format!("rune-shortcuts-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("rune.toml"),
+            "[shortcuts]\nopen_settings = \"Alt+G\"\nedit_redo = \"Alt+Z\"\n",
+        )
+        .unwrap();
+        let cfg = runeengine::settings::configuration::Shared::load(&home)
+            .unwrap()
+            .snapshot();
+
+        // Even after open_settings moves to Alt+G, Ctrl+G remains reserved by Settings
+        // and Alt+G is blocked as a conflict with open_settings.
+        let ctrl_g_err = validate_rebind("toggle_drafts", &Key::Ctrl('g'), &cfg).unwrap_err();
+        assert!(ctrl_g_err.contains("Settings"), "{ctrl_g_err}");
+        let alt_g_err = validate_rebind("toggle_drafts", &Key::Alt('g'), &cfg).unwrap_err();
+        assert!(alt_g_err.contains("Open settings"), "{alt_g_err}");
+        assert_eq!(
+            validate_rebind("open_settings", &Key::Ctrl('g'), &cfg).unwrap(),
+            "Ctrl+G"
+        );
+
+        // Even after edit_redo moves to Alt+Z, Alt+R remains blocked for SessionPicker Rename.
+        let alt_r_err = validate_rebind("toggle_drafts", &Key::Alt('r'), &cfg).unwrap_err();
+        assert!(alt_r_err.contains("SessionPicker"), "{alt_r_err}");
+        assert!(validate_rebind("toggle_drafts", &Key::Alt('z'), &cfg).is_err());
+        assert_eq!(
+            validate_rebind("edit_redo", &Key::Alt('r'), &cfg).unwrap(),
+            "Alt+R"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

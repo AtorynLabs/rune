@@ -70,7 +70,7 @@ def command(window, text):
     paste(window, text)
     window.send(b"\r")
     live.until(lambda: composer().get("text", "") == "", "command consumed", window)
-    expected = {"/context": "what the model holds besides", "/undo": "UNDO", "/redo": "REDO", "/help": "esc close · or just carry on typing"}.get(text)
+    expected = {"/context": "what the model holds besides", "/undo": "UNDO", "/redo": "REDO", "/help": "KEYS"}.get(text)
     if text == "/logs":
         live.until(lambda: selected_log(window) is not None, "Logs selector painted", window)
     elif expected:
@@ -188,7 +188,7 @@ def run():
             paste(w, text)
             w.send(b"\r")
         paint(w, 0.6)
-        title = "esc close · or just carry on typing" if sequence[-1] == "/help" else "UNDO"
+        title = "KEYS" if sequence[-1] == "/help" else "UNDO"
         assert w.shows(title), (sequence, w.screen.text())
         w.send(b"\x1b")
         paint(w, 0.5)

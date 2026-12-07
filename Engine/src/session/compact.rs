@@ -131,9 +131,116 @@ pub fn compact_then_release(
     // Read, then let the database go: the summary takes it again.
     let rows = panic::lock(&rt.db).history_shared(st.id);
     let told = rows.and_then(|rows| summarise(rt, st, settings, "", true, &rows));
+    st.cancel_and_join_parallel_compact();
     let result = told.map(|event| announce(rt, event));
     release();
     result
+}
+
+/// Phase-1 output of a compaction: the summary has been generated over
+/// immutable rows (`id <= through_id`), without writing `CompactionRecord` to
+/// the database yet.
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedCompaction {
+    pub compaction_id: String,
+    pub through_id: i64,
+    pub through_turn: i64,
+    pub older_count: usize,
+    pub summary: String,
+    pub created_at: i64,
+}
+
+/// Start Phase 1 of compaction (`prepare_summary`) in parallel on a background
+/// thread while the session is busy (e.g., while `terminal_use` is running),
+/// because `cut_point` only summarises completed immutable rows
+/// (`id <= through_id`).
+///
+/// Returns `true` if a parallel compaction is already active or was started,
+/// and `false` if there is currently no safe cut point (leaving
+/// `admission.compact = true` so the step boundary checks again).
+pub fn start_parallel_while_busy(
+    rt: &super::Runtime,
+    st: &std::sync::Arc<super::SessionState>,
+    settings: &crate::settings::model::ModelSettings,
+) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    if st.cancel.load(Ordering::Acquire) {
+        return false;
+    }
+    if st.has_parallel_compact() {
+        st.ask_compaction();
+        return true;
+    }
+
+    let Ok((rows, already)) =
+        (|| -> Result<(Vec<Row>, Option<crate::store::jsonl::CompactionRecord>)> {
+            let db = panic::lock(&rt.db);
+            Ok((db.history_shared(st.id)?.to_vec(), db.compaction(st.id)?))
+        })()
+    else {
+        st.ask_compaction();
+        return false;
+    };
+
+    let owned = apply(
+        rows.iter().collect(),
+        already.as_ref().map(|c| c.through_id),
+    );
+    let Some(cut) = cut_point(&owned, rt.limits.keep_recent_turns())
+        .or_else(|| cut_point(&owned, 1))
+        .or_else(|| cut_point(&owned, 0))
+    else {
+        st.ask_compaction();
+        return false;
+    };
+    if already
+        .as_ref()
+        .is_some_and(|c| cut.through_id <= c.through_id)
+    {
+        st.ask_compaction();
+        return false;
+    }
+
+    let mut slot = panic::lock(&st.parallel_compact);
+    if slot.is_some() {
+        drop(slot);
+        st.ask_compaction();
+        return true;
+    }
+    if st.cancel.load(Ordering::Acquire) {
+        return false;
+    }
+    let job_cancel = Arc::new(AtomicBool::new(false));
+    let rt_bg = rt.clone();
+    let st_bg = Arc::clone(st);
+    let settings_bg = settings.clone();
+    let cancel_bg = Arc::clone(&job_cancel);
+    let spawned = std::thread::Builder::new()
+        .name(format!("rune-compact-{}", st.id))
+        .spawn(move || {
+            panic::catch("parallel compaction", || {
+                prepare_summary(&rt_bg, &st_bg, &settings_bg, true, &rows, &cancel_bg)
+            })
+            .unwrap_or_else(Err)
+        });
+    let Ok(handle) = spawned else {
+        drop(slot);
+        st.ask_compaction();
+        return false;
+    };
+    *slot = Some(super::ParallelCompactJob {
+        through_id: cut.through_id,
+        cancel: Arc::clone(&job_cancel),
+        handle: Some(handle),
+    });
+    if st.cancel.load(Ordering::Acquire) {
+        job_cancel.store(true, Ordering::Release);
+    }
+    drop(slot);
+    st.ask_compaction();
+    true
 }
 
 /// A summary can wait on the network between turns too. Its lifetime is
@@ -197,6 +304,40 @@ fn summarise(
     force: bool,
     rows: &[Row],
 ) -> Result<Option<crate::proto::Event>> {
+    if let Some(mut job) = st.take_parallel_compact() {
+        let joined = match job.handle.take() {
+            Some(handle) => match handle.join() {
+                Ok(res) => res,
+                Err(_) => Err(crate::error::Error::Internal(
+                    "parallel compaction worker panicked".into(),
+                )),
+            },
+            None => Ok(None),
+        };
+        if let Some(prepared) = joined? {
+            if let Some(event) = commit_prepared(rt, st, settings, rows, prepared)? {
+                return Ok(Some(event));
+            }
+        }
+    }
+    let Some(prepared) = prepare_summary(rt, st, settings, force, rows, &st.cancel)? else {
+        return Ok(None);
+    };
+    commit_prepared(rt, st, settings, rows, prepared)
+}
+
+/// Phase 1: check thresholds/cut point, invoke the auxiliary model on
+/// immutable older rows (`id <= cut.through_id`), and return the uncommitted
+/// summary payload without mutating the database.
+fn prepare_summary(
+    rt: &Runtime,
+    st: &SessionState,
+    settings: &ModelSettings,
+    force: bool,
+    rows: &[Row],
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<Option<PreparedCompaction>> {
+    use std::sync::atomic::Ordering;
     let already = {
         let db = panic::lock(&rt.db);
         db.compaction(st.id)?
@@ -244,6 +385,9 @@ fn summarise(
     {
         return Ok(None);
     }
+    if cancel.load(Ordering::Acquire) || st.cancel.load(Ordering::Acquire) {
+        return Err(crate::Error::Cancelled);
+    }
     let older: Vec<&Row> = owned
         .iter()
         .copied()
@@ -251,12 +395,6 @@ fn summarise(
         .collect();
     let previous = already.as_ref().map(|c| c.summary.as_str()).unwrap_or("");
     let compaction_id = st.next_compaction_id();
-    let created_turn = rows
-        .last()
-        .map_or(cut.through_turn, |r| r.turn.max(cut.through_turn));
-    let after_message_id = rows
-        .last()
-        .map_or(cut.through_id, |r| r.id.max(cut.through_id));
     let activity = Activity::begin(rt, st.id, compaction_id.clone());
     let summary = write_summary(
         rt,
@@ -269,7 +407,54 @@ fn summarise(
             at: activity.at,
             through: cut.through_id,
         },
+        cancel,
     )?;
+    Ok(Some(PreparedCompaction {
+        compaction_id,
+        through_id: cut.through_id,
+        through_turn: cut.through_turn,
+        older_count: older.len(),
+        summary,
+        created_at: crate::store::now_ms(),
+    }))
+}
+
+/// Phase 2: validate the prepared cut against the current transcript (safe
+/// across `/rewind` or an intervening compaction), take a fresh context
+/// snapshot, persist `CompactionRecord`, and return `Event::Compacted`.
+fn commit_prepared(
+    rt: &Runtime,
+    st: &SessionState,
+    settings: &ModelSettings,
+    rows: &[Row],
+    prepared: PreparedCompaction,
+) -> Result<Option<crate::proto::Event>> {
+    if st.cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(crate::Error::Cancelled);
+    }
+    let already = {
+        let db = panic::lock(&rt.db);
+        db.compaction(st.id)?
+    };
+    if already
+        .as_ref()
+        .is_some_and(|c| c.through_id >= prepared.through_id)
+    {
+        return Ok(None);
+    }
+    if !rows.iter().any(|r| r.id == prepared.through_id) {
+        return Ok(None);
+    }
+    let owned = apply(
+        rows.iter().collect(),
+        already.as_ref().map(|c| c.through_id),
+    );
+    let created_turn = rows
+        .last()
+        .map_or(prepared.through_turn, |r| r.turn.max(prepared.through_turn));
+    let after_message_id = rows
+        .last()
+        .map_or(prepared.through_id, |r| r.id.max(prepared.through_id));
 
     // The world is read again here, once: the requests after this one replay
     // the snapshot, so the model holds today's memory, rules, skills, status and
@@ -282,26 +467,27 @@ fn summarise(
         "compact",
         "compacted",
         format!(
-            "Compaction {compaction_id} summarised history through turn {}: {} stored messages became a {}-byte summary, sent with fresh context ({}).",
-            cut.through_turn,
-            older.len(),
-            summary.len(),
+            "Compaction {} summarised history through turn {}: {} stored messages became a {}-byte summary, sent with fresh context ({}).",
+            prepared.compaction_id,
+            prepared.through_turn,
+            prepared.older_count,
+            prepared.summary.len(),
             snapshot.parts.join(", ")
         ),
-        Some(serde_json::json!({ "text": summary })),
+        Some(serde_json::json!({ "text": prepared.summary })),
     );
     {
         let db = panic::lock(&rt.db);
         db.add_compaction(
             st.id,
             &crate::store::jsonl::CompactionRecord {
-                id: compaction_id.clone(),
-                through_id: cut.through_id,
-                through_turn: cut.through_turn,
+                id: prepared.compaction_id.clone(),
+                through_id: prepared.through_id,
+                through_turn: prepared.through_turn,
                 created_turn,
                 after_message_id,
-                summary: summary.clone(),
-                created_at: crate::store::now_ms(),
+                summary: prepared.summary.clone(),
+                created_at: crate::store::now_ms().max(prepared.created_at),
                 context: snapshot.text,
                 status: snapshot.status,
                 sources: snapshot.sources,
@@ -310,14 +496,14 @@ fn summarise(
     }
     Ok(Some(crate::proto::Event::Compacted {
         session: st.id,
-        id: compaction_id,
-        through_turn: cut.through_turn,
-        kept_turns: apply(owned, Some(cut.through_id))
+        id: prepared.compaction_id,
+        through_turn: prepared.through_turn,
+        kept_turns: apply(owned, Some(prepared.through_id))
             .iter()
             .map(|r| r.turn)
             .collect::<std::collections::BTreeSet<_>>()
             .len(),
-        summary,
+        summary: prepared.summary,
     }))
 }
 
@@ -473,6 +659,7 @@ fn write_summary(
     previous: &str,
     rows: &[&Row],
     trace: Trace,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<String> {
     let config = rt.limits.config.snapshot();
     let chosen = super::auxiliary::route(rt, &config, "compact", settings, false)?;
@@ -483,7 +670,7 @@ fn write_summary(
     // refuses the size — a real rejection, never a guess about tokens.
     // Which route the split will use: the one that got this far.
     let inherit;
-    match write_summary_once(rt, st, settings, previous, rows, false) {
+    match write_summary_once(rt, st, settings, previous, rows, false, cancel) {
         Ok(summary) => return Ok(summary),
         Err(crate::Error::ContextOverflow(_)) => {
             let active = super::auxiliary::route(rt, &config, "compact", settings, true)?;
@@ -498,7 +685,7 @@ fn write_summary(
                 super::log::info(rt, st.id, "compact", "compact_fallback", format!(
                     "The selected compaction model {}/{} rejected the context; using the active model {}/{} with its larger configured input budget.",
                     chosen.settings.provider, chosen.settings.model, active.settings.provider, active.settings.model));
-                match write_summary_once(rt, st, settings, previous, rows, true) {
+                match write_summary_once(rt, st, settings, previous, rows, true, cancel) {
                     Ok(summary) => return Ok(summary),
                     Err(crate::Error::ContextOverflow(_)) => inherit = true,
                     Err(other) => return Err(other),
@@ -511,7 +698,14 @@ fn write_summary(
     // summary written so far. This costs one summary per batch, so it is the
     // fallback and not the shape of the work.
     super::log::info(rt, st.id, "compact", "compact_split", "The whole older history was refused as one request; reading it in batches that fit the provider.".to_string());
-    write_summary_on(rt, st, settings, previous, rows, inherit, trace)
+    write_summary_on(
+        SummaryScope { rt, st, settings },
+        previous,
+        rows,
+        inherit,
+        trace,
+        cancel,
+    )
 }
 
 /// Where a summary is being written, and which cut it belongs to.
@@ -572,6 +766,7 @@ fn write_summary_once(
     previous: &str,
     rows: &[&Row],
     inherit: bool,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<String> {
     let config = rt.limits.config.snapshot();
     let route = super::auxiliary::route(rt, &config, "compact", settings, inherit)?;
@@ -610,6 +805,7 @@ fn write_summary_once(
             system,
             input: frame_compaction_input(&input),
             previous_bytes: previous.len(),
+            cancel,
         },
     )
 }
@@ -623,6 +819,7 @@ struct Call<'a> {
     system: String,
     input: String,
     previous_bytes: usize,
+    cancel: &'a std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// One summary request, and the two refusals that are not a provider failure:
@@ -645,7 +842,7 @@ fn summarise_here(
             input: call.input.clone(),
             media: Vec::new(),
             tools: Vec::new(),
-            cancel: st.cancel.clone(),
+            cancel: std::sync::Arc::clone(call.cancel),
             inherit: call.inherit,
         },
     );
@@ -724,15 +921,25 @@ fn progress(rt: &Runtime, session: i64, id: &str, at: i64, batch: u32, remaining
     });
 }
 
+/// The three references every summary request in this file is built from: the
+/// runtime that runs it, the session it belongs to, and the model settings that
+/// route it. They always travel together, so they are one argument rather than
+/// three.
+struct SummaryScope<'a> {
+    rt: &'a Runtime,
+    st: &'a SessionState,
+    settings: &'a ModelSettings,
+}
+
 fn write_summary_on(
-    rt: &Runtime,
-    st: &SessionState,
-    settings: &ModelSettings,
+    scope: SummaryScope<'_>,
     previous: &str,
     rows: &[&Row],
     inherit: bool,
     trace: Trace<'_>,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<String> {
+    let SummaryScope { rt, st, settings } = scope;
     let (id, at, through) = (trace.id, trace.at, trace.through);
     let config = rt.limits.config.snapshot();
     let documents = super::compact_input::documents(rows, &config);
@@ -774,6 +981,11 @@ fn write_summary_on(
     let processed = std::cell::Cell::new(skip);
     let mut written = 0u32;
     let mut run = |input: String, system: String, prev_bytes: usize| -> Result<String> {
+        if cancel.load(std::sync::atomic::Ordering::Acquire)
+            || st.cancel.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(crate::Error::Cancelled);
+        }
         // One line before the request that is about to be made, so a long
         // summarisation is visibly moving instead of looking stuck (owner,
         // 2026-11-07: seven batches read as a hang).
@@ -793,6 +1005,7 @@ fn write_summary_on(
                 system,
                 input: frame_compaction_input(&input),
                 previous_bytes: prev_bytes,
+                cancel,
             },
         )?;
         // After every batch: a cancel from here on keeps this work.
@@ -1238,5 +1451,311 @@ mod tests {
             "## User requests\n- Perbaiki bug 12 detik.\n## Next step\n- Uji ulang.";
         assert!(validate_summary_output(valid_summary, 7_235).is_ok());
         assert!(validate_summary_output("   ", 0).is_err());
+    }
+
+    struct ParallelCompactFixture {
+        _base: std::path::PathBuf,
+        rt: std::sync::Arc<Runtime>,
+        st: std::sync::Arc<SessionState>,
+        settings: ModelSettings,
+        rx: std::sync::mpsc::Receiver<crate::proto::Event>,
+    }
+
+    impl Drop for ParallelCompactFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self._base);
+        }
+    }
+
+    fn parallel_fixture(
+        name: &str,
+        provider: std::sync::Arc<dyn crate::provider::Provider>,
+    ) -> ParallelCompactFixture {
+        use crate::checkpoint::Checkpoints;
+        use crate::jail::Jail;
+        use crate::memory::Memory;
+        use crate::perm::{broker::Broker, Gate, Mode};
+        use crate::settings::{
+            providers::{preset, ModelInfo},
+            Settings,
+        };
+        use crate::store::Db;
+        use std::sync::{Arc, Mutex};
+
+        let base = std::env::temp_dir().join(format!(
+            "rune-compact-parallel-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let project = base.join("project");
+        let home = base.join("home");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let db_path = home.join("rune.db");
+
+        let mut cfg = preset("openai").unwrap().build("");
+        cfg.secret = None;
+        cfg.models = vec![ModelInfo::named("judge", false)];
+        let mut settings_val = Settings::load(&home, &db_path).unwrap();
+        settings_val.providers.list = vec![cfg.clone()];
+        let mut model_settings = ModelSettings::for_provider(&cfg);
+        model_settings.model = "judge".into();
+        let settings = Arc::new(Mutex::new(settings_val));
+
+        let config = panic::lock(&settings).config.clone();
+        let limits = Arc::new(crate::limits::Limits::over(config.clone()));
+        let db = Arc::new(Mutex::new(
+            Db::open(&db_path, std::time::Duration::from_secs(10)).unwrap(),
+        ));
+        let registry = Arc::new(crate::tools::Registry::read_only(
+            limits.clone(),
+            settings.clone(),
+        ));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rt = Arc::new(Runtime {
+            mcp: crate::capabilities::mcp::Runtime::new().unwrap(),
+            db: Arc::clone(&db),
+            registry: Arc::clone(&registry),
+            limits,
+            provider,
+            settings,
+            events: super::super::live::Bus::new(tx),
+        });
+
+        let canon = crate::platform::canonical(&project).unwrap();
+        let canonical = canon.to_string_lossy().to_string();
+        let id = panic::lock(&db).create_session(&canonical).unwrap().id;
+        let folder = crate::project::open(&home, &canon).unwrap();
+        let (session_dir, results) = {
+            let d = panic::lock(&db);
+            (
+                d.jsonl.register(id, &canonical).unwrap(),
+                d.jsonl.tools_result_dir(id),
+            )
+        };
+        let scratch = folder.join("scratch").join(id.to_string());
+        let checkpoints = Arc::new(Checkpoints::new(
+            Arc::clone(&db),
+            folder.join("objects"),
+            &rt.limits.config,
+        ));
+        let memory = Memory::new(folder.join("memory"));
+        let jail = Jail::new(&canonical)
+            .unwrap()
+            .with_annex(memory.ensure().unwrap());
+        let gate = Arc::new(Gate::new(
+            Arc::clone(&db),
+            canonical.clone(),
+            Arc::new(Broker::new()),
+        ));
+        let capabilities = crate::capabilities::Capabilities::open(
+            &config.snapshot(),
+            &canon,
+            id,
+            session_dir.join("capabilities.json"),
+            rt.mcp.clone(),
+            Some(rt.events.clone()),
+        )
+        .unwrap();
+        let st = Arc::new(SessionState::new(super::super::NewSession {
+            registry: Arc::new(registry.fork()),
+            capabilities,
+            config,
+            id,
+            project: canonical,
+            jail,
+            checkpoints,
+            gate,
+            memory,
+            scratch,
+            results,
+            mode: Mode::Ask,
+            settings: model_settings.clone(),
+            reach: Vec::new(),
+            local_services: false,
+            db,
+        }));
+
+        ParallelCompactFixture {
+            _base: base,
+            rt,
+            st,
+            settings: model_settings,
+            rx,
+        }
+    }
+
+    #[test]
+    fn parallel_compact_runs_phase1_while_busy_and_commits_fresh_snapshot_at_boundary() {
+        use crate::provider::{Chunk, Flow, Provider, Request};
+        use crate::store::sessions::NewMessage;
+        use std::sync::{mpsc, Arc, Mutex};
+
+        struct BlockingCompactProvider {
+            started_tx: mpsc::Sender<()>,
+            release_rx: Mutex<mpsc::Receiver<()>>,
+        }
+        impl Provider for BlockingCompactProvider {
+            fn name(&self) -> &str {
+                "blocking-compact"
+            }
+            fn stream(&self, req: &Request, sink: &mut dyn FnMut(Chunk) -> Flow) -> Result<()> {
+                assert_eq!(req.control.role, Some("compact"));
+                let _ = self.started_tx.send(());
+                let _ = self
+                    .release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5));
+                sink(Chunk::Text(
+                    "## User requests\n- Summarised earlier turns.".into(),
+                ));
+                Ok(())
+            }
+        }
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let provider = Arc::new(BlockingCompactProvider {
+            started_tx,
+            release_rx: Mutex::new(release_rx),
+        });
+        let f = parallel_fixture("two-phase", provider);
+        let _busy = f.st.begin_guarded().unwrap();
+
+        // Turn 1 only: no safe cut yet -> returns false and keeps admission.compact = true.
+        {
+            let db = panic::lock(&f.rt.db);
+            db.append_message(f.st.id, NewMessage::plain(1, Role::User, "first"))
+                .unwrap();
+        }
+        assert!(!start_parallel_while_busy(&f.rt, &f.st, &f.settings));
+        assert!(f.st.take_compaction(), "admission.compact must be left set");
+
+        // Add older complete turns + active turn with in-flight assistant tool call.
+        let (cut_turn1_last, tool_call_id);
+        {
+            let db = panic::lock(&f.rt.db);
+            cut_turn1_last = db
+                .append_message(f.st.id, NewMessage::plain(1, Role::Assistant, "done 1"))
+                .unwrap();
+            db.append_message(f.st.id, NewMessage::plain(2, Role::User, "second"))
+                .unwrap();
+            let mut call = NewMessage::plain(2, Role::Assistant, "");
+            let calls_json =
+                serde_json::json!([{"id": "call_1", "name": "terminal_use", "args": "{}"}])
+                    .to_string();
+            call.tool_calls = Some(&calls_json);
+            tool_call_id = db.append_message(f.st.id, call).unwrap();
+        }
+
+        assert!(start_parallel_while_busy(&f.rt, &f.st, &f.settings));
+        // Calling twice returns true without spawning a second job.
+        assert!(start_parallel_while_busy(&f.rt, &f.st, &f.settings));
+        // Prove LLM Phase 1 started immediately in background while busy!
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("parallel Phase 1 must start before tool finishes");
+
+        // Before tool finishes, no CompactionRecord has been written yet.
+        assert!(panic::lock(&f.rt.db).compaction(f.st.id).unwrap().is_none());
+
+        // Release Phase 1 LLM call, then simulate terminal_use finishing and appending Role::Tool.
+        release_tx.send(()).unwrap();
+        let tool_res_id = {
+            let db = panic::lock(&f.rt.db);
+            let mut msg = NewMessage::plain(2, Role::Tool, "terminal output");
+            msg.tool_call_id = Some("call_1");
+            msg.tool_name = Some("terminal_use");
+            db.append_message(f.st.id, msg).unwrap()
+        };
+        assert!(tool_res_id > tool_call_id);
+        assert!(f.st.take_compaction());
+
+        // Phase 2 commits against the fresh transcript including Role::Tool.
+        assert!(maybe_compact(&f.rt, &f.st, &f.settings, "", true).unwrap());
+        let record = panic::lock(&f.rt.db)
+            .compaction(f.st.id)
+            .unwrap()
+            .expect("compaction committed");
+        assert_eq!(record.through_id, cut_turn1_last);
+        assert_eq!(record.after_message_id, tool_res_id);
+        assert!(record.summary.contains("Summarised earlier turns"));
+
+        let events: Vec<_> = f.rx.try_iter().collect();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, crate::proto::Event::Compacted { .. })));
+    }
+
+    #[test]
+    fn parallel_compact_respects_cancel_and_ignores_stale_cut_after_rewind() {
+        use crate::provider::{Chunk, Flow, Provider, Request};
+        use crate::store::sessions::NewMessage;
+        use std::sync::{mpsc, Arc};
+
+        struct CancelWatchingProvider {
+            started_tx: mpsc::Sender<()>,
+        }
+        impl Provider for CancelWatchingProvider {
+            fn name(&self) -> &str {
+                "cancel-watch"
+            }
+            fn stream(&self, req: &Request, _sink: &mut dyn FnMut(Chunk) -> Flow) -> Result<()> {
+                let _ = self.started_tx.send(());
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while std::time::Instant::now() < deadline {
+                    if req.control.cancelled() {
+                        return Err(crate::Error::Cancelled);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Ok(())
+            }
+        }
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let provider = Arc::new(CancelWatchingProvider { started_tx });
+        let f = parallel_fixture("cancel", provider);
+        let _busy = f.st.begin_guarded().unwrap();
+        {
+            let db = panic::lock(&f.rt.db);
+            db.append_message(f.st.id, NewMessage::plain(1, Role::User, "u1"))
+                .unwrap();
+            db.append_message(f.st.id, NewMessage::plain(1, Role::Assistant, "a1"))
+                .unwrap();
+            db.append_message(f.st.id, NewMessage::plain(2, Role::User, "u2"))
+                .unwrap();
+        }
+        assert!(start_parallel_while_busy(&f.rt, &f.st, &f.settings));
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        f.st.request_cancel();
+        let err = maybe_compact(&f.rt, &f.st, &f.settings, "", true).unwrap_err();
+        assert!(matches!(err, crate::Error::Cancelled), "{err:?}");
+        assert!(!f.st.has_parallel_compact());
+
+        // Test commit_prepared safely skips if through_id disappeared (rewind).
+        let rewound_rows = vec![row(99, 1, Role::User, "rewound")];
+        let stale = PreparedCompaction {
+            compaction_id: "cmp_99".into(),
+            through_id: 2,
+            through_turn: 1,
+            older_count: 2,
+            summary: "stale".into(),
+            created_at: 1,
+        };
+        let f2 = parallel_fixture(
+            "rewind-skip",
+            Arc::new(crate::provider::scripted::Scripted::new(Vec::new())),
+        );
+        // Clear cancel for commit_prepared check
+        let _g = f2.st.begin_guarded().unwrap();
+        assert!(
+            commit_prepared(&f2.rt, &f2.st, &f2.settings, &rewound_rows, stale)
+                .unwrap()
+                .is_none()
+        );
     }
 }

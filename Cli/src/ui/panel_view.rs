@@ -13,6 +13,7 @@ pub struct Document {
     spans: Vec<Span>,
     pub focus: Option<Range<usize>>,
     pub from_top: bool,
+    pub follow_tail: bool,
     /// A revealed focus is set mid-screen, the rows scrolling under it, and
     /// stops when the document's end is drawn — the way Settings › Models
     /// moves. Otherwise a reveal scrolls only as far as the focus needs.
@@ -81,6 +82,7 @@ impl Document {
                 key: "body".into(),
                 rows,
             }],
+            from_top: true,
             ..Self::default()
         }
     }
@@ -128,6 +130,7 @@ pub struct PanelView {
     width: usize,
     reveal: bool,
     focus_visible: bool,
+    scrolled_up: bool,
 }
 
 impl PanelView {
@@ -146,6 +149,11 @@ impl PanelView {
         } else {
             self.scroll.saturating_sub(rows)
         };
+        if up && rows > 0 {
+            self.scrolled_up = true;
+        } else if !up && next == 0 {
+            self.scrolled_up = false;
+        }
         if next != self.scroll {
             self.scroll = next;
             self.anchor = None;
@@ -158,11 +166,24 @@ impl PanelView {
     }
 
     pub fn top(&mut self, panel: Panel, doc: &Document, width: usize, viewport: usize) -> usize {
+        let auto_scroll = super::runtime_configuration().flag("ui.auto_scroll");
+        self.top_with_auto_scroll(panel, doc, width, viewport, auto_scroll)
+    }
+
+    fn top_with_auto_scroll(
+        &mut self,
+        panel: Panel,
+        doc: &Document,
+        width: usize,
+        viewport: usize,
+        auto_scroll: bool,
+    ) -> usize {
         let viewport = viewport.max(1);
         let max = doc.sink.lines.len().saturating_sub(viewport);
         let opening = self.shown != Some(panel);
         let mut top = if opening {
             self.anchor = None;
+            self.scrolled_up = false;
             if doc.from_top {
                 0
             } else {
@@ -202,12 +223,22 @@ impl PanelView {
         self.drawn_rows = doc.sink.lines.len();
         self.drawn_viewport = viewport;
         self.scroll = max.saturating_sub(top);
-        // Logs still follow their newest row when at the end. A deliberately
-        // positioned reader keeps a semantic place through width changes. The
-        // end is the end on a reveal frame too: pressing End/Enter on the
-        // newest row must leave the reader following it, not anchor the row
-        // that happened to be on top when the key was pressed.
-        self.anchor = if top == max && !doc.from_top {
+        // Logs still follow their newest row when at the end, and detail docs
+        // with `follow_tail` follow when the reader reaches the bottom (while
+        // `ui.auto_scroll` is on). Moving selection off the last item or
+        // explicitly scrolling up must keep an anchor even when `top == max`, so
+        // new rows never drag the reader back down.
+        let focus_not_last = !doc.follow_tail
+            && doc.focus.as_ref().is_some_and(|focus| {
+                doc.spans.iter().any(|span| {
+                    span.rows.start >= focus.end && span.key != "hint" && span.key != "hint:body"
+                })
+            });
+        if self.reveal && top == max && !focus_not_last {
+            self.scrolled_up = false;
+        }
+        let following_allowed = auto_scroll && (!doc.from_top || doc.follow_tail);
+        self.anchor = if following_allowed && top == max && !self.scrolled_up && !focus_not_last {
             None
         } else {
             doc.anchor(top, width)
@@ -280,5 +311,131 @@ mod tests {
         doc.focus = Some(58..60);
         view.reveal();
         assert_eq!(view.top(Panel::Undo, &doc, 100, 10), 50, "stops at the end");
+    }
+
+    #[test]
+    fn plain_document_starts_from_top() {
+        let mut sink = Sink::default();
+        for i in 0..30 {
+            sink.push(format!("row {i}"));
+        }
+        let doc = Document::plain(sink);
+        assert!(doc.from_top);
+        assert!(!doc.follow_tail);
+        let mut view = PanelView::default();
+        assert_eq!(view.top(Panel::Help, &doc, 80, 10), 0);
+    }
+
+    #[test]
+    fn non_last_focus_or_upward_scroll_keeps_anchor_even_when_top_equals_max() {
+        let mut doc = Document::default();
+        for i in 0..8 {
+            let range = doc.append(format!("log:{i}"), vec![format!("log {i}")]);
+            if i == 6 {
+                doc.focus = Some(range);
+            }
+        }
+        doc.append("hint", vec![String::new()]);
+        doc.append("hint:body", vec!["hint".into()]);
+
+        let mut view = PanelView::default();
+        let top1 = view.top(Panel::Logs, &doc, 80, 20);
+        assert_eq!(top1, 0);
+        assert!(view.anchor.is_some());
+
+        // Growing document must keep anchored at the top rather than jumping to max.
+        let mut grown = Document::default();
+        for i in 0..30 {
+            let range = grown.append(format!("log:{i}"), vec![format!("log {i}")]);
+            if i == 6 {
+                grown.focus = Some(range);
+            }
+        }
+        grown.append("hint", vec![String::new()]);
+        grown.append("hint:body", vec!["hint".into()]);
+        let top2 = view.top(Panel::Logs, &grown, 80, 20);
+        assert_eq!(top2, 0);
+
+        // Even when focused on the last item, explicit scroll_by(true, ...) while top == max pauses tail follow.
+        let mut short_tail = Document::default();
+        for i in 0..5 {
+            let range = short_tail.append(format!("log:{i}"), vec![format!("log {i}")]);
+            if i == 4 {
+                short_tail.focus = Some(range);
+            }
+        }
+        let mut view2 = PanelView::default();
+        assert_eq!(view2.top(Panel::Logs, &short_tail, 80, 20), 0);
+        view2.scroll_by(true, 1);
+        assert_eq!(view2.top(Panel::Logs, &short_tail, 80, 20), 0);
+        assert!(view2.anchor.is_some());
+        let mut long_tail = Document::default();
+        for i in 0..30 {
+            let range = long_tail.append(format!("log:{i}"), vec![format!("log {i}")]);
+            if i == 29 {
+                long_tail.focus = Some(range);
+            }
+        }
+        assert_eq!(view2.top(Panel::Logs, &long_tail, 80, 20), 0);
+    }
+
+    #[test]
+    fn follow_tail_tracks_bottom_when_auto_scroll_enabled_and_pauses_on_scroll_up_or_disabled() {
+        let make_doc = |n: usize| {
+            let mut doc = Document::reader();
+            doc.follow_tail = true;
+            for i in 0..n {
+                doc.append(format!("line:{i}"), vec![format!("line {i}")]);
+            }
+            doc
+        };
+
+        let mut view = PanelView::default();
+        let doc1 = make_doc(20);
+        assert_eq!(
+            view.top_with_auto_scroll(Panel::Shells, &doc1, 80, 10, true),
+            0
+        );
+
+        // Scroll to bottom: follow_tail activates when at max.
+        view.scroll_by(false, 10);
+        assert_eq!(
+            view.top_with_auto_scroll(Panel::Shells, &doc1, 80, 10, true),
+            10
+        );
+
+        let doc2 = make_doc(25);
+        assert_eq!(
+            view.top_with_auto_scroll(Panel::Shells, &doc2, 80, 10, true),
+            15
+        );
+
+        // Scroll up: pauses following new lines.
+        view.scroll_by(true, 3);
+        assert_eq!(
+            view.top_with_auto_scroll(Panel::Shells, &doc2, 80, 10, true),
+            12
+        );
+        let doc3 = make_doc(30);
+        assert_eq!(
+            view.top_with_auto_scroll(Panel::Shells, &doc3, 80, 10, true),
+            12
+        );
+
+        // When auto_scroll is false, reaching bottom does not auto-follow new output.
+        let mut view_off = PanelView::default();
+        assert_eq!(
+            view_off.top_with_auto_scroll(Panel::Shells, &doc1, 80, 10, false),
+            0
+        );
+        view_off.scroll_by(false, 10);
+        assert_eq!(
+            view_off.top_with_auto_scroll(Panel::Shells, &doc1, 80, 10, false),
+            10
+        );
+        assert_eq!(
+            view_off.top_with_auto_scroll(Panel::Shells, &doc2, 80, 10, false),
+            10
+        );
     }
 }

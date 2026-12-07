@@ -1117,7 +1117,12 @@ def main():
         reading = line_rows(window)
         window.type("/help")
         window.send(b"\r")
-        until(lambda: window.shows("THIS MACHINE"), "help open", window, 5)
+        until(lambda: window.shows("KEYS"), "help open", window, 5)
+        # The reader binds PageDown, not End: walk the document to its bottom.
+        for _ in range(40):
+            window.send(b"\x1b[6~")
+            time.sleep(0.01)
+        until(lambda: window.shows("THIS MACHINE"), "help scrolled", window, 5)
         for _ in range(4):
             wheel(window, True, *over)
             time.sleep(0.15)

@@ -41,6 +41,12 @@ impl State {
         };
     }
 
+    #[allow(dead_code)]
+    pub fn wheel(&mut self, up: bool, multiplier: usize) {
+        let rows = (super::runtime_configuration().number("ui.scroll_lines") as usize).max(1);
+        self.scroll_by(up, rows.saturating_mul(multiplier));
+    }
+
     pub fn contains(&self, row: u16) -> bool {
         self.card
             .is_some_and(|(first, last)| row >= first && row <= last)
@@ -581,5 +587,21 @@ mod tests {
             }
         }
         assert_eq!(state.answers.len(), 3);
+    }
+
+    #[test]
+    fn permission_wheel_respects_ui_scroll_lines_and_multiplier() {
+        let mut state = State {
+            max: 50,
+            ..State::default()
+        };
+        let base =
+            (super::super::runtime_configuration().number("ui.scroll_lines") as usize).max(1);
+        state.wheel(false, 1);
+        assert_eq!(state.scroll, base);
+        state.wheel(false, 3);
+        assert_eq!(state.scroll, base * 4);
+        state.wheel(true, 1);
+        assert_eq!(state.scroll, base * 3);
     }
 }

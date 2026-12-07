@@ -169,12 +169,12 @@ impl App {
             && !self.composition.authoritative.preference_changed
         {
             if let Some(draft) = self.composition.draft.as_ref() {
-                if self.input.is_empty()
-                    && self.attached.is_empty()
-                    && self
-                        .composition
-                        .last_poll
-                        .is_none_or(|last| last.elapsed() >= Duration::from_millis(1000))
+                // Poll even while typing: a peer's edit must reach this window
+                // in real time whatever is in the composer (Poin 6).
+                if self
+                    .composition
+                    .last_poll
+                    .is_none_or(|last| last.elapsed() >= Duration::from_millis(1000))
                 {
                     self.composition.last_poll = Some(Instant::now());
                     let project = self.project.clone();
@@ -211,10 +211,27 @@ impl App {
                 match opened {
                     Ok(saved) => {
                         if saved.generation != draft.generation {
-                            self.take_draft(saved, None);
-                            return true;
+                            if saved.promoted_session.is_some() {
+                                // Another window promoted this draft. The next
+                                // signal poll attaches this window to that
+                                // session (Poin 6); the consumed draft is not
+                                // worth saving into.
+                                return true;
+                            }
+                            if !self.input.is_empty() || !self.attached.is_empty() {
+                                // Terminal B is still typing and nobody
+                                // promoted: keep every keystroke and only
+                                // adopt the new generation so the save below
+                                // is not stale (Poin 6).
+                                draft.generation = saved.generation;
+                                draft.composer.revision = saved.composer.revision;
+                            } else {
+                                self.take_draft(saved, None);
+                                return true;
+                            }
+                        } else {
+                            draft.composer.revision = saved.composer.revision;
                         }
-                        draft.composer.revision = saved.composer.revision;
                     }
                     Err(error) => {
                         self.note(error);
@@ -269,13 +286,13 @@ impl App {
                     self.composition.flight_started = Some(Instant::now());
                     self.composition.dirty_since = None;
                 }
-            } else if self.input.is_empty()
-                && self.attached.is_empty()
-                && self
-                    .composition
-                    .last_poll
-                    .is_none_or(|last| last.elapsed() >= Duration::from_millis(1000))
+            } else if self
+                .composition
+                .last_poll
+                .is_none_or(|last| last.elapsed() >= Duration::from_millis(1000))
             {
+                // Same poll with the composer full: a peer's edit must arrive
+                // in real time whatever is typed here (Poin 6).
                 self.composition.last_poll = Some(Instant::now());
                 let project = self.project.clone();
                 let token = Some(draft.token.clone());
@@ -465,21 +482,33 @@ impl App {
                 .draft
                 .as_ref()
                 .is_some_and(|draft| draft.generation != saved.generation);
+            if generation_changed {
+                // A save that met a promotion: follow it into its session
+                // instead of resurrecting the consumed draft (Poin 6).
+                self.follow_promotion(saved.promoted_session);
+            }
             let mut next = if generation_changed {
-                if !visible.text.is_empty() {
+                // The generation moved (another window promoted it): keep what
+                // is typed *and* what is attached here together — half a
+                // preserved message is worse than none (Poin 6).
+                if !visible.text.is_empty() || !visible.attachments.is_empty() {
                     let mut preserved = saved.composer.clone();
                     preserved.text = visible.text.clone();
                     preserved.cursor = visible.cursor;
+                    preserved.attachments = visible.attachments.clone();
                     preserved
                 } else {
                     saved.composer.clone()
                 }
             } else {
                 let rebased = rebase(&sent, &visible, &saved.composer);
-                if rebased.text.is_empty() && !visible.text.is_empty() {
+                if (rebased.text.is_empty() && !visible.text.is_empty())
+                    || (rebased.attachments.is_empty() && !visible.attachments.is_empty())
+                {
                     let mut preserved = rebased;
                     preserved.text = visible.text.clone();
                     preserved.cursor = visible.cursor;
+                    preserved.attachments = visible.attachments.clone();
                     preserved
                 } else {
                     rebased
@@ -576,16 +605,116 @@ impl App {
             .draft
             .as_ref()
             .is_some_and(|old| old.generation != draft.generation);
+        if consumed {
+            // This window held the pre-promotion generation: follow the
+            // promotion into its session (Poin 6).
+            self.follow_promotion(draft.promoted_session);
+        }
         if initial || consumed {
             self.restore_composer(draft.composer.clone(), true);
             self.history_index = None;
             self.history_draft.clear();
             self.composition.history_saved = None;
+        } else if draft.composer.revision > self.composition.authoritative.revision {
+            // A peer's edit in the same generation: merge it with whatever is
+            // typed here instead of replacing either side (Poin 6).
+            let visible = self.composer_snapshot();
+            let merged = rebase(&self.composition.authoritative, &visible, &draft.composer);
+            self.restore_composer(merged, false);
+            self.composition.authoritative = draft.composer.clone();
         }
         if let Some(settings) = settings {
             self.take_settings(settings);
         }
         self.composition.draft = Some(draft);
+    }
+
+    /// Follow a draft that another window promoted: this window attaches to
+    /// that session so it sees the message and the reply as they happen
+    /// (Poin 6). Returns `true` when a follow is already on its way.
+    pub(super) fn follow_promotion(&mut self, promoted: Option<i64>) -> bool {
+        let Some(promoted) = promoted else {
+            return false;
+        };
+        if Some(promoted) == self.session {
+            return false;
+        }
+        if self.pending_session_switch.is_some()
+            || self.transition.as_ref().is_some_and(|t| !t.is_panel)
+        {
+            return true;
+        }
+        // Frame first, switch next: the event loop paints this transition
+        // before it takes the pending switch (Poin 4 / Poin 6).
+        self.begin_transition(
+            format!("Following session #{promoted}…"),
+            Duration::from_millis(80),
+        );
+        self.pending_session_switch = Some((promoted, None));
+        true
+    }
+
+    /// Lightweight shared-draft signal poll (Poin 6): throttled to ~300ms,
+    /// read on every key and on the event loop's idle path.
+    pub(super) fn poll_draft_signal(&mut self, d: &mut Driver) {
+        if self.session.is_some() || self.composition.promote_pending {
+            return;
+        }
+        let check_due = self
+            .composition
+            .generation_checked
+            .is_none_or(|at| at.elapsed() >= Duration::from_millis(300));
+        if !check_due {
+            return;
+        }
+        let Some(draft) = self.composition.draft.clone() else {
+            return;
+        };
+        self.composition.generation_checked = Some(Instant::now());
+        let Ok(data) = d.local(Command::DraftCheck {
+            id: 0,
+            draft: Box::new(draft.clone()),
+        }) else {
+            return;
+        };
+        self.apply_draft_signal(&data, draft, d);
+    }
+
+    fn apply_draft_signal(&mut self, data: &serde_json::Value, draft: Draft, d: &mut Driver) {
+        let generation = data["generation"].as_u64().unwrap_or(draft.generation);
+        let revision = data["revision"].as_u64().unwrap_or(0);
+        let session = data["session"].as_i64();
+        if generation != draft.generation {
+            // A promotion: attach to its session at once (Poin 6).
+            if self.follow_promotion(session) {
+                return;
+            }
+            // Otherwise the draft moved under this window without a
+            // promotion: adopt the generation only — never clear what is
+            // being typed here (Poin 6).
+            let mut draft = draft;
+            draft.generation = generation;
+            self.composition.draft = Some(draft);
+            return;
+        }
+        // Same generation, a newer revision: pull the shared draft so the
+        // peer's typing, attachments and settings arrive through `take_draft`
+        // and rebase. Strictly newer, so a legacy signal file reporting
+        // revision 0 can never spin this request (Poin 6).
+        if revision > draft.composer.revision
+            && !self
+                .awaiting
+                .values()
+                .any(|pending| matches!(pending, Awaiting::DraftOpened))
+        {
+            let project = self.project.clone();
+            let token = Some(draft.token.clone());
+            self.request(d, Awaiting::DraftOpened, |id| Command::DraftOpen {
+                id,
+                project,
+                token,
+            });
+        }
     }
 }
 

@@ -1200,3 +1200,207 @@ fn default_on_never_extracts_for_human_excluded_or_inactive_review() {
         );
     }
 }
+
+#[test]
+fn parallel_compact_runs_llm_summary_before_slow_terminal_use_finishes() {
+    use std::time::Instant;
+
+    struct ParallelCompactJudge {
+        main_calls: std::sync::atomic::AtomicUsize,
+        compact_started_at: Mutex<Option<Instant>>,
+        compact_seen: std::sync::mpsc::Sender<()>,
+        requests: Mutex<Vec<Request>>,
+    }
+    impl Provider for ParallelCompactJudge {
+        fn name(&self) -> &str {
+            "parallel-compact-judge"
+        }
+        fn stream(
+            &self,
+            r: &Request,
+            sink: &mut dyn FnMut(Chunk) -> Flow,
+        ) -> runeengine::Result<()> {
+            self.requests.lock().unwrap().push(r.clone());
+            if r.control.role == Some("compact") {
+                *self.compact_started_at.lock().unwrap() = Some(Instant::now());
+                let _ = self.compact_seen.send(());
+                sink(Chunk::Text(
+                    "## User requests\n- Summarised earlier turns.".into(),
+                ));
+                return Ok(());
+            }
+            let n = self
+                .main_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                sink(Chunk::ToolCall {
+                    id: "slow-term".into(),
+                    name: "terminal_use".into(),
+                    args: json!({
+                        "action": "run slow check",
+                        "command": "sleep 0.5 && echo parallel-tool-done"
+                    }),
+                });
+            } else {
+                sink(Chunk::Text("done after parallel compact".into()));
+            }
+            Ok(())
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!(
+        "classifier-parallel-compact-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let project = root.join("project");
+    let home = root.join("home");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    runeengine::testing::posix_shell_for_tests(&home);
+    let mut cfg = preset("9router").unwrap().build("");
+    cfg.secret = None;
+    let mut model = ModelInfo::named("judge", false);
+    model.context = Some(60_000);
+    model.max_output = Some(256);
+    cfg.models = vec![model];
+    runeengine::settings::configuration::Configuration::edit(
+        &home,
+        Some("providers"),
+        Some(json!({"default": cfg.name, "list": [cfg]})),
+        false,
+        None,
+    )
+    .unwrap();
+    runeengine::settings::configuration::Configuration::edit(
+        &home,
+        Some("compact.max_output_tokens"),
+        Some(json!(256)),
+        false,
+        None,
+    )
+    .unwrap();
+    runeengine::settings::configuration::Configuration::edit(
+        &home,
+        Some("sanitizer.enabled"),
+        Some(json!(false)),
+        false,
+        None,
+    )
+    .unwrap();
+
+    let (compact_tx, compact_rx) = std::sync::mpsc::channel();
+    let provider = Arc::new(ParallelCompactJudge {
+        main_calls: std::sync::atomic::AtomicUsize::new(0),
+        compact_started_at: Mutex::new(None),
+        compact_seen: compact_tx,
+        requests: Mutex::new(Vec::new()),
+    });
+    let (mut engine, events) =
+        Engine::start(Config::at(home.join("rune.db"), home.clone(), provider.clone()).unwrap())
+            .unwrap();
+    let session = engine.open(project.to_str().unwrap()).unwrap().id();
+
+    // Seed turn 1 so there is a completed older turn to summarise while turn 2 runs.
+    {
+        let db =
+            runeengine::store::Db::open(&home.join("rune.db"), Duration::from_secs(5)).unwrap();
+        db.append_message(session, NewMessage::plain(1, Role::User, "earlier work"))
+            .unwrap();
+        db.append_message(
+            session,
+            NewMessage::plain(1, Role::Assistant, "earlier answer"),
+        )
+        .unwrap();
+    }
+
+    engine.handle(Command::Prompt {
+        id: 1,
+        session,
+        text: "run slow command".into(),
+        attach: Vec::new(),
+    });
+
+    let mut compact_triggered = false;
+    let mut tool_finished_at = None;
+    let mut saw_compacted = false;
+    loop {
+        match events.recv_timeout(Duration::from_secs(30)).unwrap() {
+            Event::PermissionRequest { req, .. } => {
+                engine.handle(Command::PermissionReply {
+                    id: 2,
+                    req,
+                    decision: Decision::AllowOnce,
+                });
+            }
+            Event::ToolShell { .. } if !compact_triggered => {
+                compact_triggered = true;
+                engine.handle(Command::SessionCompact { id: 3, session });
+                // Wait briefly for the background compaction LLM request to enter provider.stream
+                // BEFORE the 500ms sleep command completes.
+                compact_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("compact LLM call should start in parallel while terminal_use is busy");
+            }
+            Event::ToolResult { ok, content, .. } => {
+                assert!(ok, "{content}");
+                assert!(content.contains("parallel-tool-done"), "{content}");
+                tool_finished_at = Some(Instant::now());
+            }
+            Event::Compacted { summary, .. } => {
+                assert!(summary.contains("Summarised earlier turns"), "{summary}");
+                saw_compacted = true;
+            }
+            Event::Log { entry, .. } if entry.code == "compact_failed" => {
+                panic!("compaction failed: {}", entry.message);
+            }
+            Event::Done { .. } => break,
+            _ => {}
+        }
+    }
+
+    assert!(compact_triggered);
+    assert!(saw_compacted);
+    let compact_at = provider
+        .compact_started_at
+        .lock()
+        .unwrap()
+        .expect("compact LLM was called");
+    let tool_at = tool_finished_at.expect("terminal_use finished");
+    assert!(
+        compact_at < tool_at,
+        "compaction LLM call must run in parallel before terminal_use finishes"
+    );
+
+    let db = runeengine::store::Db::open(&home.join("rune.db"), Duration::from_secs(5)).unwrap();
+    let rec = db
+        .compaction(session)
+        .unwrap()
+        .expect("CompactionRecord committed");
+    assert!(rec.summary.contains("Summarised earlier turns"));
+
+    let reqs = provider.requests.lock().unwrap();
+    let final_req = reqs
+        .iter()
+        .rev()
+        .find(|r| r.control.role.is_none())
+        .unwrap();
+    assert!(
+        final_req
+            .messages
+            .iter()
+            .any(|m| m.content.contains("Summarised earlier turns")),
+        "next request must carry committed compaction summary"
+    );
+    assert!(
+        final_req
+            .messages
+            .iter()
+            .any(|m| m.content.contains("parallel-tool-done")),
+        "next request must still keep active turn's terminal_use output"
+    );
+    drop(reqs);
+
+    engine.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}

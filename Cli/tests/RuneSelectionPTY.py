@@ -193,7 +193,12 @@ def main():
         # Read-only slash-command panel beside the same sidebar.
         window.type("/help")
         window.send(b"\r")
-        live.until(lambda: window.shows("/set key=value") and window.shows("THIS MACHINE"), "help panel", window)
+        live.until(lambda: window.shows("KEYS"), "help open", window)
+        # The reader binds PageDown, not End: walk the document to its bottom.
+        for _ in range(40):
+            window.send(b"\x1b[6~")
+            time.sleep(0.01)
+        live.until(lambda: window.shows("/set key=value") and window.shows("THIS MACHINE"), "help scrolled", window)
         first = locate(window, "/new")
         last = locate(window, "/set key=value")
         start_text = window.screen.text().splitlines()[first[0] - 1].split("│")[0]
@@ -212,7 +217,7 @@ def main():
         window.send(b"X")
         live.until(lambda: window.shows("PICKERabcdefX"), "picker caret preserved", window)
         clear(window)
-        window.send(b"\x12")
+        window.send(b"\x1br")
         live.until(lambda: window.shows("New title:"), "rename", window)
         clear(window)
         paste(window, "RENAMEabcdef")

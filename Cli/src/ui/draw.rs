@@ -834,7 +834,8 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
     // sessions). A reader following the tail needs only the newest screenful,
     // and the rest arrives over the frames after. See [`Transcript`].
     let dirty = app.transcript_dirty;
-    let whole = app.scroll > 0;
+    let auto_scroll = auto_scroll_enabled(app);
+    let whole = app.scroll > 0 || (!auto_scroll && app.scroll_anchor.is_some());
     let mut transcript = app.transcript_cache.take();
     if app.panel == Panel::None {
         transcript = Some(transcript_into(
@@ -880,13 +881,15 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
     } else {
         app.panel_view.shown = None;
         let tx = transcript.as_ref().unwrap();
-        let top = chat_top(app, tx, max_top);
+        let top = chat_top(app, tx, max_top, auto_scroll);
         app.scroll = max_top.saturating_sub(top);
         app.drawn_rows = total;
         app.drawn_viewport = chat_rows;
-        app.scroll_anchor = (app.scroll > 0)
-            .then(|| anchor_at(tx, top, chat_rows))
-            .flatten();
+        app.scroll_anchor = if app.scroll > 0 || (!auto_scroll && max_top > 0) {
+            anchor_at(tx, top, chat_rows).or_else(|| app.scroll_anchor.clone())
+        } else {
+            None
+        };
         top
     };
     let visible: &[String] = if top < left_lines.len() {
@@ -1252,10 +1255,13 @@ pub(crate) fn run_with_loading_transition<T: Send, F: FnOnce() -> T + Send>(
                 let sz = term.size();
                 let resized = sz != last_size;
                 last_size = sz;
-                frame_idx = frame_idx.wrapping_add(6);
-                paint_loading_frame(sz.0, sz.1, frame_idx, label, resized);
+                let prev = frame_idx;
+                frame_idx = frame_idx.wrapping_add(1);
+                if resized || pulse::spinner(prev) != pulse::spinner(frame_idx) {
+                    paint_loading_frame(sz.0, sz.1, frame_idx, label, resized);
+                }
             }
-            std::thread::sleep(std::time::Duration::from_millis(75));
+            std::thread::sleep(std::time::Duration::from_millis(16));
         }
         handle.join().expect("loading worker panicked")
     })
@@ -1930,6 +1936,7 @@ struct BlockMeasure {
     /// leave an error on screen after it was downgraded.
     bad: bool,
     open: bool,
+    open_items: u64,
     state: u8,
     shown: (usize, usize),
     elapsed: u64,
@@ -1953,6 +1960,7 @@ impl BlockMeasure {
                 ask: false,
                 bad: false,
                 open: *open,
+                open_items: 0,
                 state: 0,
                 shown: (0, 0),
                 elapsed: 0,
@@ -1970,6 +1978,7 @@ impl BlockMeasure {
                 ask: false,
                 bad: false,
                 open: false,
+                open_items: 0,
                 state: 0,
                 shown: (0, 0),
                 elapsed: 0,
@@ -1996,6 +2005,7 @@ impl BlockMeasure {
                 ask: false,
                 bad: false,
                 open: *open,
+                open_items: 0,
                 state: 0,
                 shown: (0, 0),
                 elapsed: 0,
@@ -2016,6 +2026,7 @@ impl BlockMeasure {
                 ask: false,
                 bad: false,
                 open: *open,
+                open_items: 0,
                 state: 0,
                 shown: (0, 0),
                 elapsed: 0,
@@ -2033,6 +2044,7 @@ impl BlockMeasure {
                 ask: false,
                 bad: false,
                 open: false,
+                open_items: 0,
                 state: 0,
                 shown: (0, 0),
                 elapsed: 0,
@@ -2050,6 +2062,7 @@ impl BlockMeasure {
                 ask: false,
                 bad: *bad,
                 open: false,
+                open_items: 0,
                 state: 0,
                 shown: (0, 0),
                 elapsed: 0,
@@ -2067,6 +2080,14 @@ impl BlockMeasure {
                 ask: tool.ask.is_some(),
                 bad: false,
                 open: tool.open,
+                open_items: if tool.open_items.is_empty() {
+                    0
+                } else {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    tool.open_items.hash(&mut h);
+                    h.finish().max(1)
+                },
                 state: tool.state as u8,
                 shown: tool.displayed_counts(),
                 elapsed: tool.elapsed().as_secs(),
@@ -2091,6 +2112,7 @@ impl BlockMeasure {
                 ask: false,
                 bad: false,
                 open: false,
+                open_items: 0,
                 state: 0,
                 shown: (0, 0),
                 elapsed: *duration_ms / 1000,
@@ -2153,10 +2175,12 @@ fn stamp_of(app: &App, indices: &[usize], ambient: &Ambient, stamps: &[u64]) -> 
     if holds_last || live {
         ambient.busy.hash(&mut h);
     }
-    if indices
-        .iter()
-        .any(|i| matches!(&app.blocks[*i], Block::Tool(t) if !t.state.finished()))
-    {
+    if indices.iter().any(|i| {
+        matches!(
+            &app.blocks[*i],
+            Block::Tool(t) if !t.state.finished() && t.state != ToolState::Queued
+        )
+    }) {
         ambient.frame.hash(&mut h);
     }
     h.finish()
@@ -2226,8 +2250,20 @@ fn banner_stamp(app: &App, width: usize) -> u64 {
 /// screens away and fling the reader there without a gesture. Text is not
 /// trusted across a new width — a reflowed paragraph has no row that reads as
 /// before, and a border or a blank-ish row that does is a different place.
-fn chat_top(app: &App, tx: &Transcript, max_top: usize) -> usize {
-    if app.scroll == 0 {
+fn auto_scroll_enabled(app: &App) -> bool {
+    #[cfg(test)]
+    if let Some(v) = app.settings["configuration"]["ui"]["auto_scroll"]
+        .as_bool()
+        .or_else(|| app.settings["configuration"]["ui.auto_scroll"].as_bool())
+    {
+        return v;
+    }
+    let _ = app;
+    super::runtime_configuration().flag("ui.auto_scroll")
+}
+
+fn chat_top(app: &App, tx: &Transcript, max_top: usize, auto_scroll: bool) -> usize {
+    if app.scroll == 0 && (auto_scroll || app.scroll_anchor.is_none()) {
         return max_top;
     }
     let Some(anchor) = app.scroll_anchor.as_ref() else {
@@ -2420,11 +2456,15 @@ fn group(blocks: &[Block]) -> Vec<Group> {
     // most of why streaming a turn in a big session still cost milliseconds.
     let mut next_rule = vec![blocks.len(); blocks.len() + 1];
     for i in (0..blocks.len()).rev() {
-        next_rule[i] = if matches!(blocks[i], Block::User { .. }) {
-            i
-        } else {
-            next_rule[i + 1]
-        };
+        let is_boundary = matches!(
+            &blocks[i],
+            Block::User { .. }
+                | Block::TurnMetrics { .. }
+                | Block::Notification { .. }
+                | Block::Divider { .. }
+                | Block::Notice { .. }
+        ) || matches!(&blocks[i], Block::Tool(t) if t.is_manual_shell());
+        next_rule[i] = if is_boundary { i } else { next_rule[i + 1] };
     }
     let mut out: Vec<Group> = Vec::new();
     let mut run: Vec<usize> = Vec::new();
@@ -2437,6 +2477,10 @@ fn group(blocks: &[Block]) -> Vec<Group> {
     };
     for (i, block) in blocks.iter().enumerate() {
         match block {
+            Block::Tool(t) if t.is_manual_shell() => {
+                flush(&mut run, &mut out);
+                out.push(Group::Steps { indices: vec![i] });
+            }
             Block::Tool(_) | Block::Thinking { .. } => run.push(i),
             Block::Text { text, .. } => {
                 let turn_end = next_rule[i + 1];
@@ -2502,7 +2546,7 @@ fn draw_block(block: &Block, at: usize, inner: usize, running_shells: usize, sin
                         &format!("{MUTED}{}{RESET}", super::viewport::cut_lines(omitted)),
                         text_wrap,
                     ),
-                    Hit::None,
+                    Hit::Block(at),
                 );
             }
             sink.chrome(box_bottom(inner), Hit::None);
@@ -3287,7 +3331,11 @@ fn format_bullet_row(
 fn draw_step(app: &App, at: usize, tool: &Tool, is_last: bool, inner: usize, sink: &mut Sink) {
     let is_processing = (!tool.state.finished() || tool.state == ToolState::Asking) && app.busy;
     let ok = matches!(tool.state, ToolState::Ok | ToolState::Backgrounded);
-    let bullet = condition_bullet(is_processing, ok, app.frame);
+    let bullet = if tool.state == ToolState::Queued {
+        format!("{MUTED}○{RESET}")
+    } else {
+        condition_bullet(is_processing, ok, app.frame)
+    };
     let open = tool.open || app.verbose;
     let denied = tool
         .detail
@@ -3296,16 +3344,20 @@ fn draw_step(app: &App, at: usize, tool: &Tool, is_last: bool, inner: usize, sin
         == Some("denied");
 
     let seconds = tool.elapsed().as_secs();
-    let timing = if (!tool.state.finished() && app.busy) || seconds >= 1 {
+    let timing = if tool.state != ToolState::Queued
+        && ((!tool.state.finished() && app.busy) || seconds >= 1)
+    {
         let formatted = format_duration(seconds);
         format!(" {FAINT}{formatted}{RESET}")
     } else {
         String::new()
     };
-    let head = if tool.state == ToolState::Backgrounded {
-        format!("{} · continuing in background", steps::heading(tool))
-    } else {
-        steps::heading(tool)
+    let head = match tool.state {
+        ToolState::Backgrounded => {
+            format!("{} · continuing in background", steps::heading(tool))
+        }
+        ToolState::Queued => format!("{} · queued", steps::heading(tool)),
+        _ => steps::heading(tool),
     };
     let room = inner.saturating_sub(6 + if timing.is_empty() { 0 } else { 4 });
     let mut head_lines = ansi::wrap(&head, room);
@@ -3514,14 +3566,19 @@ fn draw_sub_agents_step(
     let spine_w = ansi::width(&spine);
     let room = (inner + 2).saturating_sub(spine_w).max(20);
     let body_w = room.saturating_sub(2).max(16);
-    let shown = if open {
-        agents.len()
-    } else {
-        agents.len().min(6)
-    };
-    for (idx, (name, model, mode, task)) in agents.iter().take(shown).enumerate() {
+
+    enum SubAgentRow {
+        Blank(Hit),
+        Content(String, Hit),
+    }
+
+    let mut all_rows: Vec<SubAgentRow> = Vec::new();
+    let mut extra_omitted = 0usize;
+    let has_item_overrides = !open && !tool.open_items.is_empty();
+
+    for (idx, (name, model, mode, task)) in agents.iter().enumerate() {
         if idx > 0 {
-            sink.chrome(spine.clone(), Hit::Block(at));
+            all_rows.push(SubAgentRow::Blank(Hit::Block(at)));
         }
         let item_open = open || tool.open_items.contains(&idx);
         let hit = Hit::SubAgentStep(at, idx);
@@ -3534,55 +3591,53 @@ fn draw_sub_agents_step(
             meta.push_str(&format!(" {FAINT}· {mode}{RESET}"));
         }
         let header = format!("{ACCENT}{bullet} {name}{RESET}{meta}");
-        sink.content(&spine, &ansi::truncate(&header, room), "", hit);
+        all_rows.push(SubAgentRow::Content(ansi::truncate(&header, room), hit));
 
-        let wrapped: Vec<String> = if item_open {
-            task.lines()
-                .flat_map(|line| {
-                    let clean = ansi::plain(line);
-                    if clean.trim().is_empty() {
-                        vec![String::new()]
-                    } else {
-                        ansi::wrap(clean.trim(), body_w)
-                    }
-                })
-                .collect()
-        } else {
-            let one_line = ansi::plain(task)
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            ansi::wrap(&one_line, body_w)
-        };
-        let lines_limit = if item_open {
-            wrapped.len()
-        } else {
+        let wrapped: Vec<String> = task
+            .lines()
+            .flat_map(|line| {
+                let clean = ansi::plain(line);
+                if clean.trim().is_empty() {
+                    vec![String::new()]
+                } else {
+                    ansi::wrap(clean.trim(), body_w)
+                }
+            })
+            .collect();
+        let limit = if has_item_overrides && !item_open {
             wrapped.len().min(2)
+        } else {
+            wrapped.len()
         };
-        for line in wrapped.iter().take(lines_limit) {
+        extra_omitted += wrapped.len().saturating_sub(limit);
+        for line in wrapped.into_iter().take(limit) {
             if line.is_empty() {
-                sink.chrome(spine.clone(), hit);
+                all_rows.push(SubAgentRow::Blank(hit));
             } else {
-                sink.content(&spine, &format!("  {TEXT}{line}{RESET}"), "", hit);
+                all_rows.push(SubAgentRow::Content(format!("  {TEXT}{line}{RESET}"), hit));
             }
         }
-        if !item_open && wrapped.len() > lines_limit {
-            sink.content(
-                &spine,
-                &format!(
-                    "  {FAINT}… {} more line(s) · click to expand{RESET}",
-                    wrapped.len() - lines_limit
-                ),
-                "",
-                hit,
-            );
+    }
+
+    let max_rows = if has_item_overrides {
+        usize::MAX
+    } else {
+        super::viewport::preview_rows(open)
+    };
+    let shown = all_rows.len().min(max_rows);
+    let omitted = all_rows.len().saturating_sub(shown) + extra_omitted;
+
+    for row in all_rows.into_iter().take(shown) {
+        match row {
+            SubAgentRow::Blank(hit) => sink.chrome(spine.clone(), hit),
+            SubAgentRow::Content(text, hit) => sink.content(&spine, &text, "", hit),
         }
     }
-    if !open && agents.len() > shown {
+    if omitted > 0 {
         sink.chrome(
             format!(
-                "{spine}{FAINT}… {} more sub-agent(s). Click to expand{RESET}",
-                agents.len() - shown
+                "{spine}{FAINT}{}{RESET}",
+                super::viewport::cut_lines(omitted)
             ),
             Hit::Block(at),
         );
@@ -4462,6 +4517,9 @@ fn sidebar_stamp(app: &App, width: usize, rows: usize) -> u64 {
     width.hash(&mut h);
     rows.hash(&mut h);
     app.theme.name().hash(&mut h);
+    app.session.hash(&mut h);
+    app.active_branch.hash(&mut h);
+    auto_scroll_enabled(app).hash(&mut h);
     app.title.hash(&mut h);
     app.started_at.hash(&mut h);
     app.current_active_seconds().hash(&mut h);
@@ -4577,7 +4635,13 @@ fn stats(app: &App, width: usize) -> Sink {
             ),
         )
     };
+    let branch_str = if app.active_branch.trim().is_empty() {
+        "-".to_string()
+    } else {
+        app.active_branch.clone()
+    };
     row(&mut out, "Title", title_str);
+    row(&mut out, "Branch", branch_str);
     row(&mut out, "Started", started_str);
     row(&mut out, "Activity", activity_str);
 
@@ -4805,6 +4869,7 @@ fn plan(app: &mut App, width: usize, rows: usize) -> Sink {
     }
     let body_rows: usize = body.iter().map(|(_, r)| r.len()).sum();
 
+    let auto_scroll = auto_scroll_enabled(app);
     // Pinned chrome: the plan's heading — with the blank line that frames it —
     // stays where a reader can always find it. The FILE CHANGE heading is not
     // chrome: it scrolls with its own section, so it is counted in the body
@@ -4812,6 +4877,15 @@ fn plan(app: &mut App, width: usize, rows: usize) -> Sink {
     let chrome = 2 * usize::from(has_plan);
     let room = rows.saturating_sub(chrome);
     let max = max_plan_scroll(body_rows, room);
+    if rows == 0 {
+        app.plan_scroll = if max > 0 && app.plan_scroll >= max && auto_scroll {
+            usize::MAX
+        } else {
+            app.plan_scroll.min(max)
+        };
+        app.plan_max = max;
+        return Sink::default();
+    }
     let mut scrolled = app.plan_scroll.min(max);
 
     // Where the window is. Three cases, and the reader is in one of them:
@@ -4838,11 +4912,40 @@ fn plan(app: &mut App, width: usize, rows: usize) -> Sink {
             // far down the reader wheeled.
             scrolled = offset.saturating_add(anchor.row).min(max);
         }
-    } else if app.plan_scroll >= max {
+    } else if app.plan_scroll >= max || (app.plan_max == 0 && auto_scroll) {
         // At the newest rows, or past them: follow the end as it grows.
         scrolled = max;
     }
     scrolled = scrolled.min(max);
+
+    let plan_rows: usize = body
+        .iter()
+        .filter(|(item, _)| *item < file_base)
+        .map(|(_, lines)| lines.len())
+        .sum();
+    let files_active = has_plan && has_files && scrolled >= plan_rows;
+    let mut out = Sink::default();
+    if has_plan {
+        let heading = if files_active {
+            file_change_heading(app)
+        } else {
+            format!("PLAN {done}/{total}")
+        };
+        if rows >= 2 {
+            out.push(String::new());
+        }
+        panels::heading_into(&mut out, "", &heading, width);
+    }
+    if room == 0 {
+        app.plan_anchor = None;
+        app.plan_scroll = if max > 0 && scrolled >= max && auto_scroll {
+            usize::MAX
+        } else {
+            scrolled
+        };
+        app.plan_max = max;
+        return out;
+    }
 
     // The window is sized so the panel fills the rows it was given *exactly*.
     // This is the arithmetic the old panel got wrong: it drew everything and
@@ -4873,26 +4976,6 @@ fn plan(app: &mut App, width: usize, rows: usize) -> Sink {
     };
     let budget = budget.max(1);
 
-    // The plan's heading is the work count alone. Which slice is in front of
-    // you is the marks' question — `↑/↓ N rows …` name the rows that are
-    // hidden — and a second range under `done/total` read the same list twice.
-    let plan_rows: usize = body
-        .iter()
-        .filter(|(item, _)| *item < file_base)
-        .map(|(_, lines)| lines.len())
-        .sum();
-    let files_active = has_plan && has_files && scrolled >= plan_rows;
-    let mut out = Sink::default();
-    if has_plan {
-        out.push(String::new());
-        let heading = if files_active {
-            file_change_heading(app)
-        } else {
-            format!("PLAN {done}/{total}")
-        };
-        panels::heading_into(&mut out, "", &heading, width);
-    }
-
     let mut skipped = 0usize;
     let mut shown = 0usize;
     let mut body_shown = 0usize;
@@ -4913,7 +4996,14 @@ fn plan(app: &mut App, width: usize, rows: usize) -> Sink {
                     ));
                     shown += 1;
                 }
-                app.plan_anchor = Some(PlanAnchor { item: *item, row });
+                if !(scrolled >= max && auto_scroll) {
+                    app.plan_anchor = Some(PlanAnchor { item: *item, row });
+                } else {
+                    app.plan_anchor = None;
+                }
+                if shown >= budget {
+                    break;
+                }
             }
             if !(files_active && *item == file_base && row == 1) {
                 if *item == file_base && row == 1 {
@@ -4940,7 +5030,11 @@ fn plan(app: &mut App, width: usize, rows: usize) -> Sink {
             ansi::RESET
         ));
     }
-    app.plan_scroll = scrolled;
+    app.plan_scroll = if max > 0 && scrolled >= max && auto_scroll {
+        usize::MAX
+    } else {
+        scrolled
+    };
     app.plan_max = max;
     out
 }
@@ -5696,11 +5790,7 @@ fn state_line(app: &App, cols: usize) -> String {
         }
         _ => "asks before actions run; classifier is inactive in ask mode",
     };
-    let mode_pill = if app.fast_scroll {
-        format!("{mode_ink}[{mode_name}]{RESET} {ACCENT}[Fast]{RESET}")
-    } else {
-        format!("{mode_ink}[{mode_name}]{RESET}")
-    };
+    let mode_pill = format!("{mode_ink}[{mode_name}]{RESET}");
     let countdown = super::undo::countdown(app);
     let confirmation = app.confirmation_status(std::time::Instant::now());
     let (right, is_notice) = match confirmation.or(countdown.as_deref()).or(app.footer_text()) {
@@ -5744,24 +5834,34 @@ fn state_line(app: &App, cols: usize) -> String {
     };
     let full_local = format!("{FAINT}{}{}", runeengine::DISPLAY_VERSION, ansi::RESET);
     let compact_local = format!("{FAINT}{}{}", runeengine::VERSION, ansi::RESET);
-    let mut candidates: Vec<String> = Vec::with_capacity(4);
+    let mut version_candidates: Vec<String> = Vec::with_capacity(4);
     if let Some(avail) = app
         .available_update
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        candidates.push(format!(
+        version_candidates.push(format!(
             "{FAINT}{}{RESET} {RULE}·{RESET} {ACCENT}Available {avail}{RESET}",
             runeengine::DISPLAY_VERSION
         ));
-        candidates.push(format!(
+        version_candidates.push(format!(
             "{FAINT}{}{RESET} {RULE}·{RESET} {ACCENT}Available {avail}{RESET}",
             runeengine::VERSION
         ));
     }
-    candidates.push(full_local);
-    candidates.push(compact_local);
+    version_candidates.push(full_local);
+    version_candidates.push(compact_local);
+    let fast_slot = format!("{ACCENT}[Fast scroll]{RESET}");
+    let mut candidates: Vec<String> = Vec::with_capacity(version_candidates.len() + 1);
+    if app.fast_scroll {
+        for cand in version_candidates {
+            candidates.push(format!("{fast_slot} {cand}"));
+        }
+        candidates.push(fast_slot);
+    } else {
+        candidates = version_candidates;
+    }
     let chosen = candidates
         .into_iter()
         .find(|cand| cols.saturating_sub(ansi::width(cand) + 1) >= min_body);
@@ -5783,7 +5883,7 @@ fn state_line(app: &App, cols: usize) -> String {
                 } else {
                     body
                 };
-                let truncated = ansi::truncate(&body, w);
+                let truncated = ansi::truncate(&body, w.saturating_sub(1));
                 return format!("{}{version} ", ansi::pad(&truncated, w));
             }
         }
@@ -7329,8 +7429,11 @@ mod tests {
         let max = app.plan_max;
         assert!(max > 0);
 
-        // Park deep in the list, on an item deep enough to be wrapped.
-        app.plan_scroll_by(false, max, max);
+        // Park one row above the live end — a scrolled reader deep enough in
+        // the list to sit inside a wrapped item. The live end itself now
+        // auto-followes with no anchor (Poin 12), so a reader parked exactly
+        // at `max` publishes no anchor to hold.
+        app.plan_scroll_by(true, 1, max);
         let parked = frame_text(&mut app, 24, 120);
         let anchor = app.plan_anchor.expect("the panel publishes its anchor");
         assert!(
@@ -8545,12 +8648,14 @@ mod tests {
                         "added": 1, "removed": 0 })
             })
             .collect();
-        // One frame to publish the geometry, then a deliberate scroll to the
-        // live end — where the newest rows of the combined list are.
+        // One frame to publish the geometry, then a deliberate scroll to one
+        // row above the live end — still a file row of the combined list, and
+        // a scrolled reader (Poin 12 leaves the live end itself following with
+        // no anchor).
         let _ = frame_text(&mut app, 24, 120);
         let max = app.plan_max;
         assert!(max > 0, "forty rows in one panel must overflow");
-        app.plan_scroll_by(false, max, max);
+        app.plan_scroll_by(true, 1, max);
         let _ = frame_text(&mut app, 24, 120);
         let anchored = app
             .plan_anchor
@@ -8585,8 +8690,12 @@ mod tests {
         app.tasks = (0..30)
             .map(|n| json!({ "text": format!("step {n}"), "status": "todo" }))
             .collect();
+        // One frame to publish the geometry (`plan_max`), then park one row
+        // above the live end: a genuinely scrolled reader, never the
+        // auto-following live end itself (Poin 12 publishes no anchor there).
+        let _ = frame_text(&mut app, 24, 120);
         let max = app.plan_max;
-        app.plan_scroll_by(true, max / 2, max);
+        app.plan_scroll_by(true, 1, max);
         let before = frame_text(&mut app, 24, 120);
         let item_before = app
             .plan_anchor
@@ -15525,7 +15634,8 @@ mod tests {
             "chevrons must not be used for sub-agent workers: {rendered}"
         );
         assert!(
-            rendered.contains("more line(s) · click to expand")
+            rendered.contains("lines cut. Click to open all")
+                && !rendered.contains("more line(s) · click to expand")
                 && !rendered.contains("across eighty columns."),
             "worker 1 must stay folded while worker 0 is expanded: {rendered}"
         );
@@ -15648,6 +15758,396 @@ mod tests {
         assert!(
             !rendered.contains("Closest matches"),
             "model-facing fuzzy hints must stay out of user UI: {rendered}"
+        );
+    }
+
+    #[test]
+    fn group_isolates_manual_shell_and_respects_all_turn_boundaries() {
+        let mut t_manual = Tool::queued_manual("ls -la", None);
+        t_manual.state = ToolState::Ok;
+        let blocks = vec![
+            Block::of(tool("inspect_file", ToolState::Ok)),
+            Block::Text {
+                text: "final answer before metrics".into(),
+            },
+            Block::TurnMetrics {
+                duration_ms: 1000,
+                tok_in: 10,
+                tok_out: 5,
+                steps: 1,
+                status: "done".into(),
+                completed_at_ms: 1000,
+            },
+            Block::of(t_manual),
+            Block::of(tool("patch_file", ToolState::Ok)),
+            Block::Text {
+                text: "answer before notification".into(),
+            },
+            Block::Notification {
+                text: "<system_notification>done</system_notification>".into(),
+                time: None,
+                open: false,
+            },
+            Block::of(tool("inspect_file", ToolState::Ok)),
+            Block::Text {
+                text: "answer before divider".into(),
+            },
+            Block::Divider {
+                text: "compacted".into(),
+            },
+            Block::of(tool("inspect_file", ToolState::Ok)),
+            Block::Text {
+                text: "answer before notice".into(),
+            },
+            Block::Notice {
+                text: "notice".into(),
+                bad: false,
+            },
+            Block::of(tool("inspect_file", ToolState::Ok)),
+        ];
+        let groups = group(&blocks);
+        assert_eq!(groups.len(), 14);
+        assert!(matches!(&groups[0], Group::Steps { indices } if indices == &[0]));
+        assert!(matches!(&groups[1], Group::One(1)));
+        assert!(matches!(&groups[2], Group::One(2)));
+        assert!(matches!(&groups[3], Group::Steps { indices } if indices == &[3]));
+        assert!(matches!(&groups[4], Group::Steps { indices } if indices == &[4]));
+        assert!(matches!(&groups[5], Group::One(5)));
+        assert!(matches!(&groups[6], Group::One(6)));
+        assert!(matches!(&groups[7], Group::Steps { indices } if indices == &[7]));
+        assert!(matches!(&groups[8], Group::One(8)));
+        assert!(matches!(&groups[9], Group::One(9)));
+        assert!(matches!(&groups[10], Group::Steps { indices } if indices == &[10]));
+        assert!(matches!(&groups[11], Group::One(11)));
+        assert!(matches!(&groups[12], Group::One(12)));
+        assert!(matches!(&groups[13], Group::Steps { indices } if indices == &[13]));
+
+        // Manual shell between AI tools never shares a spine with AI steps.
+        let m_between = vec![
+            Block::of(tool("inspect_file", ToolState::Ok)),
+            Block::of(Tool::queued_manual("pwd", None)),
+            Block::of(tool("patch_file", ToolState::Ok)),
+        ];
+        let between_groups = group(&m_between);
+        assert_eq!(between_groups.len(), 3);
+        assert!(matches!(&between_groups[0], Group::Steps { indices } if indices == &[0]));
+        assert!(matches!(&between_groups[1], Group::Steps { indices } if indices == &[1]));
+        assert!(matches!(&between_groups[2], Group::Steps { indices } if indices == &[2]));
+    }
+
+    #[test]
+    fn queued_manual_tool_renders_calm_bullet_without_timer_and_freezes_frame_stamp() {
+        let shell = runeengine::shell::ShellInfo::new(std::path::Path::new("/bin/bash"));
+        let mut t = Tool::queued_manual("git status", Some(shell));
+        assert!(t.is_manual_shell());
+        assert_eq!(t.state, ToolState::Queued);
+        assert!(!t.state.finished());
+
+        let mut app = test_app();
+        app.busy = true;
+        let mut sink = Sink::default();
+        draw_step(&app, 0, &t, true, 100, &mut sink);
+        assert!(
+            sink.lines[0].contains(&format!("{MUTED}○{RESET}")),
+            "queued bullet must be calm muted circle: {:?}",
+            sink.lines[0]
+        );
+        let head_plain = ansi::plain(&sink.lines[0]);
+        assert!(
+            head_plain.contains("Command from user · queued"),
+            "{head_plain}"
+        );
+        assert!(
+            !head_plain.contains("0s"),
+            "queued step must not show 0s timer: {head_plain}"
+        );
+        let rendered = plain_of(&sink);
+        assert!(rendered.contains("╭─ Bash"), "{rendered}");
+        assert!(rendered.contains("$ git status"), "{rendered}");
+
+        // Queued tool stamp must not re-hash ambient.frame on tick frames.
+        app.blocks
+            .push(Block::of(Tool::queued_manual("git status", None)));
+        let stamps = vec![app.blocks[0].stamp()];
+        let amb0 = Ambient {
+            verbose: false,
+            busy: true,
+            frame: 0,
+            tasks: 0,
+            theme: app.theme,
+            last_metrics: None,
+            running_shells: 0,
+        };
+        let amb1 = Ambient {
+            frame: 99,
+            ..amb0.clone()
+        };
+        assert_eq!(
+            stamp_of(&app, &[0], &amb0, &stamps),
+            stamp_of(&app, &[0], &amb1, &stamps)
+        );
+
+        t.settle(&json!({
+            "action": runeengine::session::manual_shell::USER_COMMAND_ACTION,
+            "command": "git status"
+        }));
+        assert_eq!(t.state, ToolState::Running);
+    }
+
+    #[test]
+    fn sub_agent_preview_cuts_at_four_rows_with_single_footer_and_tracks_open_items_measure() {
+        let mut t1 = Tool::new(
+            "sa1".into(),
+            "spawn_sub_agent".into(),
+            "Spawn 3 workers".into(),
+        );
+        t1.settle(&json!({
+            "action": "Spawn 3 workers",
+            "agents": [
+                {"name": "w1", "model": "p:m", "mode": "read_only", "task": "Task one line 1\nTask one line 2"},
+                {"name": "w2", "model": "p:m", "mode": "read_only", "task": "Task two line 1\nTask two line 2"},
+                {"name": "w3", "model": "p:m", "mode": "read_only", "task": "Task three line 1\nTask three line 2"}
+            ]
+        }));
+        t1.state = ToolState::Ok;
+
+        let mut t2 = Tool::new(
+            "sa1".into(),
+            "spawn_sub_agent".into(),
+            "Spawn 3 workers".into(),
+        );
+        t2.settle(&t1.args.clone().unwrap());
+        t2.state = ToolState::Ok;
+        t2.open_items.insert(0);
+
+        let mut t3 = Tool::new(
+            "sa1".into(),
+            "spawn_sub_agent".into(),
+            "Spawn 3 workers".into(),
+        );
+        t3.settle(&t1.args.clone().unwrap());
+        t3.state = ToolState::Ok;
+        t3.open_items.insert(1);
+
+        let mut t1b = Tool::new(
+            "sa1".into(),
+            "spawn_sub_agent".into(),
+            "Spawn 3 workers".into(),
+        );
+        t1b.settle(&t1.args.clone().unwrap());
+        t1b.state = ToolState::Ok;
+
+        assert_ne!(
+            BlockMeasure::of(&Block::of(t1b)),
+            BlockMeasure::of(&Block::of(t2))
+        );
+        let mut t2b = Tool::new(
+            "sa1".into(),
+            "spawn_sub_agent".into(),
+            "Spawn 3 workers".into(),
+        );
+        t2b.settle(&t1.args.clone().unwrap());
+        t2b.state = ToolState::Ok;
+        t2b.open_items.insert(0);
+        assert_ne!(
+            BlockMeasure::of(&Block::of(t2b)),
+            BlockMeasure::of(&Block::of(t3))
+        );
+
+        let mut sink_closed = Sink::default();
+        draw_sub_agents_step(&t1, false, false, 90, &mut sink_closed, 5);
+        let plain_closed: Vec<String> = sink_closed.lines.iter().map(|l| ansi::plain(l)).collect();
+        // Unified 4-row preview + 1 single cut_lines footer at the bottom.
+        assert_eq!(plain_closed.len(), 5, "{plain_closed:?}");
+        assert!(
+            plain_closed
+                .last()
+                .is_some_and(|l| l.contains("lines cut. Click to open all")),
+            "{plain_closed:?}"
+        );
+        assert_eq!(sink_closed.owner.last(), Some(&Hit::Block(5)));
+        let joined = plain_closed.join("\n");
+        assert!(
+            !joined.contains("more line(s) · click to expand"),
+            "{joined}"
+        );
+        assert!(
+            !joined.contains("more sub-agent(s). Click to expand"),
+            "{joined}"
+        );
+        assert_eq!(joined.matches("lines cut").count(), 1, "{joined}");
+
+        let mut sink_open = Sink::default();
+        draw_sub_agents_step(&t1, true, false, 90, &mut sink_open, 5);
+        let joined_open = plain_of(&sink_open);
+        assert!(joined_open.contains("Task three line 2"), "{joined_open}");
+        assert!(!joined_open.contains("lines cut"), "{joined_open}");
+
+        // Block::User cut_lines row carries Hit::Block(at) directly in draw_block.
+        let mut user_sink = Sink::default();
+        let long_user = (0..10)
+            .map(|i| format!("user line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        draw_block(&Block::user(&long_user), 4, 80, 0, &mut user_sink);
+        let cut_row = user_sink
+            .lines
+            .iter()
+            .position(|l| ansi::plain(l).contains("lines cut. Click to open all"))
+            .expect("user cut_lines row");
+        assert_eq!(user_sink.owner[cut_row], Hit::Block(4));
+    }
+
+    #[test]
+    fn sidebar_shows_branch_under_title_keeps_sessions_heading_and_invalidates_cache() {
+        let mut app = test_app();
+        app.sidebar = true;
+        app.session = Some(1);
+        app.title = Some("Arch Session".into());
+        app.active_branch = "main".into();
+        app.tasks = (0..25)
+            .map(|i| json!({"text": format!("task {i}"), "status": "todo"}))
+            .collect();
+
+        let snap1 = sidebar_content_cached(&mut app, 40, 22);
+        assert!(
+            snap1.tamed_lines.len() <= 22,
+            "sidebar must respect allocated row height: {}",
+            snap1.tamed_lines.len()
+        );
+        let plain1: Vec<String> = snap1.tamed_lines.iter().map(|l| ansi::plain(l)).collect();
+        let joined1 = plain1.join("\n");
+        assert!(joined1.contains("SESSIONS"), "{joined1}");
+        let title_idx = plain1.iter().position(|l| l.contains("Title")).unwrap();
+        let branch_idx = plain1.iter().position(|l| l.contains("Branch")).unwrap();
+        let started_idx = plain1.iter().position(|l| l.contains("Started")).unwrap();
+        assert!(
+            title_idx < branch_idx && branch_idx < started_idx,
+            "{joined1}"
+        );
+        assert!(plain1[branch_idx].contains("main"), "{joined1}");
+
+        // Changing active_branch invalidates sidebar cache immediately.
+        app.active_branch = "feature-ui".into();
+        let snap2 = sidebar_content_cached(&mut app, 40, 22);
+        assert!(snap2.tamed_lines.len() <= 22);
+        let joined2: String = snap2
+            .tamed_lines
+            .iter()
+            .map(|l| ansi::plain(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined2.contains("feature-ui"), "{joined2}");
+        assert!(!joined2.contains("main"), "{joined2}");
+
+        // Changing session id also changes the sidebar cache key.
+        let stamp_s1 = sidebar_stamp(&app, 40, 22);
+        app.session = Some(2);
+        let stamp_s2 = sidebar_stamp(&app, 40, 22);
+        assert_ne!(stamp_s1, stamp_s2);
+    }
+
+    #[test]
+    fn state_line_places_fast_scroll_on_far_right_even_during_notices() {
+        let mut app = test_app();
+        app.mode = "ask".into();
+        app.fast_scroll = true;
+
+        let line = state_line(&app, 140);
+        let plain = ansi::plain(&line);
+        assert!(plain.contains("[Ask]"), "{plain}");
+        assert!(
+            !plain.contains("[Fast]"),
+            "mode_pill must stay pure [Ask]: {plain}"
+        );
+        assert!(
+            line.contains(&format!("{ACCENT}[Fast scroll]{RESET}")),
+            "must render accented [Fast scroll] slot: {line:?}"
+        );
+        let mode_pos = plain.find("[Ask]").unwrap();
+        let fast_pos = plain.find("[Fast scroll]").unwrap();
+        let ver_pos = plain.rfind(runeengine::DISPLAY_VERSION).unwrap();
+        assert!(mode_pos < fast_pos && fast_pos < ver_pos, "{plain}");
+
+        // Remains visible even when a notice replaces mode_pill + mode_desc (is_notice == true).
+        app.note("Fast scroll on (3x wheel speed) · Ctrl+F to disable");
+        let notice_line = state_line(&app, 140);
+        let notice_plain = ansi::plain(&notice_line);
+        assert!(notice_plain.contains("Fast scroll on"), "{notice_plain}");
+        assert!(!notice_plain.contains("[Ask]"), "{notice_plain}");
+        assert!(
+            notice_plain.contains("[Fast scroll]"),
+            "[Fast scroll] must stay visible during notices: {notice_plain}"
+        );
+        assert!(
+            notice_plain
+                .trim_end()
+                .ends_with(runeengine::DISPLAY_VERSION),
+            "{notice_plain}"
+        );
+    }
+
+    #[test]
+    fn auto_scroll_controls_plan_follow_and_preserves_chat_anchor() {
+        // 1. Plan auto-scroll on: scrolled >= max leaves plan_anchor == None and plan_scroll == usize::MAX
+        let mut app = test_app();
+        app.sidebar = true;
+        app.tasks = (0..25)
+            .map(|i| json!({"text": format!("step {i}"), "status": "todo"}))
+            .collect();
+        let first = frame_text(&mut app, 24, 120);
+        assert!(first.contains("step 24"), "{first}");
+        assert!(app.plan_anchor.is_none());
+        assert_eq!(app.plan_scroll, usize::MAX);
+
+        for i in 25..30 {
+            app.tasks
+                .push(json!({"text": format!("step {i}"), "status": "todo"}));
+        }
+        let followed = frame_text(&mut app, 24, 120);
+        assert!(followed.contains("step 29"), "{followed}");
+        assert!(!followed.contains("rows below"), "{followed}");
+        assert!(app.plan_anchor.is_none());
+        assert_eq!(app.plan_scroll, usize::MAX);
+
+        // 2. Plan auto-scroll off: pins plan_anchor and stops auto-following newly added items
+        app.settings["configuration"]["ui"]["auto_scroll"] = json!(false);
+        let _ = frame_text(&mut app, 24, 120);
+        assert!(app.plan_anchor.is_some());
+        assert!(app.plan_scroll < usize::MAX);
+        for i in 30..35 {
+            app.tasks
+                .push(json!({"text": format!("step {i}"), "status": "todo"}));
+        }
+        let held = frame_text(&mut app, 24, 120);
+        assert!(!held.contains("step 34"), "{held}");
+        assert!(held.contains("rows below"), "{held}");
+
+        // 3. Chat viewport with !auto_scroll preserves scroll_anchor when content grows
+        let mut chat = test_app();
+        chat.sidebar = false;
+        chat.settings["configuration"]["ui"]["auto_scroll"] = json!(false);
+        for i in 0..40 {
+            chat.blocks.push(Block::Text {
+                text: format!("chat message line {i:02}"),
+            });
+        }
+        let _ = frame_text(&mut chat, 24, 100);
+        chat.scroll_by(true, 10);
+        let mid = frame_text(&mut chat, 24, 100);
+        assert!(!mid.contains("chat message line 39"), "{mid}");
+        let anchor = chat.scroll_anchor.clone().expect("anchored mid-chat");
+        for i in 40..50 {
+            chat.blocks.push(Block::Text {
+                text: format!("chat message line {i:02}"),
+            });
+        }
+        let after = frame_text(&mut chat, 24, 100);
+        assert!(after.contains(&anchor.text), "{after}");
+        assert!(!after.contains("chat message line 49"), "{after}");
+        assert_eq!(
+            chat.scroll_anchor.as_ref().map(|a| &a.text),
+            Some(&anchor.text)
         );
     }
 }

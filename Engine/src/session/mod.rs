@@ -148,6 +148,14 @@ pub enum Admitted {
     Backlog(BusyGuard),
 }
 
+/// Background Phase-1 compaction running alongside an active tool call.
+pub(crate) struct ParallelCompactJob {
+    pub through_id: i64,
+    pub cancel: Arc<AtomicBool>,
+    pub handle:
+        Option<std::thread::JoinHandle<crate::error::Result<Option<compact::PreparedCompaction>>>>,
+}
+
 /// How a run of turns ends ([`SessionState::settle`]).
 pub enum Settle {
     /// A compaction was asked for: run it, then settle again.
@@ -274,6 +282,7 @@ pub struct SessionState {
     /// reader taking the change in first must not make the session skip it.
     pub configuration_seen: std::sync::atomic::AtomicU64,
     compaction_seq: std::sync::atomic::AtomicU64,
+    pub(crate) parallel_compact: Mutex<Option<ParallelCompactJob>>,
 }
 
 /// What a session needs to exist. A struct rather than nine arguments.
@@ -383,6 +392,7 @@ impl SessionState {
             sub_agents: sub_agent::SubAgentManager::new(n.id, sub_agent_log_dir),
             configuration_seen: std::sync::atomic::AtomicU64::new(n.config.generation()),
             compaction_seq: std::sync::atomic::AtomicU64::new(0),
+            parallel_compact: Mutex::new(None),
         }
     }
 
@@ -684,7 +694,10 @@ impl SessionState {
         if let Ok(mut held) = self.cancel_reason.lock() {
             *held = why.to_string();
         }
-        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel.store(true, Ordering::Release);
+        if let Some(job) = panic::lock(&self.parallel_compact).as_ref() {
+            job.cancel.store(true, Ordering::Release);
+        }
         // The calls in flight watch their own flags, not this one, so stopping
         // the turn has to reach in and set them too.
         for (_, flag) in panic::lock(&self.current_calls).iter() {
@@ -922,6 +935,35 @@ impl SessionState {
         std::mem::take(&mut panic::lock(&self.admission).compact)
     }
 
+    /// Whether any speakable steer, manual shell, or wake is waiting in the
+    /// admission queue.
+    pub fn has_pending_input(&self) -> bool {
+        panic::lock(&self.admission)
+            .queue
+            .iter()
+            .any(|queued| !queued.text.trim().is_empty() || !queued.media.is_empty())
+    }
+
+    pub(crate) fn has_parallel_compact(&self) -> bool {
+        panic::lock(&self.parallel_compact)
+            .as_ref()
+            .is_some_and(|job| job.through_id > 0)
+    }
+
+    pub(crate) fn take_parallel_compact(&self) -> Option<ParallelCompactJob> {
+        panic::lock(&self.parallel_compact).take()
+    }
+
+    pub(crate) fn cancel_and_join_parallel_compact(&self) {
+        let Some(mut job) = self.take_parallel_compact() else {
+            return;
+        };
+        job.cancel.store(true, Ordering::Release);
+        if let Some(handle) = job.handle.take() {
+            let _ = handle.join();
+        }
+    }
+
     /// A compaction asked for from outside a turn: noted for the work in
     /// progress when the session is busy (`None`), or the session is taken for
     /// it now.
@@ -1015,6 +1057,7 @@ impl SessionState {
 
 impl Drop for SessionState {
     fn drop(&mut self) {
+        self.cancel_and_join_parallel_compact();
         self.background.stop_all();
         self.sub_agents.stop_all();
         if let Some(confinement) = self.sandbox().confinement() {
@@ -1131,6 +1174,7 @@ fn services_door(
             ),
             grant_key: crate::perm::SERVICES_GRANT_PATTERN.into(),
             mutates: true,
+            external: false,
             runs: false,
             risk: crate::perm::denylist::Risk::Normal,
             reach: Vec::new(),

@@ -7,8 +7,9 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use runeengine::engine::{Config, Engine};
@@ -528,6 +529,10 @@ struct CuHarness {
     tmp_root: PathBuf,
 }
 
+/// Outcome of one `computer_use` invocation: `(ok, summary, content, detail, permissions)`,
+/// where `permissions` records each `(tool, remember_as)` prompt answered while running.
+type InvokeOutcome = (bool, String, String, Value, Vec<(String, Option<String>)>);
+
 impl Drop for CuHarness {
     fn drop(&mut self) {
         self.engine.shutdown();
@@ -647,7 +652,26 @@ impl CuHarness {
         panic!("timeout waiting for Ack({wanted_id})");
     }
 
-    fn invoke(&mut self, mut args: Value) -> (bool, String, String, Value) {
+    fn set_mode(&mut self, mode: &str) {
+        let id = self.next_cmd_id();
+        self.engine.handle(Command::SessionMode {
+            id,
+            session: self.session,
+            mode: mode.to_string(),
+        });
+        let _ = self.wait_ack(id);
+    }
+
+    fn invoke(&mut self, args: Value) -> (bool, String, String, Value) {
+        let (ok, sum, cont, det, _) = self.invoke_collecting_perms(args, Decision::AllowOnce);
+        (ok, sum, cont, det)
+    }
+
+    fn invoke_collecting_perms(
+        &mut self,
+        mut args: Value,
+        reply_decision: Decision,
+    ) -> InvokeOutcome {
         if args.get("action").is_none() {
             args.as_object_mut()
                 .unwrap()
@@ -662,15 +686,23 @@ impl CuHarness {
             name: "computer_use".into(),
             args,
         });
+        let mut perms = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             match self.events.recv_timeout(Duration::from_secs(5)) {
-                Ok(Event::PermissionRequest { req, .. }) => {
+                Ok(Event::PermissionRequest {
+                    session,
+                    req,
+                    tool,
+                    remember_as,
+                    ..
+                }) if session == self.session => {
+                    perms.push((tool, remember_as));
                     let rid = self.next_cmd_id();
                     self.engine.handle(Command::PermissionReply {
                         id: rid,
                         req,
-                        decision: Decision::AllowOnce,
+                        decision: reply_decision,
                     });
                 }
                 Ok(Event::ToolResult {
@@ -681,14 +713,14 @@ impl CuHarness {
                     detail,
                     ..
                 }) if session == self.session => {
-                    return (ok, summary, content, detail.unwrap_or(Value::Null));
+                    return (ok, summary, content, detail.unwrap_or(Value::Null), perms);
                 }
                 Ok(Event::Error {
                     session: Some(s),
                     code,
                     message,
                 }) if s == self.session => {
-                    return (false, code, message, Value::Null);
+                    return (false, code, message, Value::Null, perms);
                 }
                 _ => {}
             }
@@ -1183,4 +1215,431 @@ fn e2e_exhaustive_real_chrome_cdp_stress_suite() {
         }
         println!("Verified Chrome 144+ DevToolsActivePort multiplexed session + zero-kill user browser protection!");
     }
+
+    // 13. Multi-profile real Chrome isolation across two separate user-data-dir instances
+    if let (Ok((mut child_a, dir_a, port_a)), Ok((mut child_b, dir_b, port_b))) = (
+        cu::spawn_headless_devtools_active_port_for_test(&format!(
+            "http://127.0.0.1:{web_port}/page2"
+        )),
+        cu::spawn_headless_devtools_active_port_for_test(&format!(
+            "http://127.0.0.1:{web_port}/page3"
+        )),
+    ) {
+        let multi_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (ok_a, sa, ca, _) = h.invoke(json!({
+                "operation": "launch_chrome",
+                "debug_port": port_a,
+                "chrome_profile": "e2e-acct-a"
+            }));
+            assert!(ok_a, "attach acct-a failed: {sa} | {ca}");
+
+            let (ok_b, sb, cb, _) = h.invoke(json!({
+                "operation": "launch_chrome",
+                "debug_port": port_b,
+                "chrome_profile": "e2e-acct-b"
+            }));
+            assert!(ok_b, "attach acct-b failed: {sb} | {cb}");
+
+            // Opening acct-b MUST NOT overwrite acct-a routing
+            let (ok_ta, _, _, det_ta) = h.invoke(json!({
+                "operation": "browser_tabs",
+                "chrome_profile": "e2e-acct-a"
+            }));
+            assert!(ok_ta);
+            assert_eq!(det_ta["cdp_port"], json!(port_a));
+
+            let (ok_tb, _, _, det_tb) = h.invoke(json!({
+                "operation": "browser_tabs",
+                "chrome_profile": "e2e-acct-b"
+            }));
+            assert!(ok_tb);
+            assert_eq!(det_tb["cdp_port"], json!(port_b));
+
+            let (ok_sa, _, _, snap_a) = h.invoke(json!({
+                "operation": "browser_snapshot",
+                "chrome_profile": "e2e-acct-a"
+            }));
+            assert!(ok_sa && snap_a["title"] == json!("Page Two"));
+
+            let (ok_sb, _, _, snap_b) = h.invoke(json!({
+                "operation": "browser_snapshot",
+                "chrome_profile": "e2e-acct-b"
+            }));
+            assert!(ok_sb && snap_b["title"] == json!("Page Three"));
+
+            let _ = cu::browser_close(Some(port_a));
+            let _ = cu::browser_close(Some(port_b));
+        }));
+
+        let _ = child_a.kill();
+        let _ = child_a.wait();
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = child_b.kill();
+        let _ = child_b.wait();
+        let _ = std::fs::remove_dir_all(&dir_b);
+        if let Err(e) = multi_res {
+            std::panic::resume_unwind(e);
+        }
+        println!("Verified live multi-profile Chrome isolation across separate instances!");
+    }
+}
+
+fn spawn_mock_e2e_cdp_server(
+    label: &'static str,
+    tab_id: &'static str,
+    bcid: &'static str,
+) -> (u16, Arc<AtomicUsize>, Arc<AtomicBool>) {
+    const TINY_PNG_B64: &str =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock e2e cdp port");
+    let port = listener.local_addr().unwrap().port();
+    let _ = listener.set_nonblocking(true);
+    let handshakes = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let hs_bg = Arc::clone(&handshakes);
+    let stop_bg = Arc::clone(&stop);
+    let current_url = Arc::new(Mutex::new(format!("https://{label}.example/")));
+    let url_bg = Arc::clone(&current_url);
+
+    std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let hs = Arc::clone(&hs_bg);
+                    let stop_conn = Arc::clone(&stop_bg);
+                    let cur_url = Arc::clone(&url_bg);
+                    std::thread::spawn(move || {
+                        let mut buf = Vec::with_capacity(1024);
+                        let mut tmp = [0u8; 512];
+                        let header_end = loop {
+                            match stream.read(&mut tmp) {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&tmp[..n]);
+                                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        break pos + 4;
+                                    }
+                                }
+                            }
+                        };
+                        let req_str = String::from_utf8_lossy(&buf[..header_end]);
+                        let first_line = req_str.lines().next().unwrap_or("");
+                        if first_line.starts_with("GET /json/version") {
+                            let body = format!(
+                                r#"{{"Browser":"MockChrome","webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/browser/{label}"}}"#
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            return;
+                        }
+                        let ws_key = req_str.lines().find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("Sec-WebSocket-Key")
+                                .then(|| v.trim().to_string())
+                        });
+                        let Some(key) = ws_key else {
+                            return;
+                        };
+                        hs.fetch_add(1, Ordering::SeqCst);
+                        let accept = cu::cdp::websocket_accept_key_for_test(&key);
+                        let upgrade = format!(
+                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                        );
+                        if stream.write_all(upgrade.as_bytes()).is_err() {
+                            return;
+                        }
+
+                        loop {
+                            if stop_conn.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let mut hdr = [0u8; 2];
+                            if stream.read_exact(&mut hdr).is_err() {
+                                break;
+                            }
+                            let opcode = hdr[0] & 0x0F;
+                            let masked = (hdr[1] & 0x80) != 0;
+                            let len_code = (hdr[1] & 0x7F) as usize;
+                            let payload_len = if len_code < 126 {
+                                len_code
+                            } else if len_code == 126 {
+                                let mut ext = [0u8; 2];
+                                if stream.read_exact(&mut ext).is_err() {
+                                    break;
+                                }
+                                u16::from_be_bytes(ext) as usize
+                            } else {
+                                let mut ext = [0u8; 8];
+                                if stream.read_exact(&mut ext).is_err() {
+                                    break;
+                                }
+                                u64::from_be_bytes(ext) as usize
+                            };
+                            let mut mask = [0u8; 4];
+                            if masked && stream.read_exact(&mut mask).is_err() {
+                                break;
+                            }
+                            let mut payload = vec![0u8; payload_len];
+                            if payload_len > 0 && stream.read_exact(&mut payload).is_err() {
+                                break;
+                            }
+                            if masked {
+                                for (i, b) in payload.iter_mut().enumerate() {
+                                    *b ^= mask[i & 3];
+                                }
+                            }
+                            if opcode == 0x8 {
+                                break;
+                            }
+                            if opcode != 0x1 {
+                                continue;
+                            }
+                            let Ok(req) = serde_json::from_slice::<Value>(&payload) else {
+                                break;
+                            };
+                            let id = req["id"].as_u64().unwrap_or(0);
+                            let method = req["method"].as_str().unwrap_or("");
+                            let url_now = cur_url.lock().unwrap().clone();
+                            let result = match method {
+                                "Target.getTargets" => json!({
+                                    "targetInfos": [{
+                                        "targetId": tab_id,
+                                        "type": "page",
+                                        "title": format!("Title {label}"),
+                                        "url": url_now,
+                                        "browserContextId": bcid
+                                    }]
+                                }),
+                                "Target.attachToTarget" => {
+                                    json!({ "sessionId": format!("S_{label}") })
+                                }
+                                "Page.navigate" => {
+                                    if let Some(u) = req["params"]["url"].as_str() {
+                                        *cur_url.lock().unwrap() = u.to_string();
+                                    }
+                                    json!({})
+                                }
+                                "Page.captureScreenshot" => json!({ "data": TINY_PNG_B64 }),
+                                "Runtime.evaluate" => {
+                                    let expr = req["params"]["expression"].as_str().unwrap_or("");
+                                    if expr.contains("data-rune-idx") {
+                                        json!({
+                                            "result": {
+                                                "value": {
+                                                    "url": url_now,
+                                                    "title": format!("Title {label}"),
+                                                    "vw": 1280,
+                                                    "vh": 800,
+                                                    "sx": 0,
+                                                    "sy": 0,
+                                                    "sh": 800,
+                                                    "elements": [],
+                                                    "text_excerpt": format!("body:{label}")
+                                                }
+                                            }
+                                        })
+                                    } else if expr.contains("document.readyState") {
+                                        json!({
+                                            "result": {
+                                                "value": {
+                                                    "ready": "complete",
+                                                    "url": url_now,
+                                                    "title": format!("Title {label}"),
+                                                    "marker": "gen_next",
+                                                    "hasBody": true
+                                                }
+                                            }
+                                        })
+                                    } else if expr.contains("window.innerWidth") {
+                                        json!({ "result": { "value": { "w": 1280, "h": 800 } } })
+                                    } else {
+                                        json!({
+                                            "result": {
+                                                "value": {
+                                                    "url": url_now,
+                                                    "title": format!("Title {label}"),
+                                                    "ok": true
+                                                }
+                                            }
+                                        })
+                                    }
+                                }
+                                _ => json!({}),
+                            };
+                            let resp_bytes = json!({ "id": id, "result": result })
+                                .to_string()
+                                .into_bytes();
+                            let mut frame = Vec::with_capacity(resp_bytes.len() + 10);
+                            frame.push(0x81);
+                            if resp_bytes.len() < 126 {
+                                frame.push(resp_bytes.len() as u8);
+                            } else if resp_bytes.len() <= 65535 {
+                                frame.push(126);
+                                frame.extend_from_slice(&(resp_bytes.len() as u16).to_be_bytes());
+                            } else {
+                                frame.push(127);
+                                frame.extend_from_slice(&(resp_bytes.len() as u64).to_be_bytes());
+                            }
+                            frame.extend_from_slice(&resp_bytes);
+                            if stream.write_all(&frame).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (port, handshakes, stop)
+}
+
+#[test]
+fn e2e_computer_use_permission_and_profile_routing_through_engine() {
+    let mut h = CuHarness::new("p9-engine-e2e");
+
+    // 1. In Ask mode, read-only status prompts with remember_as = computer_use:read.
+    h.set_mode("ask");
+    let (ok_r_ask, _, _, _, perms_r_ask) =
+        h.invoke_collecting_perms(json!({ "operation": "status" }), Decision::AllowOnce);
+    assert!(ok_r_ask);
+    assert_eq!(
+        perms_r_ask,
+        vec![("computer_use".into(), Some("computer_use:read".into()))]
+    );
+
+    // 2. In Auto mode, read-only operations auto-allow WITHOUT prompting.
+    h.set_mode("auto");
+    for op in ["status", "list_apps", "list_chrome_profiles"] {
+        let (ok, sum, cont, _, perms) =
+            h.invoke_collecting_perms(json!({ "operation": op }), Decision::Deny);
+        assert!(ok, "{op} failed: {sum} | {cont}");
+        assert!(
+            perms.is_empty(),
+            "Mode::Auto must auto-allow read-only `{op}` without prompting: {perms:?}"
+        );
+    }
+
+    // 3. Mutating operation in Auto mode asks once with remember_as = computer_use:action;
+    //    answering AllowAlways remembers it across Auto & Ask.
+    let (ok_act1, _, _, _, perms_act1) = h.invoke_collecting_perms(
+        json!({ "operation": "wait", "wait_ms": 1 }),
+        Decision::AllowAlways,
+    );
+    assert!(ok_act1);
+    assert_eq!(
+        perms_act1,
+        vec![("computer_use".into(), Some("computer_use:action".into()))]
+    );
+
+    let (ok_act2, _, _, _, perms_act2) =
+        h.invoke_collecting_perms(json!({ "operation": "wait", "wait_ms": 1 }), Decision::Deny);
+    assert!(ok_act2);
+    assert!(
+        perms_act2.is_empty(),
+        "standing grant must allow subsequent mutating actions in Auto: {perms_act2:?}"
+    );
+
+    h.set_mode("ask");
+    let (ok_act3, _, _, _, perms_act3) =
+        h.invoke_collecting_perms(json!({ "operation": "wait", "wait_ms": 1 }), Decision::Deny);
+    assert!(ok_act3);
+    assert!(
+        perms_act3.is_empty(),
+        "standing grant must also hold in Ask mode: {perms_act3:?}"
+    );
+
+    // 4. Multi-profile routing + pooled WS + read-only browser auto-allow in Auto mode.
+    h.set_mode("auto");
+    let (port_a, hs_a, stop_a) = spawn_mock_e2e_cdp_server("acct-a", "TA1", "BC_A");
+    let (port_b, hs_b, stop_b) = spawn_mock_e2e_cdp_server("acct-b", "TB1", "BC_B");
+
+    let (ok_la, sum_la, cont_la, _, _) = h.invoke_collecting_perms(
+        json!({
+            "operation": "launch_chrome",
+            "debug_port": port_a,
+            "chrome_profile": "acct-a"
+        }),
+        Decision::AllowAlways,
+    );
+    assert!(ok_la, "launch acct-a failed: {sum_la} | {cont_la}");
+
+    let (ok_lb, sum_lb, cont_lb, _, _) = h.invoke_collecting_perms(
+        json!({
+            "operation": "launch_chrome",
+            "debug_port": port_b,
+            "chrome_profile": "acct-b"
+        }),
+        Decision::AllowAlways,
+    );
+    assert!(ok_lb, "launch acct-b failed: {sum_lb} | {cont_lb}");
+
+    // Read-only browser_* ops run with zero prompts and route to each account's own port.
+    let (ok_ta, _, _, det_ta, perms_ta) = h.invoke_collecting_perms(
+        json!({ "operation": "browser_tabs", "chrome_profile": "acct-a" }),
+        Decision::Deny,
+    );
+    assert!(ok_ta && perms_ta.is_empty());
+    assert_eq!(det_ta["cdp_port"], json!(port_a));
+
+    let (ok_sa, _, _, det_sa, perms_sa) = h.invoke_collecting_perms(
+        json!({ "operation": "browser_snapshot", "chrome_profile": "acct-a" }),
+        Decision::Deny,
+    );
+    assert!(ok_sa && perms_sa.is_empty());
+    assert_eq!(det_sa["cdp_port"], json!(port_a));
+    assert_eq!(det_sa["text_excerpt"], json!("body:acct-a"));
+
+    let (ok_sb, _, _, det_sb, perms_sb) = h.invoke_collecting_perms(
+        json!({ "operation": "browser_snapshot", "chrome_profile": "acct-b" }),
+        Decision::Deny,
+    );
+    assert!(ok_sb && perms_sb.is_empty());
+    assert_eq!(det_sb["cdp_port"], json!(port_b));
+    assert_eq!(det_sb["text_excerpt"], json!("body:acct-b"));
+
+    let (ok_na, _, _, det_na, _) = h.invoke_collecting_perms(
+        json!({
+            "operation": "browser_navigate",
+            "chrome_profile": "acct-a",
+            "url": "https://acct-a.example/dashboard"
+        }),
+        Decision::AllowOnce,
+    );
+    assert!(ok_na);
+    assert_eq!(det_na["cdp_port"], json!(port_a));
+    assert_eq!(det_na["url"], json!("https://acct-a.example/dashboard"));
+
+    let (ok_shot_a, _, _, det_shot_a, perms_shot_a) = h.invoke_collecting_perms(
+        json!({ "operation": "browser_screenshot", "chrome_profile": "acct-a" }),
+        Decision::Deny,
+    );
+    assert!(ok_shot_a && perms_shot_a.is_empty());
+    assert_eq!(det_shot_a["window_handle"], json!("TA1"));
+
+    assert_eq!(
+        hs_a.load(Ordering::SeqCst),
+        1,
+        "acct-a must keep a single pooled browser WebSocket handshake across all operations"
+    );
+    assert_eq!(
+        hs_b.load(Ordering::SeqCst),
+        1,
+        "acct-b must keep a single pooled browser WebSocket handshake across all operations"
+    );
+
+    let _ = cu::browser_close(Some(port_a));
+    let _ = cu::browser_close(Some(port_b));
+    stop_a.store(true, Ordering::Relaxed);
+    stop_b.store(true, Ordering::Relaxed);
 }

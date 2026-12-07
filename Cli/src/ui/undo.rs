@@ -136,6 +136,10 @@ pub fn open(app: &mut App, d: &mut Driver, side: Side) {
         return;
     };
     app.show_panel(side.panel());
+    app.begin_panel_loading(match side {
+        Side::Undo => "Loading undo files…",
+        Side::Redo => "Loading redo files…",
+    });
     app.panel_row = 0;
     app.undo_diff = None;
     app.undo_armed = None;
@@ -483,6 +487,7 @@ pub fn esc(app: &mut App) -> bool {
 
 fn close_diff(app: &mut App) {
     app.undo_diff = None;
+    app.finish_panel_loading();
     app.panel_view.reset();
     app.panel_view.reveal();
 }
@@ -531,6 +536,7 @@ fn show_diff(app: &mut App, d: &mut Driver) {
     };
     app.awaiting
         .retain(|_, what| !matches!(what, Awaiting::UndoDiff { .. }));
+    app.begin_panel_loading("Loading diff…");
     let what = Awaiting::UndoDiff {
         file: file.clone(),
         side,
@@ -1072,15 +1078,35 @@ mod tests {
         let mut d = super::super::test_driver("redo-open");
         open(&mut app, &mut d, Side::Redo);
         assert_eq!(app.panel, Panel::Redo);
+        assert!(app.transition.is_some());
         assert!(app
             .awaiting
             .values()
             .any(|w| matches!(w, Awaiting::UndoFiles { side: Side::Redo })));
+        // The list arrives after the spinner's 80ms dwell (Poin 4), so
+        // finish takes a spinner that already waited down at once.
+        std::thread::sleep(std::time::Duration::from_millis(90));
+        app.finish_panel_loading();
+        assert!(app.transition.is_none());
         listed(&mut app, Side::Redo, &json!({"files": [{"path": "a.rs"}]}));
         assert_eq!(app.redo_files.len(), 1);
         assert!(
             app.file_changes.is_empty(),
             "the redo rows are not the side panel's"
         );
+    }
+
+    #[test]
+    fn show_diff_begins_panel_loading_until_diff_or_close() {
+        let mut app = app_with(files());
+        app.session = Some(1);
+        let mut d = super::super::test_driver("undo-diff-loading");
+        key(&mut app, &Key::Alt('s'), &mut d);
+        assert!(app.transition.is_some());
+        // The diff outlasts the spinner's 80ms dwell (Poin 4), so closing
+        // takes a spinner that already waited down at once.
+        std::thread::sleep(std::time::Duration::from_millis(90));
+        close_diff(&mut app);
+        assert!(app.transition.is_none());
     }
 }

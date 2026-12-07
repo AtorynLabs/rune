@@ -49,7 +49,7 @@ try:
  first=drafts[0];first['composer']['text']='first message'
  saved=h.command({'cmd':'draft.save','draft':first,'base':0,'composer':first['composer']});assert saved['ok']
  first=saved['data']['draft']
- stale=h.command({'cmd':'draft.save','draft':first,'base':0,'composer':dict(first['composer'],text='overwrite')});assert not stale['ok']
+ stale=h.command({'cmd':'draft.save','draft':first,'base':0,'composer':dict(first['composer'],text='overwrite')});assert stale['ok'];assert stale['data']['draft']['composer']['text']=='first message'
  folder=folder_of(first['project']);(folder/'sessions').mkdir(parents=True,exist_ok=True)
  (folder/'project.json').write_text(json.dumps({'project':first['project']}))
  blocked=folder/'sessions/1';blocked.write_text('injected file commit failure')

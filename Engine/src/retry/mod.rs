@@ -110,6 +110,77 @@ pub enum Go {
     GiveUp,
 }
 
+/// Progress across an interrupted retry wait on the same model/settings, so
+/// restarting the request to incorporate a newly arrived steer preserves the
+/// attempt counter, key-ring state, and remaining backoff without resetting the
+/// curve back to attempt 1.
+#[derive(Debug, Clone, Default)]
+pub struct Progress {
+    pub total: u32,
+    pub ordinal: u32,
+    pub spent: std::collections::HashMap<String, u32>,
+    pub pending_wait: Duration,
+    pub pending_waiting: Option<Waiting>,
+}
+
+std::thread_local! {
+    static CARRY: std::cell::RefCell<Option<Progress>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Attaches a caller-owned [`Progress`] slot to [`run`] calls on the current
+/// thread while a single provider call is in flight.
+pub struct CarryScope<'a> {
+    out: &'a mut Option<Progress>,
+    prev: Option<Progress>,
+}
+
+impl<'a> CarryScope<'a> {
+    pub fn enter(out: &'a mut Option<Progress>) -> Self {
+        let initial = Some(out.take().unwrap_or_default());
+        let prev = CARRY.with(|slot| slot.replace(initial));
+        Self { out, prev }
+    }
+}
+
+impl Drop for CarryScope<'_> {
+    fn drop(&mut self) {
+        let current = CARRY.with(|slot| slot.replace(self.prev.take()));
+        *self.out = current.filter(|p| p.total > 0 || !p.pending_wait.is_zero());
+    }
+}
+
+fn take_carry_progress() -> Option<Progress> {
+    CARRY.with(|slot| slot.borrow().clone())
+}
+
+fn save_carry_progress(
+    total: u32,
+    ordinal: u32,
+    spent: &std::collections::HashMap<String, u32>,
+    pending_wait: Duration,
+    pending_waiting: Option<&Waiting>,
+) {
+    CARRY.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if let Some(progress) = guard.as_mut() {
+            progress.total = total;
+            progress.ordinal = ordinal;
+            progress.spent = spent.clone();
+            progress.pending_wait = pending_wait;
+            progress.pending_waiting = pending_waiting.cloned();
+        }
+    });
+}
+
+fn clear_carry_progress() {
+    CARRY.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if let Some(progress) = guard.as_mut() {
+            *progress = Progress::default();
+        }
+    });
+}
+
 /// Run `attempt` until it succeeds, a failure is final, or the attempts run out.
 ///
 /// `secret` names the ring in `secrets.json` — `None` for an endpoint that needs
@@ -127,22 +198,65 @@ pub fn run<T>(
     let per_key = (config.number("retry.attempts_per_key") as u32).max(1);
     let step = config.duration("retry.initial_delay");
     let cap = config.duration("retry.max_delay");
-    let mut total = 0u32;
+    let carry = take_carry_progress().unwrap_or_default();
+    let mut total = carry.total;
     // Which key of the ring this call is using, 1-based. The store always
     // keeps the key in use at the front, so the ordinal is the loop's own
     // count — it is what makes "Key A" and "Key B" mean something on screen.
-    let mut ordinal = 1u32;
+    let mut ordinal = carry.ordinal.max(1);
     // What each key has spent in the round now running. A key that reaches its
     // allowance hands over and its count starts again, so the next round gives
     // it the same allowance — until the global budget is gone.
-    let mut spent: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    let mut spent: std::collections::HashMap<String, u32> = carry.spent;
+    if total > global {
+        if let Some(waiting) = carry.pending_waiting.as_ref() {
+            clear_carry_progress();
+            return Err(Error::Provider(waiting.error.clone()));
+        }
+    }
+    if !carry.pending_wait.is_zero() {
+        let pending_wait = carry.pending_wait;
+        if let Some(mut waiting) = carry.pending_waiting {
+            let started = std::time::Instant::now();
+            while started.elapsed() < pending_wait {
+                let rem = pending_wait.saturating_sub(started.elapsed());
+                std::thread::sleep(rem.min(Duration::from_millis(100)));
+                let rem = pending_wait.saturating_sub(started.elapsed());
+                save_carry_progress(
+                    total,
+                    ordinal,
+                    &spent,
+                    rem,
+                    (!rem.is_zero()).then_some(&waiting),
+                );
+                waiting.wait = rem;
+                waiting.rotated = false;
+                match announce(waiting.clone()) {
+                    Go::On => {}
+                    Go::Cancel => return Err(Error::Cancelled),
+                    Go::GiveUp => {
+                        clear_carry_progress();
+                        return Err(Error::Provider(format!(
+                            "the request deadline passed while waiting to retry: {}",
+                            waiting.error
+                        )));
+                    }
+                }
+            }
+        }
+        save_carry_progress(total, ordinal, &spent, Duration::ZERO, None);
+    }
     loop {
         let error = match attempt() {
-            Ok(value) => return Ok(value),
+            Ok(value) => {
+                clear_carry_progress();
+                return Ok(value);
+            }
             Err(e) => e,
         };
         total += 1;
         if final_failure(&error) || total > global {
+            clear_carry_progress();
             return Err(error);
         }
 
@@ -172,7 +286,21 @@ pub fn run<T>(
         // What the next attempt will be, on the key it will use.
         let (_, label, keys) = front(settings, secret);
         let attempt_no = if rotate { 1 } else { *count + 1 };
-        let mut tell = |wait: Duration, rotated: bool| -> Option<Error> {
+        let snapshot = Waiting {
+            attempt: attempt_no,
+            per_key,
+            key: ordinal,
+            keys,
+            label: label.clone(),
+            total,
+            of: global,
+            wait,
+            rotated: rotate,
+            reason: reason.clone(),
+            error: failure.clone(),
+            raw_error: raw_failure.clone(),
+        };
+        let mut tell = |wait: Duration, rotated: bool| -> Option<(Error, bool)> {
             match announce(Waiting {
                 attempt: attempt_no,
                 per_key,
@@ -188,13 +316,20 @@ pub fn run<T>(
                 raw_error: raw_failure.clone(),
             }) {
                 Go::On => None,
-                Go::Cancel => Some(Error::Cancelled),
-                Go::GiveUp => Some(Error::Provider(format!(
-                    "the request deadline passed while waiting to retry: {error}"
-                ))),
+                Go::Cancel => Some((Error::Cancelled, false)),
+                Go::GiveUp => Some((
+                    Error::Provider(format!(
+                        "the request deadline passed while waiting to retry: {error}"
+                    )),
+                    true,
+                )),
             }
         };
-        if let Some(stop) = tell(wait, rotate) {
+        save_carry_progress(total, ordinal, &spent, wait, Some(&snapshot));
+        if let Some((stop, give_up)) = tell(wait, rotate) {
+            if give_up {
+                clear_carry_progress();
+            }
             return Err(stop);
         }
         if !wait.is_zero() {
@@ -203,11 +338,23 @@ pub fn run<T>(
                 std::thread::sleep(
                     (wait - started.elapsed().min(wait)).min(Duration::from_millis(100)),
                 );
-                if let Some(stop) = tell(wait.saturating_sub(started.elapsed()), false) {
+                let rem = wait.saturating_sub(started.elapsed());
+                save_carry_progress(
+                    total,
+                    ordinal,
+                    &spent,
+                    rem,
+                    (!rem.is_zero()).then_some(&snapshot),
+                );
+                if let Some((stop, give_up)) = tell(rem, false) {
+                    if give_up {
+                        clear_carry_progress();
+                    }
                     return Err(stop);
                 }
             }
         }
+        save_carry_progress(total, ordinal, &spent, Duration::ZERO, None);
     }
 }
 
@@ -771,5 +918,80 @@ mod tests {
             ms(&[1, 2, 3, 1, 2]),
             "1 ms step, 3 ms cap, five retries"
         );
+    }
+
+    #[test]
+    fn carry_scope_preserves_attempt_count_remaining_wait_and_backoff_curve() {
+        let dir = std::env::temp_dir().join(format!("rune-retry-carry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("rune.toml"),
+            "[retry]\ninitial_delay = \"40ms\"\nmax_delay = \"200ms\"\nmax_attempts = 2\nattempts_per_key = 10\n",
+        )
+        .unwrap();
+        let s = shared_in(&dir, "{}");
+        let mut carry: Option<Progress> = None;
+        let mut attempts = 0u32;
+        let mut totals = Vec::new();
+        let mut waits = Vec::new();
+
+        // Run 1: fails once, gets interrupted on initial wait announcement.
+        let started = std::time::Instant::now();
+        let first = {
+            let _scope = CarryScope::enter(&mut carry);
+            run(
+                &s,
+                None,
+                &mut |w| {
+                    totals.push(w.total);
+                    waits.push(w.wait);
+                    Go::Cancel
+                },
+                &mut || {
+                    attempts += 1;
+                    Err::<(), _>(rejected(429))
+                },
+            )
+        };
+        assert_eq!(first.unwrap_err().code(), "cancelled");
+        let saved = carry.as_ref().expect("carry progress must be preserved");
+        assert_eq!(saved.total, 1);
+        assert_eq!(saved.pending_wait, Duration::from_millis(40));
+
+        // Run 2: resumes with CarryScope, waits out remaining 40ms, does NOT reset to attempt 1.
+        let second = {
+            let _scope = CarryScope::enter(&mut carry);
+            run(
+                &s,
+                None,
+                &mut |w| {
+                    if w.total > 1 && totals.last().copied() != Some(w.total) {
+                        totals.push(w.total);
+                        waits.push(w.wait);
+                    }
+                    Go::On
+                },
+                &mut || {
+                    attempts += 1;
+                    Err::<(), _>(rejected(429))
+                },
+            )
+        };
+        assert!(second.unwrap_err().to_string().contains("429"));
+        assert!(
+            started.elapsed() >= Duration::from_millis(110),
+            "expected >=40ms + 80ms backoff, elapsed {:?}",
+            started.elapsed()
+        );
+        // 1 initial + 2 retries = 3 attempts total (cap preserved, never reset).
+        assert_eq!(attempts, 3);
+        assert_eq!(totals, vec![1, 2]);
+        assert_eq!(
+            waits,
+            vec![Duration::from_millis(40), Duration::from_millis(80)]
+        );
+        assert!(carry.is_none(), "final failure clears carry progress");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

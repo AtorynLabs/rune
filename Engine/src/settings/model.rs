@@ -311,21 +311,24 @@ impl ModelSettings {
         if model.thinking_required && model.reasoning_support() != Some(false) {
             self.thinking = true;
         }
-        if let Some(options) = &model.reasoning_options {
+        if model.has_custom_reasoning() {
+            if let Some(custom) = &model.custom_reasoning {
+                if !custom.iter().any(|v| {
+                    !matches!(v.to_ascii_lowercase().as_str(), "off" | "none" | "disabled")
+                }) {
+                    self.thinking = false;
+                } else if !custom
+                    .iter()
+                    .any(|v| matches!(v.to_ascii_lowercase().as_str(), "off" | "none" | "disabled"))
+                {
+                    self.thinking = true;
+                }
+            }
+        } else if let Some(options) = &model.reasoning_options {
             if model.reasoning_support() == Some(false) || !options.iter().any(|v| v != "off") {
                 self.thinking = false;
             } else if !options.iter().any(|v| v == "off") {
                 self.thinking = true;
-            }
-            if self.effort.as_ref().is_some_and(|e| !options.contains(e)) {
-                self.effort = if provider.api_kind() == "9router" {
-                    model
-                        .effort_choices(provider.api_kind())
-                        .into_iter()
-                        .find(|v| v != "off" && v != "on")
-                } else {
-                    options.iter().find(|v| *v != "off" && *v != "on").cloned()
-                };
             }
         }
         if let (Some(requested), Some(limit)) = (self.max_output, model.max_output) {
@@ -335,38 +338,51 @@ impl ModelSettings {
             self.effort = None;
         } else {
             let allowed_efforts = model.effort_choices(provider.api_kind());
-            let valid = self.effort.as_ref().is_some_and(|e| {
-                (model.has_custom_reasoning()
-                    && allowed_efforts.iter().any(|v| v.eq_ignore_ascii_case(e)))
-                    || ((provider.api_kind() != "9router" || model.router_level_allowed(e))
-                        && (allowed_efforts.iter().any(|v| v.eq_ignore_ascii_case(e))
-                            || (e.parse::<u64>().ok().filter(|n| *n > 0).is_some()
-                                && (model.thinking_modes.iter().any(|m| m == "enabled")
-                                    || model.has_custom_reasoning()
-                                    || model
-                                        .metadata
-                                        .pointer("/reasoning/supports_max_tokens")
-                                        .and_then(serde_json::Value::as_bool)
-                                        == Some(true)))))
-            });
-            if !valid {
-                // A model whose ladder nobody published keeps no invented
-                // level: "thinking on, no level" is the endpoint's own default,
-                // which is the honest request where Rune cannot know what the
-                // levels are called (owner, 2026-11-16).
-                self.effort = if model.offers_standard_efforts(provider.api_kind())
-                    && model.reasoning_options.is_none()
-                {
-                    model.starting_effort(provider.api_kind())
-                } else {
-                    model
-                        .starting_effort(provider.api_kind())
-                        .filter(|e| {
-                            allowed_efforts.is_empty()
-                                || allowed_efforts.iter().any(|v| v.eq_ignore_ascii_case(e))
-                        })
-                        .or_else(|| allowed_efforts.into_iter().next())
-                };
+            let bare_allowed = allows_bare_thinking(model, provider);
+            if self.effort.is_none() && bare_allowed {
+                // User explicitly chose thinking "on" without a concrete effort level;
+                // preserve `None` instead of overwriting with `starting_effort`.
+            } else if model.boolean_thinking_format()
+                && self
+                    .effort
+                    .as_deref()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("on") || e.eq_ignore_ascii_case("auto"))
+            {
+                self.effort = None;
+            } else {
+                let valid = self.effort.as_ref().is_some_and(|e| {
+                    (model.has_custom_reasoning()
+                        && allowed_efforts.iter().any(|v| v.eq_ignore_ascii_case(e)))
+                        || ((provider.api_kind() != "9router" || model.router_level_allowed(e))
+                            && (allowed_efforts.iter().any(|v| v.eq_ignore_ascii_case(e))
+                                || (e.parse::<u64>().ok().filter(|n| *n > 0).is_some()
+                                    && (model.thinking_modes.iter().any(|m| m == "enabled")
+                                        || model.has_custom_reasoning()
+                                        || model
+                                            .metadata
+                                            .pointer("/reasoning/supports_max_tokens")
+                                            .and_then(serde_json::Value::as_bool)
+                                            == Some(true)))))
+                });
+                if !valid {
+                    // A model whose ladder nobody published keeps no invented
+                    // level: "thinking on, no level" is the endpoint's own default,
+                    // which is the honest request where Rune cannot know what the
+                    // levels are called (owner, 2026-11-16).
+                    self.effort = if model.offers_standard_efforts(provider.api_kind())
+                        && model.reasoning_options.is_none()
+                    {
+                        model.starting_effort(provider.api_kind())
+                    } else {
+                        model
+                            .starting_effort(provider.api_kind())
+                            .filter(|e| {
+                                allowed_efforts.is_empty()
+                                    || allowed_efforts.iter().any(|v| v.eq_ignore_ascii_case(e))
+                            })
+                            .or_else(|| allowed_efforts.into_iter().next())
+                    };
+                }
             }
         }
         for why in self.suppressed(provider) {
@@ -1186,6 +1202,30 @@ fn parse_range(v: &str, name: &str, model: Option<&ModelInfo>) -> Result<f64> {
         )));
     }
     Ok(n)
+}
+
+fn allows_bare_thinking(model: &ModelInfo, provider: &ProviderConfig) -> bool {
+    let api = provider.api_kind();
+    if model.boolean_thinking_format() || provider.thinking == Thinking::Object {
+        return true;
+    }
+    if let Some(custom) = model.custom_reasoning.as_ref().filter(|v| !v.is_empty()) {
+        return custom
+            .iter()
+            .any(|o| matches!(o.to_ascii_lowercase().as_str(), "on" | "auto"));
+    }
+    if model.effort_choices(api).is_empty() {
+        return true;
+    }
+    if let Some(options) = model.reasoning_options.as_ref() {
+        return options
+            .iter()
+            .any(|o| matches!(o.to_ascii_lowercase().as_str(), "on" | "auto"));
+    }
+    model
+        .thinking_modes
+        .iter()
+        .any(|m| m == "enabled" || m == "adaptive")
 }
 
 #[cfg(test)]
@@ -2190,5 +2230,66 @@ mod tests {
 
         // 7. Unknown capability and context -> 8,192
         assert_eq!(smart_max_output(None, None), 8_192);
+    }
+
+    #[test]
+    fn normalize_preserves_bare_on_and_custom_reasoning_without_clobbering_to_starting_effort() {
+        let mut provider = preset("openrouter").unwrap().build("");
+        provider.models.push(ModelInfo {
+            id: "on-capable".into(),
+            thinking: true,
+            efforts: vec!["low".into(), "high".into()],
+            default_effort: Some("high".into()),
+            thinking_modes: vec!["enabled".into()],
+            reasoning_options: Some(vec!["off".into(), "on".into(), "low".into(), "high".into()]),
+            ..Default::default()
+        });
+        provider.models.push(ModelInfo {
+            id: "custom-model".into(),
+            thinking: true,
+            efforts: vec!["low".into(), "high".into()],
+            default_effort: Some("high".into()),
+            // Stale reasoning_options must not override Tier-1 custom_reasoning.
+            reasoning_options: Some(vec!["off".into(), "low".into()]),
+            custom_reasoning: Some(vec![
+                "off".into(),
+                "on".into(),
+                "ultra".into(),
+                "16384".into(),
+            ]),
+            ..Default::default()
+        });
+
+        let mut on_settings = ModelSettings {
+            provider: provider.name.clone(),
+            model: "on-capable".into(),
+            thinking: true,
+            effort: None,
+            ..Default::default()
+        };
+        on_settings.normalize_for_model(&provider);
+        assert!(on_settings.thinking);
+        assert_eq!(
+            on_settings.effort, None,
+            "explicit bare 'on' must stay None rather than snapping to default_effort"
+        );
+
+        let mut custom = ModelSettings {
+            provider: provider.name.clone(),
+            model: "custom-model".into(),
+            thinking: true,
+            effort: Some("ultra".into()),
+            ..Default::default()
+        };
+        custom.normalize_for_model(&provider);
+        assert_eq!(custom.effort.as_deref(), Some("ultra"));
+
+        custom.effort = Some("16384".into());
+        custom.normalize_for_model(&provider);
+        assert_eq!(custom.effort.as_deref(), Some("16384"));
+
+        custom.effort = None;
+        custom.normalize_for_model(&provider);
+        assert_eq!(custom.effort, None);
     }
 }

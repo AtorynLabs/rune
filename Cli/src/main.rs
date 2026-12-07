@@ -250,7 +250,17 @@ fn run(args: args::Args) -> Result<(), String> {
                 if ui::term::is_tty() {
                     let picked = ui::picker::pick(&mut d, project.as_deref())?;
                     if let Some((session_id, branch_id, term)) = picked {
-                        let project = driver::workspace(args.project)?;
+                        // Resolve the workspace under the same instant loading
+                        // frame the resume draws (0ms spinner), so
+                        // `rune -session` never sits on a frozen terminal
+                        // while the path is canonicalised (Poin 4).
+                        let project = ui::draw::run_with_loading_transition(
+                            Some(&term),
+                            "Loading workspace…",
+                            std::time::Duration::ZERO,
+                            std::time::Duration::from_millis(80),
+                            || driver::workspace(args.project),
+                        )?;
                         return ui::run_with_term(
                             d,
                             project,

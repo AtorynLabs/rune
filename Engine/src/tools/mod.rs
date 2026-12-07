@@ -441,6 +441,18 @@ pub trait Tool: Send + Sync {
     /// Does this tool change anything? Read-only tools never prompt.
     fn mutates(&self) -> bool;
 
+    /// Does this specific call change anything? Tools whose mutability depends
+    /// on the operation override this; every other tool delegates to [`Tool::mutates`].
+    fn mutates_call(&self, _args: &Value) -> bool {
+        self.mutates()
+    }
+
+    /// Does this specific call act on live external GUI/browser surfaces
+    /// outside the workspace jail rather than project files or confined commands?
+    fn external(&self, _args: &Value) -> bool {
+        false
+    }
+
     /// May a call of this tool run at the same time as others of one response?
     ///
     /// Only a tool that reads and nothing else says yes: it changes nothing,

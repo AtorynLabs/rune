@@ -34,8 +34,8 @@ use crate::store::Db;
 use crate::tools::Registry;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const CHANNEL: &str = "preview";
-pub const DISPLAY_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " Preview");
+pub const CHANNEL: &str = "";
+pub const DISPLAY_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub struct Config {
     /// Where sessions, permissions and checkpoint manifests live. Its
@@ -449,16 +449,27 @@ impl Engine {
                 Ok(None)
             }
             Command::DraftOpen { project, token, .. } => {
+                let fresh_settings = self.settings_for_fresh(None)?;
                 let defaults = crate::store::composer::Composer {
-                    settings: self.settings_for_fresh(None)?,
+                    settings: fresh_settings.clone(),
                     ..Default::default()
                 };
                 let root = panic::lock(&self.rt.db).jsonl.root().to_path_buf();
-                let draft = crate::store::drafts::Drafts::new(&root).open(
+                let mut draft = crate::store::drafts::Drafts::new(&root).open(
                     std::path::Path::new(&project),
                     defaults,
                     token,
                 )?;
+                let global_updated_at = panic::lock(&self.rt.db)
+                    .get_global_settings_updated_at()
+                    .unwrap_or(0);
+                let draft_is_empty =
+                    draft.composer.text.trim().is_empty() && draft.composer.attachments.is_empty();
+                if draft_is_empty
+                    && (!draft.composer.preference_changed || global_updated_at > draft.updated_at)
+                {
+                    draft.composer.settings = fresh_settings;
+                }
                 let settings = crate::settings::manage::describe(
                     &self.settings,
                     &draft.composer.settings,
@@ -467,22 +478,14 @@ impl Engine {
                 Ok(Some(json!({"draft": draft, "settings": settings})))
             }
             Command::DraftCheck { draft, .. } => {
-                let key = crate::project::project_key(std::path::Path::new(&draft.project));
                 let root = panic::lock(&self.rt.db).jsonl.root().to_path_buf();
-                let gen_file = root.join(format!("run/{key}.gen"));
-                let generation = match std::fs::read(&gen_file) {
-                    Ok(bytes) if bytes.len() == 8 => u64::from_le_bytes(bytes.try_into().unwrap()),
-                    _ => crate::store::drafts::Drafts::new(&root).locked(|registry| {
-                        let gen = registry
-                            .projects
-                            .get(&key)
-                            .map_or(0, |stored| stored.generation);
-                        let _ = std::fs::create_dir_all(gen_file.parent().unwrap());
-                        let _ = std::fs::write(&gen_file, gen.to_le_bytes());
-                        Ok(gen)
-                    })?,
-                };
-                Ok(Some(json!({"generation": generation})))
+                let signal = crate::store::drafts::Drafts::new(&root)
+                    .read_signal(std::path::Path::new(&draft.project))?;
+                Ok(Some(json!({
+                    "generation": signal.generation,
+                    "revision": signal.revision,
+                    "session": signal.session,
+                })))
             }
             Command::DraftSave {
                 draft,
@@ -798,7 +801,20 @@ impl Engine {
                     .into_iter()
                     .map(|row| {
                         let branches = db.list_branches(row.id).unwrap_or_default();
+                        let active_branch = branches
+                            .iter()
+                            .find(|b| b.active)
+                            .map(|b| b.branch_id.clone())
+                            .or_else(|| {
+                                db.jsonl
+                                    .read_meta(row.id)
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|m| m.active_branch)
+                            })
+                            .unwrap_or_else(|| "main".into());
                         let mut v = serde_json::to_value(&row).unwrap_or(Value::Null);
+                        v["active_branch"] = json!(active_branch);
                         v["branch_count"] = json!(branches.len().max(1));
                         v["branches"] = serde_json::to_value(&branches).unwrap_or(Value::Null);
                         v
@@ -809,10 +825,18 @@ impl Engine {
 
             Command::SessionCompact { session, .. } => {
                 let s = self.resume(session)?;
-                // Busy: the work in progress runs it at its next request or
-                // before it lets go. Free: the session is taken for it now.
+                // Busy: try running parallel compaction without interrupting active tools;
+                // fall back to queuing at the next request/idle boundary.
                 let Some(guard) = s.state.compact_or_begin() else {
-                    return Ok(Some(json!({ "status": "queued", "session": session })));
+                    let started_parallel = crate::session::compact::start_parallel_while_busy(
+                        &self.rt,
+                        &s.state,
+                        &s.state.settings(),
+                    );
+                    return Ok(Some(json!({
+                        "status": if started_parallel { "parallel" } else { "queued" },
+                        "session": session,
+                    })));
                 };
                 self.reap(&[]);
                 let rt = self.rt.clone();
@@ -1013,6 +1037,8 @@ impl Engine {
                     let _ = self.rt.events.send(Event::SessionBranchChanged {
                         session,
                         branch: active_branch.clone(),
+                        label: None,
+                        active_branch: Some(active_branch.clone()),
                     });
                     if let Some(comp) = branch_composer {
                         self.emit(Event::Composer {
@@ -1051,6 +1077,44 @@ impl Engine {
                 let db = panic::lock(&self.rt.db);
                 let branches = db.list_branches(session)?;
                 Ok(Some(json!({ "session": session, "branches": branches })))
+            }
+
+            Command::SessionBranchRename {
+                session,
+                branch,
+                label,
+                ..
+            } => {
+                let (clean_label, active_branch, branches) = {
+                    let db = panic::lock(&self.rt.db);
+                    db.rename_branch(session, &branch, &label)?;
+                    let branches = db.list_branches(session)?;
+                    let clean_label = branches
+                        .iter()
+                        .find(|b| b.branch_id == branch)
+                        .map(|b| b.label.clone())
+                        .unwrap_or_else(|| crate::store::sessions::title_of(&label));
+                    let active_branch = branches
+                        .iter()
+                        .find(|b| b.active)
+                        .map(|b| b.branch_id.clone())
+                        .unwrap_or_else(|| "main".into());
+                    (clean_label, active_branch, branches)
+                };
+                let _ = self.rt.events.send(Event::SessionBranchChanged {
+                    session,
+                    branch: branch.clone(),
+                    label: Some(clean_label.clone()),
+                    active_branch: Some(active_branch.clone()),
+                });
+                Ok(Some(json!({
+                    "renamed": true,
+                    "session": session,
+                    "branch": branch,
+                    "label": clean_label,
+                    "active_branch": active_branch,
+                    "branches": branches,
+                })))
             }
 
             Command::SessionRewindPreview { session, .. } => {
@@ -1568,59 +1632,63 @@ impl Engine {
                     .and_then(|c| c.model(&model.id))
                     .cloned()
                     .unwrap_or_else(|| (**model).clone());
+                let mut active_updated: Option<ModelSettings> = None;
                 for session in self.sessions.values() {
                     let prev = session.state.settings();
                     if prev.provider == *provider && prev.model == model.id {
-                        let mut updated = prev.clone();
-                        updated.thinking = model.reasoning_enabled.unwrap_or(prev.thinking);
-                        if model.thinking_required {
-                            updated.thinking = true;
-                        }
-                        let valid_efforts = model.effort_choices(api);
-                        if !updated.thinking {
-                            updated.effort = None;
-                        } else if updated.effort.as_ref().is_some_and(|e| {
-                            valid_efforts.iter().any(|v| v.eq_ignore_ascii_case(e))
-                        }) {
-                            // Keep the active session's current effort when still allowed.
-                        } else if let Some(ref def) = model.default_effort {
-                            if valid_efforts.is_empty()
-                                || valid_efforts.iter().any(|v| v.eq_ignore_ascii_case(def))
-                            {
-                                updated.effort = Some(def.clone());
-                            } else {
-                                updated.effort = valid_efforts.first().cloned();
-                            }
-                        } else if !valid_efforts.is_empty() {
-                            updated.effort = model
-                                .starting_effort(api)
-                                .filter(|e| valid_efforts.iter().any(|v| v.eq_ignore_ascii_case(e)))
-                                .or_else(|| valid_efforts.first().cloned());
-                        } else {
-                            updated.effort = None;
-                        }
-                        if let Some(mo) = model.max_output {
-                            updated.max_output = Some(mo);
-                        }
-                        if let Some(p) = config.as_ref() {
-                            updated.normalize_for_model(p);
-                        }
+                        let updated =
+                            self.apply_alt_c_to_settings(prev, config.as_ref(), &model, api);
+                        let updated_json = serde_json::to_string(&updated)?;
                         {
                             let db = panic::lock(&self.rt.db);
-                            db.set_model_settings_json(
-                                provider,
-                                &model.id,
-                                &serde_json::to_string(&updated)?,
-                            )?;
-                            db.set_settings_json(session.id(), &serde_json::to_string(&updated)?)?;
+                            db.set_model_settings_json(provider, &model.id, &updated_json)?;
+                            db.set_settings_json(session.id(), &updated_json)?;
                             session.state.set_settings(updated.clone());
                         }
+                        active_updated = Some(updated.clone());
                         let desc =
                             crate::settings::manage::describe(&self.settings, &updated, false);
                         let _ = self.rt.events.send(crate::proto::Event::Settings {
                             session: session.id(),
                             settings: desc,
                         });
+                    }
+                }
+                if let Some(updated) = active_updated {
+                    let updated_json = serde_json::to_string(&updated)?;
+                    panic::lock(&self.rt.db).set_global_settings_json(&updated_json)?;
+                } else {
+                    let existing_global = {
+                        let db = panic::lock(&self.rt.db);
+                        db.get_global_settings_json()?
+                            .and_then(|j| serde_json::from_str::<ModelSettings>(&j).ok())
+                    };
+                    let matches_global = existing_global
+                        .as_ref()
+                        .is_some_and(|g| g.provider == *provider && g.model == model.id);
+                    let existing_saved = {
+                        let db = panic::lock(&self.rt.db);
+                        db.get_model_settings_json(provider, &model.id)?
+                            .and_then(|j| serde_json::from_str::<ModelSettings>(&j).ok())
+                    }
+                    .or_else(|| matches_global.then_some(existing_global).flatten());
+                    let base = existing_saved.unwrap_or_else(|| {
+                        let mut fresh = ModelSettings {
+                            provider: provider.clone(),
+                            model: model.id.clone(),
+                            thinking: model.starts_thinking(api),
+                            ..Default::default()
+                        };
+                        let generation = panic::lock(&self.settings).config.get("generation");
+                        let _ = fresh.apply_values(&generation, Some(&model), api);
+                        fresh
+                    });
+                    let updated = self.apply_alt_c_to_settings(base, config.as_ref(), &model, api);
+                    let updated_json = serde_json::to_string(&updated)?;
+                    let db = panic::lock(&self.rt.db);
+                    db.set_model_settings_json(provider, &model.id, &updated_json)?;
+                    if matches_global {
+                        db.set_global_settings_json(&updated_json)?;
                     }
                 }
                 Ok(Some(out))
@@ -1979,6 +2047,9 @@ impl Engine {
                 )?;
             }
         }
+        if !current.model.is_empty() {
+            panic::lock(&self.rt.db).set_global_settings_json(&serde_json::to_string(&current)?)?;
+        }
         if let (Some(session), Some(st)) = (session, st.as_ref()) {
             // Publish durable settings and revisioned composer together before
             // fanout; the next API boundary reads this same authoritative state.
@@ -2312,29 +2383,99 @@ impl Engine {
         }
     }
 
-    /// Compute fresh inherited model settings from the most recently used session with a valid model.
+    fn apply_alt_c_to_settings(
+        &self,
+        prev: ModelSettings,
+        config: Option<&crate::settings::providers::ProviderConfig>,
+        model: &crate::settings::providers::ModelInfo,
+        api: &str,
+    ) -> ModelSettings {
+        // The saved row for THIS model wins over whatever `prev` carries — the
+        // active session's model, the global last-used baseline, another
+        // model's knobs. It is the only record of what was set on this model.
+        let saved = config.and_then(|c| {
+            let db = panic::lock(&self.rt.db);
+            db.get_model_settings_json(&c.name, &model.id)
+                .ok()
+                .flatten()
+                .and_then(|j| serde_json::from_str::<ModelSettings>(&j).ok())
+        });
+        let base = saved.unwrap_or_else(|| prev.clone());
+        let mut updated = base.clone();
+        updated.thinking = model.reasoning_enabled.unwrap_or(base.thinking);
+        if model.thinking_required {
+            updated.thinking = true;
+        }
+        let valid_efforts = model.effort_choices(api);
+        if !updated.thinking {
+            updated.effort = None;
+        } else if updated
+            .effort
+            .as_ref()
+            .is_some_and(|e| valid_efforts.iter().any(|v| v.eq_ignore_ascii_case(e)))
+        {
+            // Keep the active session's current effort when still allowed.
+        } else if let Some(ref def) = model.default_effort {
+            if valid_efforts.is_empty() || valid_efforts.iter().any(|v| v.eq_ignore_ascii_case(def))
+            {
+                updated.effort = Some(def.clone());
+            } else {
+                updated.effort = valid_efforts.first().cloned();
+            }
+        } else if !valid_efforts.is_empty() {
+            updated.effort = model
+                .starting_effort(api)
+                .filter(|e| valid_efforts.iter().any(|v| v.eq_ignore_ascii_case(e)))
+                .or_else(|| valid_efforts.first().cloned());
+        } else {
+            updated.effort = None;
+        }
+        if let Some(mo) = model.max_output {
+            updated.max_output = Some(mo);
+        }
+        if let Some(p) = config {
+            updated.normalize_for_model(p);
+        }
+        updated
+    }
+
+    /// Compute fresh inherited model settings from the global last-used settings
+    /// (any session, draft, or active Alt+C change across projects), falling back
+    /// to the most recently used selectable session and then provider defaults.
     fn settings_for_fresh(&self, id: Option<i64>) -> Result<ModelSettings> {
-        let inherited = {
-            let recent_jsons = {
-                let db = panic::lock(&self.rt.db);
-                db.recent_settings_json(50).unwrap_or_default()
-            };
+        let is_selectable = |s: &ModelSettings, providers: &Settings| -> bool {
+            if s.model.is_empty() {
+                return false;
+            }
+            match providers.providers.get(&s.provider) {
+                Some(p) => p.models.is_empty() || p.model(&s.model).is_some(),
+                None => providers.providers.list.is_empty(),
+            }
+        };
+
+        let (global_json, recent_jsons) = {
+            let db = panic::lock(&self.rt.db);
+            (
+                db.get_global_settings_json().ok().flatten(),
+                db.recent_settings_json(50).unwrap_or_default(),
+            )
+        };
+
+        let (inherited, _from_global) = {
             let providers = panic::lock(&self.settings);
-            recent_jsons.into_iter().find_map(|j| {
-                let s = serde_json::from_str::<ModelSettings>(&j).ok()?;
-                if s.model.is_empty() {
-                    return None;
-                }
-                let is_selectable = match providers.providers.get(&s.provider) {
-                    Some(p) => p.models.is_empty() || p.model(&s.model).is_some(),
-                    None => providers.providers.list.is_empty(),
-                };
-                if is_selectable {
-                    Some(s)
-                } else {
-                    None
-                }
-            })
+            let global = global_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str::<ModelSettings>(j).ok())
+                .filter(|s| is_selectable(s, &providers));
+            if let Some(g) = global {
+                (Some(g), true)
+            } else {
+                let recent = recent_jsons.into_iter().find_map(|j| {
+                    let s = serde_json::from_str::<ModelSettings>(&j).ok()?;
+                    is_selectable(&s, &providers).then_some(s)
+                });
+                (recent, false)
+            }
         };
 
         let mut fresh = if let Some(inherited) = inherited {
@@ -2343,33 +2484,65 @@ impl Engine {
             panic::lock(&self.settings).defaults().unwrap_or_default()
         };
 
-        {
+        let saved_for_model = if !fresh.model.is_empty() {
+            let db = panic::lock(&self.rt.db);
+            db.get_model_settings_json(&fresh.provider, &fresh.model)
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    (!fresh.provider.is_empty())
+                        .then(|| db.get_model_settings_json("", &fresh.model).ok().flatten())
+                        .flatten()
+                })
+                .and_then(|j| serde_json::from_str::<ModelSettings>(&j).ok())
+        } else {
+            None
+        };
+
+        if let Some(saved) = saved_for_model {
+            // This model's saved row wins over every baseline: the global
+            // last-used settings and a recent session's settings are only
+            // what some model carried, and they must never survive where this
+            // model has its own choices — whether or not the baseline passed
+            // `is_selectable`, and whether or not it came from the global row.
+            fresh.temperature = saved.temperature;
+            fresh.top_p = saved.top_p;
+            fresh.max_output = saved.max_output;
+            fresh.frequency_penalty = saved.frequency_penalty;
+            fresh.presence_penalty = saved.presence_penalty;
+            fresh.thinking = saved.thinking;
+            fresh.effort = saved.effort;
+            fresh.stop = saved.stop;
+        } else {
+            // No saved row for this model: the baseline's knobs are not this
+            // model's choices (they belong to whichever model last wrote the
+            // global/recent settings). Start from this model's own beginning
+            // under the person's global `[generation]` — the same reading a
+            // model switch gives — instead of inheriting foreign values.
+            fresh.temperature = None;
+            fresh.top_p = None;
+            fresh.max_output = None;
+            fresh.frequency_penalty = None;
+            fresh.presence_penalty = None;
+            fresh.stop = Vec::new();
             let held = panic::lock(&self.settings);
             let generation = held.config.get("generation");
-            fresh.apply_values(&generation, None, "")?;
-            if let Some(provider) = held.providers.get(&fresh.provider) {
-                fresh.normalize_for_model(provider);
-            }
+            let config = held.providers.get(&fresh.provider);
+            let info = config.and_then(|c| c.model(&fresh.model));
+            let api = config.map_or("", |c| c.api_kind());
+            fresh.thinking = info.is_some_and(|m| m.starts_thinking(api));
+            fresh.effort = info
+                .filter(|_| fresh.thinking)
+                .and_then(|m| m.starting_effort(api));
+            let _ = fresh.apply_values(&generation, info, api);
         }
-        if !fresh.provider.is_empty() && !fresh.model.is_empty() {
-            if let Ok(Some(saved)) = panic::lock(&self.rt.db)
-                .get_model_settings_json(&fresh.provider, &fresh.model)
-                .map(|opt| opt.and_then(|j| serde_json::from_str::<ModelSettings>(&j).ok()))
-            {
-                fresh.temperature = saved.temperature;
-                fresh.top_p = saved.top_p;
-                fresh.max_output = saved.max_output;
-                fresh.frequency_penalty = saved.frequency_penalty;
-                fresh.presence_penalty = saved.presence_penalty;
-                fresh.thinking = saved.thinking;
-                fresh.effort = saved.effort;
-                fresh.stop = saved.stop;
-            }
-        }
+
         if !fresh.provider.is_empty() {
             if let Some(provider) = panic::lock(&self.settings).providers.get(&fresh.provider) {
                 fresh.normalize_for_model(provider);
             }
+        }
+        if !fresh.provider.is_empty() || !fresh.model.is_empty() {
             if let Some(id) = id {
                 let db = panic::lock(&self.rt.db);
                 db.set_settings_json(id, &serde_json::to_string(&fresh)?)?;
@@ -3288,5 +3461,500 @@ mod tests {
         assert!(!leaving.exists());
         assert!(scratch.join("8").is_dir(), "a young scratch stays");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    struct TestEngine {
+        root: PathBuf,
+        engine: Engine,
+        events: Receiver<Event>,
+        next_id: u64,
+    }
+
+    impl TestEngine {
+        fn new(tag: &str, providers: Vec<crate::settings::ProviderConfig>) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let root = std::env::temp_dir()
+                .join("rune-test")
+                .join(format!("engine-{tag}-{}-{seq}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let data_dir = root.join("data");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            let db_path = root.join("home/rune.db");
+            let provider = Arc::new(crate::provider::scripted::Scripted::new(Vec::new()));
+            let cfg = Config::at(db_path, data_dir, provider).unwrap();
+            if !providers.is_empty() {
+                let mut s = panic::lock(&cfg.settings);
+                for p in providers {
+                    s.providers.add(p).unwrap();
+                }
+            }
+            let (engine, events) = Engine::start(cfg).unwrap();
+            Self {
+                root,
+                engine,
+                events,
+                next_id: 1,
+            }
+        }
+
+        fn project(&self, name: &str) -> String {
+            let dir = self.root.join("work").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            crate::platform::canonical(&dir)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        }
+
+        fn send(&mut self, build: impl FnOnce(u64) -> Command) -> (Value, Vec<Event>) {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.engine.handle(build(id));
+            let mut seen = Vec::new();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let remaining = deadline
+                    .checked_duration_since(std::time::Instant::now())
+                    .expect("timed out waiting for engine ack");
+                let ev = self.events.recv_timeout(remaining).unwrap();
+                match &ev {
+                    Event::Ack {
+                        id: got,
+                        ok,
+                        error,
+                        data,
+                    } if *got == id => {
+                        assert!(
+                            *ok,
+                            "command {id} failed: {}",
+                            error.as_deref().unwrap_or("unknown")
+                        );
+                        return (data.clone().unwrap_or(Value::Null), seen);
+                    }
+                    _ => seen.push(ev),
+                }
+            }
+        }
+    }
+
+    impl Drop for TestEngine {
+        fn drop(&mut self) {
+            self.engine.shutdown();
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn model_with_efforts(id: &str) -> crate::settings::providers::ModelInfo {
+        crate::settings::providers::ModelInfo {
+            id: id.into(),
+            thinking: true,
+            efforts: vec!["low".into(), "medium".into(), "high".into()],
+            known: vec!["thinking".into(), "efforts".into()],
+            max_output: Some(32_768),
+            ..Default::default()
+        }
+    }
+
+    fn openai_provider(
+        name: &str,
+        models: Vec<crate::settings::providers::ModelInfo>,
+    ) -> crate::settings::ProviderConfig {
+        let mut p = crate::settings::providers::preset("openai")
+            .unwrap()
+            .build("");
+        p.name = name.into();
+        p.secret = None;
+        p.models = models;
+        p
+    }
+
+    #[test]
+    fn session_branch_rename_emits_event_and_session_list_orders_active_first() {
+        let mut t = TestEngine::new("branch-rename", Vec::new());
+        let project = t.project("app");
+        let (opened, _) = t.send(|id| Command::SessionOpen {
+            id,
+            project: project.clone(),
+            fresh: true,
+        });
+        let session = opened["session"].as_i64().unwrap();
+        {
+            use crate::store::sessions::{NewMessage, Role};
+            let db = panic::lock(&t.engine.rt.db);
+            db.append_message(session, NewMessage::plain(1, Role::User, "turn 1"))
+                .unwrap();
+            db.append_message(session, NewMessage::plain(1, Role::Assistant, "ans 1"))
+                .unwrap();
+            db.append_message(session, NewMessage::plain(2, Role::User, "turn 2"))
+                .unwrap();
+            db.append_message(session, NewMessage::plain(2, Role::Assistant, "ans 2"))
+                .unwrap();
+            db.create_safe_branch_and_rewind(session, 1).unwrap();
+        }
+
+        let (list1, _) = t.send(|id| Command::SessionList {
+            id,
+            project: Some(project.clone()),
+        });
+        let s1 = &list1["sessions"][0];
+        assert_eq!(s1["active_branch"], json!("main"));
+        assert_eq!(s1["branches"][0]["branch_id"], json!("main"));
+        assert_eq!(s1["branches"][0]["label"], json!("current"));
+        assert_eq!(s1["branches"][0]["active"], json!(true));
+        assert_eq!(s1["branches"][1]["branch_id"], json!("b1"));
+
+        let (renamed, seen) = t.send(|id| Command::SessionBranchRename {
+            id,
+            session,
+            branch: "b1".into(),
+            label: "  fix auth\nignored  ".into(),
+        });
+        assert_eq!(renamed["renamed"], json!(true));
+        assert_eq!(renamed["branch"], json!("b1"));
+        assert_eq!(renamed["label"], json!("fix auth"));
+        assert_eq!(renamed["active_branch"], json!("main"));
+        assert!(seen.iter().any(|ev| matches!(
+            ev,
+            Event::SessionBranchChanged {
+                session: s,
+                branch,
+                label: Some(lbl),
+                active_branch: Some(active),
+            } if *s == session && branch == "b1" && lbl == "fix auth" && active == "main"
+        )));
+
+        t.send(|id| Command::SessionResume {
+            id,
+            session,
+            project: None,
+            branch: Some("b1".into()),
+        });
+        let (list2, _) = t.send(|id| Command::SessionList {
+            id,
+            project: Some(project),
+        });
+        let s2 = &list2["sessions"][0];
+        assert_eq!(s2["active_branch"], json!("b1"));
+        assert_eq!(s2["branches"][0]["branch_id"], json!("b1"));
+        assert_eq!(s2["branches"][0]["label"], json!("fix auth"));
+        assert_eq!(s2["branches"][0]["active"], json!(true));
+        assert_eq!(s2["branches"][1]["branch_id"], json!("main"));
+        assert_eq!(s2["branches"][1]["label"], json!("current"));
+    }
+
+    #[test]
+    fn draft_check_reports_generation_revision_and_promoted_session() {
+        let mut t = TestEngine::new("draft-check", Vec::new());
+        let project = t.project("app");
+
+        let (open_a, _) = t.send(|id| Command::DraftOpen {
+            id,
+            project: project.clone(),
+            token: None,
+        });
+        let draft_a: crate::store::drafts::Draft =
+            serde_json::from_value(open_a["draft"].clone()).unwrap();
+        let (open_b, _) = t.send(|id| Command::DraftOpen {
+            id,
+            project: project.clone(),
+            token: None,
+        });
+        let draft_b: crate::store::drafts::Draft =
+            serde_json::from_value(open_b["draft"].clone()).unwrap();
+
+        let (chk0, _) = t.send(|id| Command::DraftCheck {
+            id,
+            draft: Box::new(draft_b.clone()),
+        });
+        assert_eq!(chk0["generation"], json!(0));
+        assert_eq!(chk0["revision"], json!(0));
+        assert!(chk0["session"].is_null());
+
+        let mut comp_a = draft_a.composer.clone();
+        comp_a.text = "shared draft words".into();
+        let (saved_a, _) = t.send(|id| Command::DraftSave {
+            id,
+            draft: Box::new(draft_a.clone()),
+            base: 0,
+            composer: Box::new(comp_a),
+        });
+        assert_eq!(saved_a["draft"]["composer"]["revision"], json!(1));
+
+        let (chk1, _) = t.send(|id| Command::DraftCheck {
+            id,
+            draft: Box::new(draft_b.clone()),
+        });
+        assert_eq!(chk1["generation"], json!(0));
+        assert_eq!(chk1["revision"], json!(1));
+        assert!(chk1["session"].is_null());
+
+        let (resync_b, _) = t.send(|id| Command::DraftOpen {
+            id,
+            project: project.clone(),
+            token: Some(draft_b.token.clone()),
+        });
+        let synced_b: crate::store::drafts::Draft =
+            serde_json::from_value(resync_b["draft"].clone()).unwrap();
+        assert_eq!(synced_b.composer.text, "shared draft words");
+        assert_eq!(synced_b.composer.revision, 1);
+
+        let (promoted, _) = t.send(|id| Command::DraftPromote {
+            id,
+            draft: Box::new(synced_b),
+        });
+        let promoted_id = promoted["session"].as_i64().unwrap();
+
+        let (chk2, _) = t.send(|id| Command::DraftCheck {
+            id,
+            draft: Box::new(draft_a),
+        });
+        assert_eq!(chk2["generation"], json!(1));
+        assert_eq!(chk2["revision"], json!(0));
+        assert_eq!(chk2["session"], json!(promoted_id));
+    }
+
+    #[test]
+    fn settings_for_fresh_inherits_global_last_settings_across_sessions_drafts_and_projects() {
+        let p = openai_provider(
+            "p1",
+            vec![model_with_efforts("model-x"), model_with_efforts("model-a")],
+        );
+        let mut t = TestEngine::new("fresh-global", vec![p]);
+        let p1 = t.project("proj1");
+        let p2 = t.project("proj2");
+        let p3 = t.project("proj3");
+
+        // 1. Session in proj1 selects model-a and sets temperature=0.25.
+        let (opened1, _) = t.send(|id| Command::SessionOpen {
+            id,
+            project: p1.clone(),
+            fresh: true,
+        });
+        let s1 = opened1["session"].as_i64().unwrap();
+        t.send(|id| Command::SettingsSelect {
+            id,
+            session: s1,
+            provider: "p1".into(),
+            model: "model-a".into(),
+            custom: false,
+        });
+        t.send(|id| Command::SettingsSet {
+            id,
+            session: s1,
+            key: "temperature".into(),
+            value: "0.25".into(),
+        });
+
+        // 2. DraftOpen in proj2 (cross-project) inherits model-a + temperature=0.25.
+        let (d_open2, _) = t.send(|id| Command::DraftOpen {
+            id,
+            project: p2.clone(),
+            token: None,
+        });
+        assert_eq!(d_open2["settings"]["settings"]["model"], json!("model-a"));
+        assert_eq!(d_open2["settings"]["settings"]["temperature"], json!(0.25));
+
+        // 3. DraftSettings in proj2 switches to model-x and sets temperature=0.6 & thinking=false.
+        let mut draft2: crate::store::drafts::Draft =
+            serde_json::from_value(d_open2["draft"].clone()).unwrap();
+        let (ds1, _) = t.send(|id| Command::DraftSettings {
+            id,
+            draft: Box::new(draft2.clone()),
+            key: Some("model".into()),
+            value: "model-x".into(),
+            provider: Some("p1".into()),
+            custom: false,
+        });
+        draft2.composer.settings = serde_json::from_value(ds1["settings"].clone()).unwrap();
+        let (ds2, _) = t.send(|id| Command::DraftSettings {
+            id,
+            draft: Box::new(draft2.clone()),
+            key: Some("temperature".into()),
+            value: "0.6".into(),
+            provider: None,
+            custom: false,
+        });
+        draft2.composer.settings = serde_json::from_value(ds2["settings"].clone()).unwrap();
+        t.send(|id| Command::DraftSettings {
+            id,
+            draft: Box::new(draft2),
+            key: Some("thinking".into()),
+            value: "false".into(),
+            provider: None,
+            custom: false,
+        });
+
+        // 4. Fresh SessionOpen in proj3 inherits the draft's global_last_settings.
+        let (opened3, _) = t.send(|id| Command::SessionOpen {
+            id,
+            project: p3,
+            fresh: true,
+        });
+        assert_eq!(opened3["settings"]["settings"]["model"], json!("model-x"));
+        assert_eq!(opened3["settings"]["settings"]["temperature"], json!(0.6));
+        assert_eq!(opened3["settings"]["settings"]["thinking"], json!(false));
+
+        // 5. Alt+C on active model-x updates global_last_settings cross-project for DraftOpen in proj1.
+        let mut updated_x = model_with_efforts("model-x");
+        updated_x.max_output = Some(8192);
+        updated_x.reasoning_enabled = Some(true);
+        updated_x.default_effort = Some("high".into());
+        t.send(|id| Command::ProviderConfigureModel {
+            id,
+            provider: "p1".into(),
+            model: Box::new(updated_x),
+        });
+
+        let (d_open1, _) = t.send(|id| Command::DraftOpen {
+            id,
+            project: p1,
+            token: None,
+        });
+        assert_eq!(d_open1["settings"]["settings"]["model"], json!("model-x"));
+        assert_eq!(d_open1["settings"]["settings"]["max_output"], json!(8192));
+        assert_eq!(d_open1["settings"]["settings"]["thinking"], json!(true));
+        assert_eq!(d_open1["settings"]["settings"]["effort"], json!("high"));
+    }
+
+    #[test]
+    fn alt_c_updates_model_settings_even_when_model_is_inactive() {
+        let p = openai_provider(
+            "p1",
+            vec![
+                model_with_efforts("model-active"),
+                model_with_efforts("model-inactive"),
+            ],
+        );
+        let mut t = TestEngine::new("altc-inactive", vec![p]);
+        let proj = t.project("app");
+
+        let (opened, _) = t.send(|id| Command::SessionOpen {
+            id,
+            project: proj.clone(),
+            fresh: true,
+        });
+        let session = opened["session"].as_i64().unwrap();
+        assert_eq!(
+            opened["settings"]["settings"]["model"],
+            json!("model-active")
+        );
+
+        let mut inactive_cfg = model_with_efforts("model-inactive");
+        inactive_cfg.reasoning_enabled = Some(true);
+        inactive_cfg.default_effort = Some("high".into());
+        inactive_cfg.max_output = Some(12_345);
+        t.send(|id| Command::ProviderConfigureModel {
+            id,
+            provider: "p1".into(),
+            model: Box::new(inactive_cfg),
+        });
+
+        // Persisted in model_settings even though no open session had it active.
+        let stored_json = panic::lock(&t.engine.rt.db)
+            .get_model_settings_json("p1", "model-inactive")
+            .unwrap()
+            .expect("inactive model settings must be persisted");
+        let stored: ModelSettings = serde_json::from_str(&stored_json).unwrap();
+        assert!(stored.thinking);
+        assert_eq!(stored.effort.as_deref(), Some("high"));
+        assert_eq!(stored.max_output, Some(12_345));
+
+        // Active session and fresh sessions are NOT hijacked to the inactive model.
+        let (fresh_open, _) = t.send(|id| Command::SessionOpen {
+            id,
+            project: proj,
+            fresh: true,
+        });
+        assert_eq!(
+            fresh_open["settings"]["settings"]["model"],
+            json!("model-active")
+        );
+
+        // Switching to model-inactive later picks up the Alt+C model_settings.
+        let (switched, _) = t.send(|id| Command::SettingsSelect {
+            id,
+            session,
+            provider: "p1".into(),
+            model: "model-inactive".into(),
+            custom: false,
+        });
+        assert_eq!(switched["settings"]["thinking"], json!(true));
+        assert_eq!(switched["settings"]["effort"], json!("high"));
+        assert_eq!(switched["settings"]["max_output"], json!(12_345));
+    }
+
+    #[test]
+    fn model_switch_round_trip_x_set_y_to_a_back_to_x_preserves_y_exactly() {
+        let p = openai_provider(
+            "p1",
+            vec![model_with_efforts("model-x"), model_with_efforts("model-a")],
+        );
+        let mut t = TestEngine::new("round-trip-xyax", vec![p]);
+        let proj = t.project("app");
+
+        let (opened, _) = t.send(|id| Command::SessionOpen {
+            id,
+            project: proj,
+            fresh: true,
+        });
+        let session = opened["session"].as_i64().unwrap();
+
+        // Pin the starting model: a fresh session defaults to whichever model
+        // the reloaded catalogue lists first, not necessarily model-x.
+        let (pinned, _) = t.send(|id| Command::SettingsSelect {
+            id,
+            session,
+            provider: "p1".into(),
+            model: "model-x".into(),
+            custom: false,
+        });
+        assert_eq!(pinned["settings"]["model"], json!("model-x"));
+
+        for (key, value) in [
+            ("effort", "high"),
+            ("temperature", "0.33"),
+            ("top_p", "0.85"),
+            ("max_output", "4096"),
+            ("stop", "END,HALT"),
+        ] {
+            t.send(|id| Command::SettingsSet {
+                id,
+                session,
+                key: key.into(),
+                value: value.into(),
+            });
+        }
+
+        // Switch to model-a: must use A's settings, not X's Y.
+        let (on_a, _) = t.send(|id| Command::SettingsSelect {
+            id,
+            session,
+            provider: "p1".into(),
+            model: "model-a".into(),
+            custom: false,
+        });
+        assert_eq!(on_a["settings"]["model"], json!("model-a"));
+        assert_eq!(on_a["settings"]["effort"], json!("low"));
+        assert!(on_a["settings"]["temperature"].is_null());
+        assert!(on_a["settings"]["top_p"].is_null());
+        assert!(on_a["settings"]["max_output"].is_null());
+
+        // Switch back to model-x: Y must be preserved identically.
+        let (back_x, _) = t.send(|id| Command::SettingsSelect {
+            id,
+            session,
+            provider: "p1".into(),
+            model: "model-x".into(),
+            custom: false,
+        });
+        let xs = &back_x["settings"];
+        assert_eq!(xs["model"], json!("model-x"));
+        assert_eq!(xs["thinking"], json!(true));
+        assert_eq!(xs["effort"], json!("high"));
+        assert_eq!(xs["temperature"], json!(0.33));
+        assert_eq!(xs["top_p"], json!(0.85));
+        assert_eq!(xs["max_output"], json!(4096));
+        assert_eq!(xs["stop"], json!(["END", "HALT"]));
     }
 }

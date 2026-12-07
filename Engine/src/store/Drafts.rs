@@ -1,5 +1,7 @@
-//! One locked snapshot for unsent project compositions. Frontends never share
-//! their visible draft. The registry orders background history and promotion.
+//! One locked snapshot for unsent project compositions. Windows in the same
+//! canonical project share one live workspace draft (`ProjectDrafts::shared`
+//! and `ProjectDrafts::revision`), while each frontend keeps its own token for
+//! metadata/history and promotion idempotency.
 
 use super::composer::Composer;
 use crate::error::{Error, Result};
@@ -14,10 +16,27 @@ pub struct Entry {
     pub composer: Composer,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftSignal {
+    pub generation: u64,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<i64>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProjectDrafts {
     pub project: String,
     pub generation: u64,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<Composer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promoted_session: Option<i64>,
+    #[serde(default)]
+    pub updated_at: i64,
     pub entries: Vec<Entry>,
     /// The order at which a composition was last emptied: a new window that
     /// restores the newest composition restores none when nothing was written
@@ -51,6 +70,11 @@ impl Registry {
     /// project's `cleared`, exactly as the upgrade does.
     fn drop_empty(&mut self) {
         for stored in self.projects.values_mut() {
+            if stored.shared.as_ref().is_some_and(Composer::holds_nothing) {
+                self.clock = self.clock.saturating_add(1);
+                stored.cleared = stored.cleared.max(self.clock);
+                stored.shared = None;
+            }
             let newest = stored
                 .entries
                 .iter()
@@ -72,6 +96,10 @@ pub struct Draft {
     pub token: String,
     pub project: String,
     pub generation: u64,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promoted_session: Option<i64>,
     pub composer: Composer,
     pub history: Vec<Entry>,
 }
@@ -159,14 +187,62 @@ impl Drafts {
         Ok(())
     }
 
-    /// Visiting a project assigns only a frontend token, never a DB ID or an
-    /// on-disk registry entry. Canonical aliases address the same history.
+    pub(crate) fn signal_path(root: &Path, key: &str) -> PathBuf {
+        root.join("run").join(format!("{key}.gen"))
+    }
+
+    pub(crate) fn write_signal(root: &Path, key: &str, signal: DraftSignal) {
+        let path = Self::signal_path(root, key);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(bytes) = serde_json::to_vec(&signal) {
+            let _ = crate::settings::secrets::atomic_write(&path, &bytes);
+        }
+    }
+
+    /// Lightweight poll for `DraftCheck`: reads `run/{key}.gen` directly when valid
+    /// JSON or legacy 8-byte generation file, falling back to the registry lock once.
+    pub fn read_signal(&self, project: &Path) -> Result<DraftSignal> {
+        let canonical =
+            crate::platform::canonical(project).unwrap_or_else(|_| project.to_path_buf());
+        let key = crate::project::project_key(&canonical);
+        let gen_file = Self::signal_path(&self.root, &key);
+        if let Ok(bytes) = std::fs::read(&gen_file) {
+            if let Ok(signal) = serde_json::from_slice::<DraftSignal>(&bytes) {
+                return Ok(signal);
+            }
+            if bytes.len() == 8 {
+                let generation = u64::from_le_bytes(bytes.try_into().unwrap());
+                return Ok(DraftSignal {
+                    generation,
+                    revision: 0,
+                    session: None,
+                });
+            }
+        }
+        self.locked(|registry| {
+            let signal = registry
+                .projects
+                .get(&key)
+                .map(|stored| DraftSignal {
+                    generation: stored.generation,
+                    revision: stored.revision,
+                    session: stored.promoted_session,
+                })
+                .unwrap_or_default();
+            Self::write_signal(&self.root, &key, signal);
+            Ok(signal)
+        })
+    }
+
+    /// Visiting a project assigns a frontend token (or reuses the caller's),
+    /// returning the shared workspace composer state for that project.
     pub fn open(&self, project: &Path, defaults: Composer, token: Option<String>) -> Result<Draft> {
         let project = crate::platform::canonical(project)?
             .to_string_lossy()
             .into_owned();
         let key = crate::capabilities::config::project_key(Path::new(&project));
-        let restore_latest = token.is_none();
         let token = token.unwrap_or_else(|| {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
             format!(
@@ -180,6 +256,8 @@ impl Drafts {
         self.locked(|registry| {
             let mut composer = defaults;
             let mut generation = 0;
+            let mut updated_at = 0;
+            let mut promoted_session = None;
             let mut history = Vec::new();
             if let Some(stored) = registry.projects.get_mut(&key) {
                 if stored.project != project {
@@ -188,6 +266,16 @@ impl Drafts {
                     ));
                 }
                 generation = stored.generation;
+                updated_at = stored.updated_at;
+                promoted_session = stored.promoted_session;
+                let mut signal_dirty = false;
+                if let Some(ref mut shared) = stored.shared {
+                    if shared.restore(Path::new(&project)) {
+                        stored.revision = stored.revision.saturating_add(1);
+                        shared.revision = stored.revision;
+                        signal_dirty = true;
+                    }
+                }
                 for entry in &mut stored.entries {
                     if entry.composer.restore(Path::new(&project)) {
                         entry.composer.revision = entry.composer.revision.saturating_add(1);
@@ -196,49 +284,66 @@ impl Drafts {
                 history = stored.entries.clone();
                 history.sort_by_key(|entry| entry.order);
                 // A composition emptied after the newest one is not permission
-                // to resurrect that older one.
+                // to resurrect an older entry from a pre-shared drafts file.
                 let cleared = stored.cleared;
-                if let Some(last) =
-                    history
-                        .iter()
-                        .find(|entry| entry.token == token)
-                        .or_else(|| {
-                            restore_latest
-                                .then(|| history.last())
-                                .flatten()
-                                .filter(|entry| entry.order > cleared)
-                        })
-                {
+                if let Some(ref shared) = stored.shared {
+                    composer = shared.clone();
+                    composer.revision = stored.revision;
+                } else if let Some(last) = history.last().filter(|entry| entry.order > cleared) {
                     composer = last.composer.clone();
-                    if last.token != token {
-                        composer.revision = 0;
+                    composer.revision = stored.revision;
+                } else {
+                    composer.revision = stored.revision;
+                    if cleared > 0 && stored.revision > 0 {
+                        composer.cleared = true;
                     }
+                }
+                if signal_dirty {
+                    Self::write_signal(
+                        &self.root,
+                        &key,
+                        DraftSignal {
+                            generation,
+                            revision: stored.revision,
+                            session: promoted_session,
+                        },
+                    );
                 }
             }
             Ok(Draft {
                 token,
                 project,
                 generation,
+                updated_at,
+                promoted_session,
                 composer,
                 history,
             })
         })
     }
 
-    /// Coalesce all saves by one frontend token. A stale generation is returned
-    /// as consumed without inserting old text into the next generation.
+    /// Save changes to the shared project draft. A stale generation returns the
+    /// consumed draft without inserting old text into the next generation; a
+    /// concurrent peer edit (`base != revision`) returns the latest authoritative
+    /// shared draft without error so the caller can rebase cleanly.
     pub fn save(&self, draft: &Draft, base: u64, mut composer: Composer) -> Result<Draft> {
         draft.validate()?;
         composer.validate()?;
         let key = crate::capabilities::config::project_key(Path::new(&draft.project));
         self.locked(|registry| {
-            let stored_generation = registry
-                .projects
-                .get(&key)
-                .map_or(0, |stored| stored.generation);
+            let (stored_generation, promoted_session, updated_at) =
+                registry.projects.get(&key).map_or((0, None, 0), |stored| {
+                    (
+                        stored.generation,
+                        stored.promoted_session,
+                        stored.updated_at,
+                    )
+                });
             if stored_generation != draft.generation {
                 return Ok(Draft {
                     generation: stored_generation,
+                    promoted_session,
+                    updated_at,
                     composer: Composer {
                         settings: composer.settings,
                         mode: composer.mode,
@@ -249,11 +354,11 @@ impl Drafts {
                 });
             }
             if composer.holds_nothing() {
-                return forget_entry(registry, &key, draft, base, composer);
+                return clear_shared(&self.root, registry, &key, draft, base, composer);
             }
             let stored = registry
                 .projects
-                .entry(key)
+                .entry(key.clone())
                 .or_insert_with(|| ProjectDrafts {
                     project: draft.project.clone(),
                     ..Default::default()
@@ -261,36 +366,56 @@ impl Drafts {
             if stored.project != draft.project {
                 return Err(Error::invalid("Draft project identity mismatch."));
             }
-            let previous = stored
-                .entries
-                .iter()
-                .position(|entry| entry.token == draft.token);
-            let revision = previous.map_or(0, |index| stored.entries[index].composer.revision);
-            if revision != base {
-                return Err(Error::invalid(
-                    "Draft revision changed; the saved composition was preserved.",
-                ));
+            if stored.revision != base {
+                let current_composer = authoritative_composer(stored, &composer);
+                return Ok(Draft {
+                    composer: current_composer,
+                    updated_at: stored.updated_at,
+                    promoted_session: stored.promoted_session,
+                    history: stored.entries.clone(),
+                    ..draft.clone()
+                });
             }
             composer.restore(Path::new(&draft.project));
-            composer.revision = revision
+            composer.cleared = false;
+            stored.revision = stored
+                .revision
                 .checked_add(1)
                 .ok_or_else(|| Error::Internal("Draft revision exhausted".into()))?;
+            composer.revision = stored.revision;
             registry.clock = registry
                 .clock
                 .checked_add(1)
                 .ok_or_else(|| Error::Internal("Draft order exhausted".into()))?;
+            stored.updated_at = super::sessions::monotonic_stamp();
+            stored.shared = Some(composer.clone());
             let entry = Entry {
                 token: draft.token.clone(),
                 order: registry.clock,
                 composer: composer.clone(),
             };
-            if let Some(index) = previous {
+            if let Some(index) = stored
+                .entries
+                .iter()
+                .position(|entry| entry.token == draft.token)
+            {
                 stored.entries[index] = entry;
             } else {
                 stored.entries.push(entry);
             }
+            Self::write_signal(
+                &self.root,
+                &key,
+                DraftSignal {
+                    generation: stored.generation,
+                    revision: stored.revision,
+                    session: stored.promoted_session,
+                },
+            );
             Ok(Draft {
                 composer,
+                updated_at: stored.updated_at,
+                promoted_session: stored.promoted_session,
                 history: stored.entries.clone(),
                 ..draft.clone()
             })
@@ -298,24 +423,50 @@ impl Drafts {
     }
 }
 
-/// Save a composition that holds nothing: its window's entry goes, and the
-/// project remembers that the newest composition is now an empty one.
+fn authoritative_composer(stored: &ProjectDrafts, fallback: &Composer) -> Composer {
+    if let Some(ref shared) = stored.shared {
+        let mut c = shared.clone();
+        c.revision = stored.revision;
+        return c;
+    }
+    if let Some(last) = stored
+        .entries
+        .iter()
+        .filter(|entry| entry.order > stored.cleared)
+        .max_by_key(|entry| entry.order)
+    {
+        let mut c = last.composer.clone();
+        c.revision = stored.revision;
+        return c;
+    }
+    Composer {
+        revision: stored.revision,
+        settings: fallback.settings.clone(),
+        mode: fallback.mode.clone(),
+        cleared: stored.cleared > 0,
+        ..Default::default()
+    }
+}
+
+/// Clear the shared workspace draft: forgets active shared composition and bumps
+/// project revision + `cleared` so peers see the clear in real time.
 ///
-/// Nothing is written for a window that never kept anything and is not
+/// Nothing is written for a project that never kept anything and is not
 /// clearing anything — a visit is not a composition.
-fn forget_entry(
+fn clear_shared(
+    root: &Path,
     registry: &mut Registry,
     key: &str,
     draft: &Draft,
     base: u64,
     mut composer: Composer,
 ) -> Result<Draft> {
-    // A project with nothing kept has nothing older to resurrect, so a clear
-    // there has nothing to remember either.
     let Some(stored) = registry.projects.get_mut(key) else {
         composer.revision = 0;
         return Ok(Draft {
             composer,
+            updated_at: 0,
+            promoted_session: None,
             history: Vec::new(),
             ..draft.clone()
         });
@@ -323,35 +474,46 @@ fn forget_entry(
     if stored.project != draft.project {
         return Err(Error::invalid("Draft project identity mismatch."));
     }
-    let previous = stored
-        .entries
-        .iter()
-        .position(|entry| entry.token == draft.token);
-    let revision = previous.map_or(0, |index| stored.entries[index].composer.revision);
-    if revision != base {
-        return Err(Error::invalid(
-            "Draft revision changed; the saved composition was preserved.",
-        ));
+    if stored.revision != base {
+        let current_composer = authoritative_composer(stored, &composer);
+        return Ok(Draft {
+            composer: current_composer,
+            updated_at: stored.updated_at,
+            promoted_session: stored.promoted_session,
+            history: stored.entries.clone(),
+            ..draft.clone()
+        });
     }
-    if previous.is_some() || composer.cleared {
+    if stored.shared.is_some() || !stored.entries.is_empty() || composer.cleared {
         registry.clock = registry
             .clock
             .checked_add(1)
             .ok_or_else(|| Error::Internal("Draft order exhausted".into()))?;
-        let stored = registry.projects.get_mut(key).expect("looked up above");
+        stored.revision = stored
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| Error::Internal("Draft revision exhausted".into()))?;
         stored.cleared = registry.clock;
-        if let Some(index) = previous {
-            stored.entries.remove(index);
-        }
+        stored.updated_at = super::sessions::monotonic_stamp();
+        stored.shared = None;
+        stored.entries.clear();
+        composer.cleared = true;
+        Drafts::write_signal(
+            root,
+            key,
+            DraftSignal {
+                generation: stored.generation,
+                revision: stored.revision,
+                session: stored.promoted_session,
+            },
+        );
     }
-    composer.revision = 0;
+    composer.revision = stored.revision;
     Ok(Draft {
         composer,
-        history: registry
-            .projects
-            .get(key)
-            .map(|stored| stored.entries.clone())
-            .unwrap_or_default(),
+        updated_at: stored.updated_at,
+        promoted_session: stored.promoted_session,
+        history: Vec::new(),
         ..draft.clone()
     })
 }
@@ -414,10 +576,11 @@ mod tests {
             .unwrap();
         assert_eq!(first.history.len(), 1);
         let restored = drafts.open(&project, Composer::default(), None).unwrap();
-        drafts
+        assert_eq!(restored.composer.text, "aa");
+        let cleared = drafts
             .save(
                 &restored,
-                0,
+                restored.composer.revision,
                 Composer {
                     cleared: true,
                     ..Default::default()
@@ -432,41 +595,49 @@ mod tests {
             .is_empty());
         let mut second = drafts.open(&project, Composer::default(), None).unwrap();
         assert_ne!(first.token, second.token);
+        assert_eq!(second.composer.revision, cleared.composer.revision);
         second = drafts
             .save(
                 &second,
-                0,
+                second.composer.revision,
                 Composer {
                     text: "b".into(),
                     ..Default::default()
                 },
             )
             .unwrap();
-        // The cleared composition kept no entry: "aa" and "b" are all there is.
-        assert_eq!(second.history.len(), 2);
+        assert_eq!(second.history.len(), 1);
         assert_eq!(first.composer.text, "aa");
         let before_clear = second.clone();
-        second = drafts.save(&second, 1, Composer::default()).unwrap();
+        second = drafts
+            .save(&second, second.composer.revision, Composer::default())
+            .unwrap();
         let restored = drafts.open(&project, Composer::default(), None).unwrap();
         assert!(restored.composer.text.is_empty());
-        assert_eq!(
-            restored.history.len(),
-            1,
-            "the emptied window's entry is gone"
+        assert!(
+            restored.history.is_empty(),
+            "the emptied shared composition is gone"
         );
-        // A save still based on the revision before the clear is stale.
-        assert!(drafts
+        // A stale save based on the revision before the clear returns the
+        // authoritative cleared draft without resurrecting or erroring.
+        let stale = drafts
             .save(
                 &before_clear,
-                1,
+                before_clear.composer.revision,
                 Composer {
                     text: "stale".into(),
                     ..Default::default()
-                }
+                },
             )
-            .is_err());
-        // The emptied window starts again from nothing.
-        assert_eq!(second.composer.revision, 0);
+            .unwrap();
+        assert!(stale.composer.text.is_empty());
+        assert_eq!(stale.composer.revision, second.composer.revision);
+        assert!(drafts
+            .open(&project, Composer::default(), None)
+            .unwrap()
+            .composer
+            .text
+            .is_empty());
         assert_eq!(
             db.conn()
                 .query_row("SELECT COUNT(*) FROM sessions", [], |row| row
@@ -514,10 +685,10 @@ mod tests {
         // Text kept, then emptied: the entry goes, and a new window does not
         // get the older text back.
         let older = drafts.open(&project, Composer::default(), None).unwrap();
-        drafts
+        let older = drafts
             .save(
                 &older,
-                0,
+                older.composer.revision,
                 Composer {
                     text: "older".into(),
                     ..Default::default()
@@ -527,21 +698,25 @@ mod tests {
         let newer = drafts
             .open(&project, Composer::default(), Some("newer-window".into()))
             .unwrap();
+        assert_eq!(newer.composer.text, "older");
         let newer = drafts
             .save(
                 &newer,
-                0,
+                newer.composer.revision,
                 Composer {
                     text: "newer".into(),
                     ..Default::default()
                 },
             )
             .unwrap();
-        assert_eq!(stored(&drafts), 2);
-        drafts.save(&newer, 1, Composer::default()).unwrap();
-        assert_eq!(stored(&drafts), 1, "the emptied entry is gone");
+        assert_eq!(newer.composer.revision, older.composer.revision + 1);
+        let after_clear = drafts
+            .save(&newer, newer.composer.revision, Composer::default())
+            .unwrap();
+        assert_eq!(stored(&drafts), 0, "the emptied entry is gone");
         let fresh = drafts.open(&project, Composer::default(), None).unwrap();
         assert!(fresh.composer.text.is_empty(), "the older text came back");
+        assert_eq!(fresh.composer.revision, after_clear.composer.revision);
 
         // A chosen model alone is data, and is kept.
         let chosen = drafts
@@ -550,14 +725,14 @@ mod tests {
         drafts
             .save(
                 &chosen,
-                0,
+                chosen.composer.revision,
                 Composer {
                     preference_changed: true,
                     ..Default::default()
                 },
             )
             .unwrap();
-        assert_eq!(stored(&drafts), 2);
+        assert_eq!(stored(&drafts), 1);
         // Written after the clear, it is the newest composition and is
         // restored.
         let fresh = drafts.open(&project, Composer::default(), None).unwrap();
@@ -622,5 +797,155 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0]["token"], "words");
         assert_eq!(stored["projects"][&key]["cleared"], 7);
+    }
+
+    #[test]
+    fn peers_share_workspace_draft_realtime_via_signal_and_isolate_other_projects() {
+        let db = super::super::Db::memory().unwrap();
+        let drafts = Drafts::new(db.jsonl.root());
+        let p1 = db.jsonl.root().join("project-one");
+        let p2 = db.jsonl.root().join("project-two");
+        std::fs::create_dir_all(&p1).unwrap();
+        std::fs::create_dir_all(&p2).unwrap();
+
+        let a = drafts.open(&p1, Composer::default(), None).unwrap();
+        let b = drafts.open(&p1, Composer::default(), None).unwrap();
+        let other = drafts.open(&p2, Composer::default(), None).unwrap();
+        assert_eq!(a.composer.revision, 0);
+        assert_eq!(b.composer.revision, 0);
+
+        // Terminal A types -> signal revision increments for p1 only.
+        let a = drafts
+            .save(
+                &a,
+                0,
+                Composer {
+                    text: "hello from A".into(),
+                    cursor: 12,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(a.composer.revision, 1);
+        let sig1 = drafts.read_signal(&p1).unwrap();
+        assert_eq!(
+            sig1,
+            DraftSignal {
+                generation: 0,
+                revision: 1,
+                session: None
+            }
+        );
+        assert_eq!(drafts.read_signal(&p2).unwrap().revision, 0);
+
+        // Terminal B fetches via open() and sees A's composition immediately.
+        let b_synced = drafts
+            .open(&p1, Composer::default(), Some(b.token.clone()))
+            .unwrap();
+        assert_eq!(b_synced.composer.text, "hello from A");
+        assert_eq!(b_synced.composer.revision, 1);
+
+        // If B had an older base=0 concurrent save, it does not clobber A or error;
+        // it receives the authoritative draft at revision 1.
+        let b_race = drafts
+            .save(
+                &b,
+                0,
+                Composer {
+                    text: "stale B".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(b_race.composer.text, "hello from A");
+        assert_eq!(b_race.composer.revision, 1);
+        assert!(drafts
+            .open(&p2, Composer::default(), Some(other.token))
+            .unwrap()
+            .composer
+            .text
+            .is_empty());
+
+        // Legacy 8-byte .gen files remain readable via read_signal.
+        let p3 = db.jsonl.root().join("project-legacy-gen");
+        std::fs::create_dir_all(&p3).unwrap();
+        let canon3 = crate::platform::canonical(&p3).unwrap();
+        let key3 = crate::project::project_key(&canon3);
+        let gen3 = Drafts::signal_path(db.jsonl.root(), &key3);
+        std::fs::create_dir_all(gen3.parent().unwrap()).unwrap();
+        std::fs::write(&gen3, 7u64.to_le_bytes()).unwrap();
+        assert_eq!(
+            drafts.read_signal(&p3).unwrap(),
+            DraftSignal {
+                generation: 7,
+                revision: 0,
+                session: None
+            }
+        );
+    }
+
+    #[test]
+    fn clearing_shared_draft_updates_signal_revision_and_preserves_promoted_session() {
+        let db = super::super::Db::memory().unwrap();
+        let drafts = Drafts::new(db.jsonl.root());
+        let project = db.jsonl.root().join("project-clear-signal");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let opened = drafts.open(&project, Composer::default(), None).unwrap();
+        let saved = drafts
+            .save(
+                &opened,
+                0,
+                Composer {
+                    text: "first prompt".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let committed = db.promote(&saved, Vec::new()).unwrap();
+        assert_eq!(
+            drafts.read_signal(&project).unwrap(),
+            DraftSignal {
+                generation: 1,
+                revision: 0,
+                session: Some(committed.meta.id),
+            }
+        );
+
+        let peer_a = drafts.open(&project, Composer::default(), None).unwrap();
+        let peer_b = drafts.open(&project, Composer::default(), None).unwrap();
+        let peer_a = drafts
+            .save(
+                &peer_a,
+                0,
+                Composer {
+                    text: "draft v2".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(peer_a.composer.revision, 1);
+
+        let cleared = drafts
+            .save(&peer_a, peer_a.composer.revision, Composer::default())
+            .unwrap();
+        assert_eq!(cleared.composer.revision, 2);
+        assert!(cleared.composer.cleared);
+        assert_eq!(
+            drafts.read_signal(&project).unwrap(),
+            DraftSignal {
+                generation: 1,
+                revision: 2,
+                session: Some(committed.meta.id),
+            }
+        );
+
+        let synced_b = drafts
+            .open(&project, Composer::default(), Some(peer_b.token))
+            .unwrap();
+        assert!(synced_b.composer.text.is_empty());
+        assert!(synced_b.composer.cleared);
+        assert_eq!(synced_b.composer.revision, 2);
+        assert_eq!(synced_b.promoted_session, Some(committed.meta.id));
     }
 }

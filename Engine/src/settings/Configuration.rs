@@ -150,6 +150,7 @@ Field { key:"ui.mouse", default:"true", kind:Bool, help:"Mouse reporting; Shift-
 Field { key:"ui.sidebar", default:"true", kind:Bool, help:"Conversation side panel default visibility." },
 Field { key:"ui.scroll_lines", default:"2", kind:Count(1,30), help:"Rows one mouse-wheel notch moves the transcript; with Ctrl or Alt held, three times as far." },
 Field { key:"ui.scroll_smooth", default:"true", kind:Bool, help:"Glide to where the wheel pointed instead of jumping there." },
+Field { key:"ui.auto_scroll", default:"true", kind:Bool, help:"Automatically follow new output when at the bottom of the transcript or live panels." },
 Field { key:"ui.frame_interval", default:"\"16ms\"", kind:Duration, help:"UI refresh interval." },
 Field { key:"ui.status_lifetime", default:"\"8s\"", kind:Duration, help:"Unopposed transient status lifetime." },
 Field { key:"ui.status_replace_lifetime", default:"\"3s\"", kind:Duration, help:"Visible status interval before another waiting message or retry can take the footer." },
@@ -2711,6 +2712,24 @@ mod tests {
         let toml_out =
             Configuration::edit(&home, Some("sub_agent.models"), Some(empty), false, None).unwrap();
         assert!(!toml_out.contains("[sub_agent]"), "{toml_out}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn ui_auto_scroll_defaults_true_is_editable_and_immediate() {
+        let cfg = Configuration::default();
+        assert!(cfg.flag("ui.auto_scroll"));
+        assert!(!is_fixed("ui.auto_scroll"));
+        assert_eq!(timing("ui.auto_scroll"), Timing::Immediate);
+
+        let home = std::env::temp_dir().join(format!("rune-cfg-autoscroll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let parsed = Configuration::parse_value("ui.auto_scroll", "false").unwrap();
+        assert_eq!(parsed, json!(false));
+        Configuration::edit(&home, Some("ui.auto_scroll"), Some(parsed), false, None).unwrap();
+        let loaded = Configuration::load(&home).unwrap();
+        assert!(!loaded.flag("ui.auto_scroll"));
         let _ = std::fs::remove_dir_all(&home);
     }
 }

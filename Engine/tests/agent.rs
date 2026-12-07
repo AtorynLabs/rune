@@ -17480,3 +17480,602 @@ fn lifecycle_events_are_recorded_in_session_logs() {
         "missing turn cancelled in logs: {logs:?}"
     );
 }
+
+#[test]
+fn steer_during_retry_then_switch_model_delivers_steer_before_next_tool() {
+    use std::io::{BufRead, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (body_tx, body_rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        for attempt in 0..4 {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((key, value)) = line.split_once(':') {
+                    if key.eq_ignore_ascii_case("expect")
+                        && value.trim().eq_ignore_ascii_case("100-continue")
+                    {
+                        socket.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+                    }
+                    if key.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+            }
+            let mut bytes = vec![0; length];
+            if length > 0 {
+                reader.read_exact(&mut bytes).unwrap();
+            } else {
+                loop {
+                    let mut size = String::new();
+                    reader.read_line(&mut size).unwrap();
+                    let size = usize::from_str_radix(size.trim(), 16).unwrap();
+                    if size == 0 {
+                        break;
+                    }
+                    let start = bytes.len();
+                    bytes.resize(start + size, 0);
+                    reader.read_exact(&mut bytes[start..]).unwrap();
+                    let mut crlf = [0; 2];
+                    reader.read_exact(&mut crlf).unwrap();
+                }
+            }
+            body_tx
+                .send(serde_json::from_slice::<Value>(&bytes).unwrap())
+                .unwrap();
+            let (status, content_type, payload) = match attempt {
+                0 => (
+                    "200 OK",
+                    "text/event-stream",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"http-plan-1\",\"type\":\"function\",\"function\":{\"name\":\"track_tasks\",\"arguments\":\"{\\\"action\\\":\\\"track\\\",\\\"tasks\\\":[]}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+                ),
+                1 => (
+                    "429 Too Many Requests",
+                    "application/json",
+                    "{\"error\":{\"message\":\"rate limited X\"}}",
+                ),
+                2 => (
+                    "200 OK",
+                    "text/event-stream",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"http-find-after-steer\",\"type\":\"function\",\"function\":{\"name\":\"find_files\",\"arguments\":\"{\\\"action\\\":\\\"list files after steer\\\",\\\"pattern\\\":\\\"*.rs\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+                ),
+                _ => (
+                    "200 OK",
+                    "text/event-stream",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"model Y finished with steer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                ),
+            };
+            write!(
+                socket,
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            )
+            .unwrap();
+        }
+    });
+
+    let base = temp("http-retry-steer-switch");
+    let project = base.join("project");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let data = base.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("rune.toml"),
+        "[retry]\ninitial_delay = \"2s\"\nmax_delay = \"5s\"\nmax_attempts = 3\n\n[sanitizer]\nenabled = false\n",
+    )
+    .unwrap();
+    let mut provider = runeengine::settings::providers::preset("openrouter")
+        .unwrap()
+        .build("");
+    provider.secret = None;
+    provider.base_url = format!("http://{address}");
+    provider.models = vec![
+        runeengine::settings::providers::ModelInfo::named("X", false),
+        runeengine::settings::providers::ModelInfo::named("Y", false),
+    ];
+    for model in &mut provider.models {
+        model.fetched_at = Some(runeengine::store::now_ms());
+        model.source_url = Some(provider.base_url.clone());
+    }
+    let name = provider.name.clone();
+    configure_providers(&data, json!({ "list": [provider] }));
+    let db_path = base.join("rune.db");
+    let shared = Arc::new(std::sync::Mutex::new(
+        runeengine::settings::Settings::load(&data, &db_path).unwrap(),
+    ));
+    let live = Arc::new(runeengine::provider::live::Live::new(shared.clone()));
+    let cfg = Config {
+        db_path: db_path.clone(),
+        data_dir: data,
+        provider: live,
+        settings: shared,
+        read_only: false,
+    };
+    let (mut engine, events) = Engine::start(cfg).unwrap();
+    let session = engine.open(project.to_str().unwrap()).unwrap().id();
+    let mut h = Harness {
+        engine,
+        events,
+        project,
+        session,
+        db_path,
+        _cleanup: Cleanup(base.clone()),
+    };
+
+    h.engine.handle(Command::SettingsSelect {
+        id: 1,
+        session,
+        provider: name.clone(),
+        model: "X".into(),
+        custom: true,
+    });
+    wait_for_ack(&h.events, 1);
+
+    h.engine.handle(Command::Prompt {
+        id: 2,
+        session,
+        text: "run tools first".into(),
+        attach: vec![],
+    });
+
+    let req0 = body_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(req0["model"], "X");
+    let req1 = body_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(req1["model"], "X");
+
+    loop {
+        if matches!(
+            h.events
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap(),
+            Event::Retrying { .. }
+        ) {
+            break;
+        }
+    }
+
+    // Steer arrives during retry backoff on Model X, followed by switching to Model Y.
+    h.engine.handle(Command::PromptSteer {
+        id: 3,
+        session,
+        text: "steer before model Y runs next tool".into(),
+        attach: vec![],
+        branch: None,
+    });
+    h.engine.handle(Command::SettingsSelect {
+        id: 4,
+        session,
+        provider: name,
+        model: "Y".into(),
+        custom: true,
+    });
+
+    let req2 = body_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(req2["model"], "Y", "rebuilt request must switch to model Y");
+    let req2_messages = req2["messages"].to_string();
+    assert!(
+        req2_messages.contains("steer before model Y runs next tool"),
+        "model Y MUST receive the queued steer before executing its next tool: {req2_messages}"
+    );
+
+    let req3 = body_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(req3["model"], "Y");
+
+    let mut saw_find_tool = false;
+    loop {
+        match h
+            .events
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+        {
+            Event::ToolResult { id, ok, .. } if id == "http-find-after-steer" => {
+                assert!(ok);
+                saw_find_tool = true;
+            }
+            Event::Done { stop, .. } => {
+                assert_eq!(stop, StopReason::End);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_find_tool, "model Y's tool ran after receiving steer");
+    server.join().unwrap();
+}
+
+#[test]
+fn steer_during_retry_same_model_preserves_backoff_and_attempt_budget() {
+    use std::io::{BufRead, Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let stop_server = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop_server);
+    let (body_tx, body_rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut socket, _)) => {
+                    socket.set_nonblocking(false).unwrap();
+                    socket
+                        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                        .unwrap();
+                    let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
+                    let mut length = 0;
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some((key, value)) = line.split_once(':') {
+                            if key.eq_ignore_ascii_case("expect")
+                                && value.trim().eq_ignore_ascii_case("100-continue")
+                            {
+                                socket.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+                            }
+                            if key.eq_ignore_ascii_case("content-length") {
+                                length = value.trim().parse::<usize>().unwrap();
+                            }
+                        }
+                    }
+                    let mut bytes = vec![0; length];
+                    if length > 0 {
+                        reader.read_exact(&mut bytes).unwrap();
+                    } else {
+                        loop {
+                            let mut size = String::new();
+                            reader.read_line(&mut size).unwrap();
+                            let size = usize::from_str_radix(size.trim(), 16).unwrap();
+                            if size == 0 {
+                                break;
+                            }
+                            let start = bytes.len();
+                            bytes.resize(start + size, 0);
+                            reader.read_exact(&mut bytes[start..]).unwrap();
+                            let mut crlf = [0; 2];
+                            reader.read_exact(&mut crlf).unwrap();
+                        }
+                    }
+                    let body_text = String::from_utf8_lossy(&bytes);
+                    if body_text.contains("<title_generator_instructions>") {
+                        // Turn 1's background title job shares this provider.
+                        // Answer it successfully (the same set_title SSE the
+                        // other mock servers here use) WITHOUT recording it, so
+                        // `recorded` counts only the main turn's attempts.
+                        let payload = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"set_title\",\"arguments\":\"{\\\"title\\\":\\\"Steer Retry Test\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
+                        write!(
+                            socket,
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                            payload.len()
+                        )
+                        .unwrap();
+                        continue;
+                    }
+                    body_tx
+                        .send((
+                            std::time::Instant::now(),
+                            serde_json::from_slice::<Value>(&bytes).unwrap(),
+                        ))
+                        .unwrap();
+                    let payload = "{\"error\":{\"message\":\"upstream busy\"}}";
+                    write!(
+                        socket,
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    )
+                    .unwrap();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let base = temp("http-retry-steer-same-model");
+    let project = base.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let data = base.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("rune.toml"),
+        "[retry]\ninitial_delay = \"600ms\"\nmax_delay = \"2s\"\nmax_attempts = 2\nattempts_per_key = 10\n\n[sanitizer]\nenabled = false\n",
+    )
+    .unwrap();
+    let mut provider = runeengine::settings::providers::preset("openrouter")
+        .unwrap()
+        .build("");
+    provider.secret = None;
+    provider.base_url = format!("http://{address}");
+    let mut model = runeengine::settings::providers::ModelInfo::named("X", false);
+    model.fetched_at = Some(runeengine::store::now_ms());
+    model.source_url = Some(provider.base_url.clone());
+    provider.models = vec![model];
+    let name = provider.name.clone();
+    configure_providers(&data, json!({ "list": [provider] }));
+    let db_path = base.join("rune.db");
+    let shared = Arc::new(std::sync::Mutex::new(
+        runeengine::settings::Settings::load(&data, &db_path).unwrap(),
+    ));
+    let live = Arc::new(runeengine::provider::live::Live::new(shared.clone()));
+    let cfg = Config {
+        db_path: db_path.clone(),
+        data_dir: data,
+        provider: live,
+        settings: shared,
+        read_only: false,
+    };
+    let (mut engine, events) = Engine::start(cfg).unwrap();
+    let session = engine.open(project.to_str().unwrap()).unwrap().id();
+    let mut h = Harness {
+        engine,
+        events,
+        project,
+        session,
+        db_path,
+        _cleanup: Cleanup(base.clone()),
+    };
+
+    h.engine.handle(Command::SettingsSelect {
+        id: 10,
+        session,
+        provider: name,
+        model: "X".into(),
+        custom: true,
+    });
+    wait_for_ack(&h.events, 10);
+
+    h.engine.handle(Command::Prompt {
+        id: 11,
+        session,
+        text: "initial question".into(),
+        attach: vec![],
+    });
+
+    let mut retrying_seen = Vec::new();
+    let mut sent_steer = false;
+    loop {
+        match h
+            .events
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+        {
+            Event::Retrying {
+                total, of, wait_ms, ..
+            } => {
+                retrying_seen.push((total, of, wait_ms));
+                if !sent_steer {
+                    sent_steer = true;
+                    h.engine.handle(Command::PromptSteer {
+                        id: 12,
+                        session,
+                        text: "steer on same model during backoff".into(),
+                        attach: vec![],
+                        branch: None,
+                    });
+                }
+            }
+            Event::Done { stop, .. } => {
+                assert_eq!(stop, StopReason::Failed);
+                break;
+            }
+            _ => {}
+        }
+    }
+    stop_server.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+
+    let recorded: Vec<_> = body_rx.try_iter().collect();
+    assert_eq!(
+        recorded.len(),
+        3,
+        "global attempt cap (1 initial + 2 retries = 3) must NOT reset on steer: got {}",
+        recorded.len()
+    );
+    assert!(
+        recorded[1].0.duration_since(recorded[0].0) >= std::time::Duration::from_millis(450),
+        "steer must not bypass the 600ms backoff to spam upstream: {:?}",
+        recorded[1].0.duration_since(recorded[0].0)
+    );
+    assert!(
+        recorded[1].1["messages"]
+            .to_string()
+            .contains("steer on same model during backoff"),
+        "retry attempt #2 must carry the queued steer in rebuilt request: {}",
+        recorded[1].1["messages"]
+    );
+    assert!(
+        retrying_seen
+            .iter()
+            .any(|(total, of, wait_ms)| *total == 2 && *of == 2 && *wait_ms >= 900),
+        "retry #2 must advance to second backoff step (1200ms), not reset to attempt 1: {retrying_seen:?}"
+    );
+}
+
+#[test]
+fn parallel_compact_runs_while_terminal_use_is_busy_and_commits_at_step_boundary() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    struct SlowTermCompactProvider {
+        main_calls: AtomicUsize,
+        compact_at: Mutex<Option<Instant>>,
+        compact_tx: std::sync::mpsc::Sender<()>,
+        requests: Mutex<Vec<Request>>,
+    }
+    impl Provider for SlowTermCompactProvider {
+        fn name(&self) -> &str {
+            "parallel-compact-agent"
+        }
+        fn stream(
+            &self,
+            req: &Request,
+            sink: &mut dyn FnMut(Chunk) -> Flow,
+        ) -> runeengine::Result<()> {
+            self.requests.lock().unwrap().push(req.clone());
+            if req.control.role == Some("compact") {
+                *self.compact_at.lock().unwrap() = Some(Instant::now());
+                let _ = self.compact_tx.send(());
+                sink(Chunk::Text(
+                    "## User requests\n- Compacted in parallel with terminal_use.".into(),
+                ));
+                return Ok(());
+            }
+            let n = self.main_calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                sink(Chunk::ToolCall {
+                    id: "term-parallel".into(),
+                    name: "terminal_use".into(),
+                    args: json!({
+                        "action": "sleep for 500ms",
+                        "command": "sleep 0.5 && echo parallel-shell-ok"
+                    }),
+                });
+            } else {
+                sink(Chunk::Text("completed after parallel compaction".into()));
+            }
+            Ok(())
+        }
+    }
+
+    let (compact_tx, compact_rx) = std::sync::mpsc::channel();
+    let provider = Arc::new(SlowTermCompactProvider {
+        main_calls: AtomicUsize::new(0),
+        compact_at: Mutex::new(None),
+        compact_tx,
+        requests: Mutex::new(Vec::new()),
+    });
+    let mut h = harness_with_config_and(
+        "parallel-compact-terminal",
+        "[sanitizer]\nenabled = false\n",
+        provider.clone(),
+    );
+
+    // Seed an earlier completed turn so `cut_point` has an immutable older turn.
+    {
+        let db = runeengine::store::Db::open(&h.db_path, Duration::from_secs(5)).unwrap();
+        db.append_message(
+            h.session,
+            runeengine::store::sessions::NewMessage::plain(
+                1,
+                runeengine::store::sessions::Role::User,
+                "earlier completed request",
+            ),
+        )
+        .unwrap();
+        db.append_message(
+            h.session,
+            runeengine::store::sessions::NewMessage::plain(
+                1,
+                runeengine::store::sessions::Role::Assistant,
+                "earlier completed answer",
+            ),
+        )
+        .unwrap();
+    }
+
+    h.engine.handle(Command::Prompt {
+        id: 1,
+        session: h.session,
+        text: "run slow command".into(),
+        attach: vec![],
+    });
+
+    let mut triggered = false;
+    let mut tool_finished_at = None;
+    let mut compacted = false;
+    loop {
+        match h.events.recv_timeout(Duration::from_secs(30)).unwrap() {
+            Event::PermissionRequest { req, .. } => {
+                h.engine.handle(Command::PermissionReply {
+                    id: 2,
+                    req,
+                    decision: Decision::AllowOnce,
+                });
+            }
+            Event::ToolShell { .. } if !triggered => {
+                triggered = true;
+                h.engine.handle(Command::SessionCompact {
+                    id: 3,
+                    session: h.session,
+                });
+                compact_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("compact LLM call must run in parallel while terminal_use is busy");
+            }
+            Event::ToolResult { ok, content, .. } => {
+                assert!(ok, "{content}");
+                assert!(content.contains("parallel-shell-ok"), "{content}");
+                tool_finished_at = Some(Instant::now());
+            }
+            Event::Compacted { summary, .. } => {
+                assert!(summary.contains("Compacted in parallel with terminal_use"));
+                compacted = true;
+            }
+            Event::Done { stop, .. } => {
+                assert_eq!(stop, StopReason::End);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    assert!(triggered && compacted);
+    let compact_at = provider
+        .compact_at
+        .lock()
+        .unwrap()
+        .expect("compact LLM call happened");
+    let tool_at = tool_finished_at.expect("terminal_use result arrived");
+    assert!(
+        compact_at < tool_at,
+        "LLM compaction must execute in parallel BEFORE terminal_use completes"
+    );
+
+    let db = runeengine::store::Db::open(&h.db_path, Duration::from_secs(5)).unwrap();
+    let rec = db
+        .compaction(h.session)
+        .unwrap()
+        .expect("CompactionRecord committed");
+    assert!(rec
+        .summary
+        .contains("Compacted in parallel with terminal_use"));
+
+    let reqs = provider.requests.lock().unwrap();
+    let final_req = reqs
+        .iter()
+        .rev()
+        .find(|r| r.control.role.is_none())
+        .unwrap();
+    assert!(final_req.messages.iter().any(|m| m
+        .content
+        .contains("Compacted in parallel with terminal_use")));
+    assert!(final_req
+        .messages
+        .iter()
+        .any(|m| m.content.contains("parallel-shell-ok")));
+}

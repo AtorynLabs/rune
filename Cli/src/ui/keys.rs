@@ -19,7 +19,7 @@ use runeengine::Command;
 
 #[cfg(test)]
 use super::ansi;
-use super::blocks::{Block, ToolState};
+use super::blocks::{Block, Tool, ToolState};
 use super::input::Key;
 use super::{panels, settings, App, Awaiting, Panel};
 use crate::driver::Driver;
@@ -2139,43 +2139,10 @@ impl App {
         if !matches!(key, Key::Mouse(_)) {
             self.cancel_selection();
         }
-        // Another window promoting this draft is rare; asking the registry on
-        // every key was a synchronous engine call on the UI thread (audit T4).
-        let check_due = self
-            .composition
-            .generation_checked
-            .is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(250));
-        if let Some(mut draft) = self
-            .composition
-            .draft
-            .as_ref()
-            .filter(|_| self.session.is_none() && !self.composition.promote_pending && check_due)
-            .cloned()
-        {
-            self.composition.generation_checked = Some(std::time::Instant::now());
-            if let Ok(generation) = d
-                .local(Command::DraftCheck {
-                    id: 0,
-                    draft: Box::new(draft.clone()),
-                })
-                .and_then(|data| {
-                    data["generation"]
-                        .as_u64()
-                        .ok_or_else(|| "Draft generation was not returned".into())
-                })
-            {
-                if generation != draft.generation {
-                    draft.generation = generation;
-                    draft.composer.text.clear();
-                    draft.composer.attachments.clear();
-                    draft.composer.cursor = 0;
-                    draft.composer.revision = 0;
-                    draft.history.clear();
-                    self.composition.flight = None;
-                    self.take_draft(draft, None);
-                }
-            }
-        }
+        // Lightweight shared-draft poll (250–350ms): follow a promotion into
+        // its session or pull a peer's edit without ever clearing what is
+        // being typed here (Poin 6).
+        self.poll_draft_signal(d);
         // Anything but a second Ctrl-C disarms the quit.
         if !matches!(key, Key::Ctrl('c')) {
             self.quit_armed = false;
@@ -2209,43 +2176,91 @@ impl App {
             return;
         }
 
-        if let Some(picker) = self.session_picker.as_mut() {
-            picker.on_key(
-                key,
-                self.preferences.height.max(8) as u16,
-                super::term::cols() as u16,
-            );
-            if let Some((session, title)) = picker.pending_rename.take() {
-                d.ask(|id| Command::SessionRename { id, session, title });
+        // Global shortcuts resolve once, before the session picker and the
+        // Settings hierarchy intercept the key, so Ctrl+F / Ctrl+R / Ctrl+O /
+        // Ctrl+T / Ctrl+D / Ctrl+L / Ctrl+Down / Alt+T run from both screens
+        // (Poin 1). `cycle_mode` (Tab by default) stays navigation on those
+        // surfaces and the palette's Tab completion owns it in the composer.
+        let cfg = super::runtime_configuration().snapshot();
+        let global = super::shortcuts::resolve_global(&key, &cfg);
+        let navigation_global = global == Some("cycle_mode");
+
+        // A visible Settings hierarchy owns every key while it captures a
+        // chord or while Tab moves between its sections; every other key —
+        // text editing and the search field included — belongs to it too.
+        // Non-navigation global chords run on top of it instead of being eaten.
+        if self.panel == Panel::Settings && !matches!(key, Key::Ctrl('c')) {
+            let settings_owns = self.preferences.shortcut_capture.is_some()
+                || matches!(key, Key::Tab | Key::ShiftTab)
+                || global.is_none()
+                || navigation_global;
+            if settings_owns {
+                if key == Key::Esc {
+                    self.stop_armed = false;
+                    self.stop_armed_at = None;
+                }
+                if let Key::Mouse(m) = key {
+                    self.on_mouse(m, d);
+                } else {
+                    settings::key(self, &key, d);
+                }
+                return;
             }
-            if picker.done {
-                self.pending_session_switch = picker
-                    .selected_id
-                    .map(|id| (id, picker.selected_branch.take()));
-                self.session_picker = None;
-                self.resync = true;
-            }
-            return;
         }
 
-        // A visible Settings hierarchy owns all keys except global Ctrl-C:
-        // close its editor/page or toggle closed before background actions run.
-        if self.panel == Panel::Settings && !matches!(key, Key::Ctrl('c')) {
-            if key == Key::Esc {
-                self.stop_armed = false;
-                self.stop_armed_at = None;
+        // The session picker keeps Tab/Shift+Tab, its rename and search
+        // editing, and every non-global key; the global chords run through the
+        // shared handler below with the picker still open behind them.
+        if self.session_picker.is_some() {
+            let picker_owns =
+                matches!(key, Key::Tab | Key::ShiftTab) || global.is_none() || navigation_global;
+            if picker_owns {
+                let picker = self
+                    .session_picker
+                    .as_mut()
+                    .expect("session picker checked above");
+                picker.on_key(
+                    key,
+                    self.preferences.height.max(8) as u16,
+                    super::term::cols() as u16,
+                );
+                if let Some((session, title)) = picker.pending_rename.take() {
+                    d.ask(|id| Command::SessionRename { id, session, title });
+                }
+                if let Some((session, branch, label)) = picker.pending_branch_rename.take() {
+                    d.ask(|id| Command::SessionBranchRename {
+                        id,
+                        session,
+                        branch,
+                        label,
+                    });
+                }
+                if picker.done {
+                    self.pending_session_switch = picker
+                        .selected_id
+                        .map(|id| (id, picker.selected_branch.take()));
+                    self.session_picker = None;
+                    self.resync = true;
+                    if let Some(id) = self.pending_session_switch.as_ref().map(|(id, _)| *id) {
+                        // Draw the transition frame now, so the switch the event
+                        // loop is about to run has a loading frame to show
+                        // alongside it (Poin 4).
+                        self.begin_transition(
+                            format!("Loading session #{id}…"),
+                            std::time::Duration::from_millis(80),
+                        );
+                    }
+                }
+                return;
             }
-            if let Key::Mouse(m) = key {
-                self.on_mouse(m, d);
-            } else {
-                settings::key(self, &key, d);
-            }
-            return;
         }
 
         // Global shortcuts are available from any screen, including modals and prompts.
-        let cfg = super::runtime_configuration().snapshot();
-        match super::shortcuts::resolve_global(&key, &cfg) {
+        match global {
+            Some("cycle_thinking") => {
+                self.cycle_thinking(d);
+                return;
+            }
             Some("open_settings") => {
                 if self.panel == Panel::Settings {
                     settings::flush_deferred(self, d, true);
@@ -2553,7 +2568,9 @@ impl App {
                     // included. A plan that fits (no overflow at all) still
                     // leaves the wheel to the transcript below.
                     let max = self.plan_max_scroll();
-                    self.plan_scroll_by(up, 3 * multiplier, max);
+                    let step =
+                        (super::runtime_configuration().number("ui.scroll_lines") as usize).max(1);
+                    self.plan_scroll_by(up, step.saturating_mul(multiplier), max);
                 } else if self.questions.as_ref().is_some_and(|q| q.overflows())
                     && self.wheel_over_the_card(m.row)
                 {
@@ -2879,17 +2896,13 @@ impl App {
             // transcript *does* draw, `… 4 tasks cut. Click to open all`, saying
             // "click" and answering nothing: a control that names a gesture and
             // then ignores it is worse than no control at all.
+            // `spawn_sub_agent` is one global fold row now (`Hit::Block` on
+            // its bottom line): a click toggles it and clears the per-worker
+            // overrides, so the block is either wholly open or wholly closed
+            // (Poin 2).
             Some(Block::Tool(tool)) if tool.state.finished() || (tool.name != "patch_file") => {
-                if tool.name == "spawn_sub_agent" {
-                    if tool.open || !tool.open_items.is_empty() {
-                        tool.open = false;
-                        tool.open_items.clear();
-                    } else {
-                        tool.open = true;
-                    }
-                } else {
-                    tool.open = !tool.open;
-                }
+                tool.open = !tool.open;
+                tool.open_items.clear();
             }
             _ => {}
         }
@@ -2923,8 +2936,14 @@ impl App {
                 Block::Thinking { open, .. } => *open = any_closed,
                 // Only steps that can be opened take part: a step still
                 // streaming has nothing folded to reveal, and forcing it open
-                // would show a half-written diff.
-                Block::Tool(tool) if tool.state.finished() => tool.open = any_closed,
+                // would show a half-written diff. Folding everything closes
+                // the per-worker overrides too (Poin 2).
+                Block::Tool(tool) if tool.state.finished() => {
+                    tool.open = any_closed;
+                    if !any_closed {
+                        tool.open_items.clear();
+                    }
+                }
                 _ => {}
             }
         }
@@ -3010,7 +3029,21 @@ impl App {
             let now = Instant::now();
             for tool in self.blocks.iter_mut().filter_map(Block::tool_mut) {
                 if !tool.state.finished() {
+                    let was_queued = tool.state == ToolState::Queued;
                     tool.state = ToolState::Stopped;
+                    if was_queued {
+                        // A queued step never ran: say so, matching what the
+                        // replay reconstructs for a cancelled `!` command
+                        // (Poin 3).
+                        if tool.summary.is_empty() {
+                            tool.summary = "cancelled before running".into();
+                        }
+                        if tool.is_manual_shell() {
+                            let detail = tool.detail.get_or_insert_with(|| serde_json::json!({}));
+                            detail["manual_shell"] = serde_json::json!(true);
+                            detail["status"] = serde_json::json!("cancelled");
+                        }
+                    }
                     if tool.ended.is_none() {
                         tool.ended = Some(now);
                     }
@@ -3832,7 +3865,36 @@ impl App {
         if manual_shell && self.working() {
             self.note("Queued manual command — runs after current step.");
         }
-        if !manual_shell {
+        if manual_shell {
+            // A `!` command typed while a turn runs is queued as its own step
+            // (Poin 3): `TurnStart` adopts this very block in place and
+            // `ToolCall` settles it — no `Block::User`, no duplicate box.
+            if self.working() {
+                let user_idx = self.blocks.len();
+                let shell_program = runeengine::tools::terminal::shell(
+                    &super::runtime_configuration().text("terminal.shell"),
+                );
+                let shell = runeengine::shell::ShellInfo::new(&shell_program);
+                self.blocks
+                    .push(Block::of(Tool::queued_manual(&text, Some(shell))));
+                self.transcript_dirty = true;
+                let steer = super::QueuedSteer {
+                    text: text.clone(),
+                    manual_shell: true,
+                    remote: false,
+                    pending_id: None,
+                };
+                match &mut self.queued_prompt {
+                    Some(queued) => queued.steers.push(steer),
+                    None => {
+                        self.queued_prompt = Some(super::QueuedPrompt {
+                            steers: vec![steer],
+                            first_user_block: user_idx,
+                        })
+                    }
+                }
+            }
+        } else {
             let user_idx = self.blocks.len();
             self.blocks.push(Block::user_timed(
                 text.clone(),
@@ -3846,6 +3908,7 @@ impl App {
             // about the session being busy.
             let steer = super::QueuedSteer {
                 text: text.clone(),
+                manual_shell: false,
                 remote: false,
                 pending_id: None,
             };
@@ -3948,6 +4011,9 @@ impl App {
                     },
                 };
                 self.show_panel(Panel::Capabilities);
+                // The read goes to the engine: the spinner is on from
+                // millisecond zero (Poin 4).
+                self.begin_panel_loading("Loading capabilities…");
                 self.request(d, Awaiting::Capabilities, |id| Command::CapabilityManage {
                     id,
                     session,
@@ -4304,7 +4370,10 @@ impl App {
                     return;
                 };
                 self.note(if self.busy {
-                    "Compaction queued: waiting for current API call to complete…"
+                    // The engine starts it alongside the running step when it
+                    // can, and otherwise completes it at the step boundary —
+                    // say both, so the line matches either answer (Poin 13).
+                    "Compaction requested: it runs in parallel with the current step, or completes at its boundary…"
                 } else {
                     "Compacting session history…"
                 });

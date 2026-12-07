@@ -1041,6 +1041,8 @@ pub enum Kind {
     /// A service setup: save it (after its check).
     Connect,
     Sidebar,
+    UiScrollLines,
+    UiBool(&'static str),
     ReloadClassifier,
     Theme(theme::ThemeMode),
     Shortcut(String),
@@ -3370,6 +3372,68 @@ fn runtime_rows(app: &App) -> Vec<Row> {
     out
 }
 
+fn ui_scroll_lines_value(app: &App) -> u64 {
+    if let Some(item) = app
+        .preferences
+        .deferred_config
+        .iter()
+        .find(|d| d.key == "ui.scroll_lines")
+    {
+        if let Some(n) = item.value.as_u64() {
+            return n.clamp(1, 30);
+        }
+    }
+    if let Some(n) = app.settings["configuration"]["ui"]["scroll_lines"].as_u64() {
+        return n.clamp(1, 30);
+    }
+    super::runtime_configuration()
+        .number("ui.scroll_lines")
+        .clamp(1, 30)
+}
+
+fn ui_bool_value(app: &App, key: &str) -> bool {
+    if let Some(item) = app
+        .preferences
+        .deferred_config
+        .iter()
+        .find(|d| d.key == key)
+    {
+        if let Some(b) = item.value.as_bool() {
+            return b;
+        }
+    }
+    if key == "ui.mouse" {
+        return app.mouse;
+    }
+    if let Some(sub) = key.strip_prefix("ui.") {
+        if let Some(b) = app.settings["configuration"]["ui"][sub].as_bool() {
+            return b;
+        }
+    }
+    super::runtime_configuration().flag(key)
+}
+
+fn set_ui_config_optimistic(app: &mut App, key: &str, value: Value) {
+    if let Some(sub) = key.strip_prefix("ui.") {
+        if !app.settings["configuration"].is_object() {
+            app.settings["configuration"] = serde_json::json!({});
+        }
+        if !app.settings["configuration"]["ui"].is_object() {
+            app.settings["configuration"]["ui"] = serde_json::json!({});
+        }
+        app.settings["configuration"]["ui"][sub] = value.clone();
+    }
+    if key == "ui.mouse" {
+        if let Some(enabled) = value.as_bool() {
+            if app.mouse != enabled {
+                app.mouse = enabled;
+                app.mouse_dirty = true;
+            }
+        }
+    }
+    schedule_config(app, key, value);
+}
+
 fn screen_rows(app: &App) -> Vec<Row> {
     if app.preferences.location.page == Page::Themes {
         return [
@@ -3442,6 +3506,47 @@ fn screen_rows(app: &App) -> Vec<Row> {
             .help("Restore all shortcuts to Rune defaults and remove [shortcuts] overrides from rune.toml."),
         );
     }
+    let scroll_lines = ui_scroll_lines_value(app);
+    let scroll_smooth = ui_bool_value(app, "ui.scroll_smooth");
+    let auto_scroll = ui_bool_value(app, "ui.auto_scroll");
+    let mouse = ui_bool_value(app, "ui.mouse");
+    out.push(Row::new(Kind::Fact, "SCROLLING & POINTER", String::new()));
+    out.push(
+        Row::new(
+            Kind::UiScrollLines,
+            "Wheel scroll lines",
+            format!("‹ {scroll_lines} ›"),
+        )
+        .note("←→ adjusts (1–30) · Enter steps")
+        .help("Rows one wheel notch scrolls the transcript and readers (ui.scroll_lines, 1–30)."),
+    );
+    out.push(
+        Row::new(
+            Kind::UiBool("ui.scroll_smooth"),
+            "Smooth wheel glide",
+            on_off(scroll_smooth),
+        )
+        .note("←→ or Enter toggles")
+        .help("Glide smoothly to where the wheel pointed instead of jumping per notch (ui.scroll_smooth)."),
+    );
+    out.push(
+        Row::new(
+            Kind::UiBool("ui.auto_scroll"),
+            "Auto-follow tail",
+            on_off(auto_scroll),
+        )
+        .note("←→ or Enter toggles")
+        .help("Automatically follow new output when at the bottom of the transcript or live panels (ui.auto_scroll)."),
+    );
+    out.push(
+        Row::new(
+            Kind::UiBool("ui.mouse"),
+            "Pointer reporting",
+            on_off(mouse),
+        )
+        .note("←→ or Enter toggles")
+        .help("Enable in-app clicks, wheel scrolling, and drag-to-copy (ui.mouse). Off leaves pointer selection to the terminal."),
+    );
     out
 }
 
@@ -5138,6 +5243,8 @@ fn draw_row(row: &Row, selected: bool, width: usize, split_override: Option<usiz
                 | Field::ModelCustomReasoningNew { .. }
                 | Field::ModelModalities { .. }
         ) | Kind::Sidebar
+            | Kind::UiScrollLines
+            | Kind::UiBool(_)
     ) && width >= 54
     {
         let base_split = if width >= 100 {
@@ -5486,6 +5593,12 @@ pub fn hint(app: &App) -> String {
             .is_some_and(|r| r.kind == Kind::Navigate(Page::Themes))
     {
         "←→ switch theme · Enter palette · ↑↓ navigate · Esc back".into()
+    } else if app.preferences.location.page == Page::Appearance
+        && rows(app)
+            .get(app.preferences.location.row)
+            .is_some_and(|r| matches!(r.kind, Kind::UiScrollLines | Kind::UiBool(_)))
+    {
+        "←→ adjust/toggle · Enter step/toggle · ↑↓ navigate · Esc back".into()
     } else if app.preferences.location.page == Page::Overview {
         "↑↓←→ choose · Enter open · Tab sections · Esc back".into()
     } else if rows(app)
@@ -5580,30 +5693,28 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
             mouse.kind,
             super::input::Click::WheelUp | super::input::Click::WheelDown
         ) {
-            let mult = app.effective_wheel_multiplier(mouse.modifiers);
-            if mult > 1 {
-                let saved_fast = app.fast_scroll;
-                app.fast_scroll = false;
-                let mut plain = *mouse;
-                plain.modifiers = super::input::Modifiers::default();
-                for _ in 0..mult {
-                    self::key(app, &Key::Mouse(plain), d);
-                }
-                app.fast_scroll = saved_fast;
+            if app.preferences.editor.is_some() || app.preferences.tabs {
                 return true;
             }
+            let scroll_lines =
+                (super::runtime_configuration().number("ui.scroll_lines") as usize).max(1);
+            let mult = app.effective_wheel_multiplier(mouse.modifiers);
+            let steps = scroll_lines.saturating_mul(mult);
+            let dir_key = if mouse.kind == super::input::Click::WheelUp {
+                Key::Up
+            } else {
+                Key::Down
+            };
+            for _ in 0..steps {
+                key_inner(app, &dir_key, false, d);
+            }
+            return true;
         }
     }
-    let wheel = match key {
-        Key::Mouse(m) if m.kind == super::input::Click::WheelUp => Some(Key::Up),
-        Key::Mouse(m) if m.kind == super::input::Click::WheelDown => Some(Key::Down),
-        _ => None,
-    };
-    if wheel.is_some() && (app.preferences.editor.is_some() || app.preferences.tabs) {
-        return true;
-    }
-    let keyboard = wheel.is_none();
-    let key = wheel.as_ref().unwrap_or(key);
+    key_inner(app, key, true, d)
+}
+
+fn key_inner(app: &mut App, key: &Key, keyboard: bool, d: &mut Driver) -> bool {
     if matches!(key, Key::Esc | Key::Ctrl('c') | Key::Ctrl('g')) {
         app.preferences.pending = None;
         if !app.preferences.back() {
@@ -5984,7 +6095,7 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
         match key {
             Key::Tab | Key::ShiftTab => app.preferences.tabs = true,
             Key::Up => {
-                if focus == ModelFocus::Search {
+                if keyboard && focus == ModelFocus::Search {
                     app.preferences.tabs = true;
                 } else {
                     move_row(app, -1);
@@ -5998,6 +6109,7 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
                     move_row(app, 1);
                 }
             }
+            Key::Alt('f' | 'F') => app.preferences.location.focus = ModelFocus::Search,
             Key::PageUp | Key::PageDown => {
                 app.preferences.location.focus = ModelFocus::List;
                 let step = (app.preferences.height / 2).max(4) as isize;
@@ -6145,7 +6257,7 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
                     open(app, row, d);
                 }
             }
-            Key::Ctrl('f') => app.preferences.location.focus = ModelFocus::Search,
+            Key::Alt('f' | 'F') => app.preferences.location.focus = ModelFocus::Search,
             Key::Char('t' | 'T') if focus == ModelFocus::List => {
                 let to_test =
                     rows(app)
@@ -6265,6 +6377,41 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
             let next = *key == Key::Right;
             app.set_sidebar_optimistic(next);
             schedule_config(app, "ui.sidebar", Value::Bool(next));
+        }
+        Key::Left | Key::Right
+            if rows(app)
+                .get(app.preferences.location.row)
+                .is_some_and(|r| matches!(r.kind, Kind::UiScrollLines)) =>
+        {
+            let curr = ui_scroll_lines_value(app);
+            let next = if *key == Key::Right {
+                (curr + 1).min(30)
+            } else {
+                curr.saturating_sub(1).max(1)
+            };
+            set_ui_config_optimistic(app, "ui.scroll_lines", serde_json::json!(next));
+            notice(
+                app,
+                &format!("Wheel scroll lines: {next} (pending save…)"),
+                Tone::Good,
+            );
+        }
+        Key::Left | Key::Right
+            if rows(app)
+                .get(app.preferences.location.row)
+                .is_some_and(|r| matches!(r.kind, Kind::UiBool(_))) =>
+        {
+            if let Some(row) = rows(app).get(app.preferences.location.row) {
+                if let Kind::UiBool(cfg_key) = row.kind {
+                    let next = *key == Key::Right;
+                    set_ui_config_optimistic(app, cfg_key, Value::Bool(next));
+                    notice(
+                        app,
+                        &format!("{}: {} (pending save…)", row.label, on_off(next)),
+                        Tone::Good,
+                    );
+                }
+            }
         }
         Key::Left | Key::Right
             if rows(app)
@@ -6836,6 +6983,27 @@ pub fn open(app: &mut App, row: &Row, d: &mut Driver) {
             notice(
                 app,
                 &format!("Conversation side panel {} (saved).", on_off(app.sidebar)),
+                Tone::Good,
+            );
+        }
+        Kind::UiScrollLines => {
+            let curr = ui_scroll_lines_value(app);
+            let next = if curr >= 30 { 1 } else { curr + 1 };
+            set_ui_config_optimistic(app, "ui.scroll_lines", serde_json::json!(next));
+            flush_deferred(app, d, true);
+            notice(
+                app,
+                &format!("Wheel scroll lines: {next} (saved)."),
+                Tone::Good,
+            );
+        }
+        Kind::UiBool(cfg_key) => {
+            let next = !ui_bool_value(app, cfg_key);
+            set_ui_config_optimistic(app, cfg_key, Value::Bool(next));
+            flush_deferred(app, d, true);
+            notice(
+                app,
+                &format!("{} {} (saved).", row.label, on_off(next)),
                 Tone::Good,
             );
         }
@@ -8867,6 +9035,9 @@ pub(crate) fn flush_deferred(app: &mut App, d: &mut Driver, force: bool) -> bool
                     None,
                 )
             });
+            if saved.is_ok() {
+                let _ = super::runtime_configuration().reload_if_changed();
+            }
             if saved.is_err() && item.key == "ui.theme" {
                 app.note("Could not save the theme. Check configuration access and try again.");
             } else if item.key == "ui.theme" && app.panel == Panel::Settings {
@@ -11043,7 +11214,7 @@ mod tests {
         app.on_key(Key::Down, &mut d);
         app.on_key(Key::Down, &mut d);
         let selected = app.preferences.location.row;
-        app.on_key(Key::Ctrl('f'), &mut d);
+        app.on_key(Key::Alt('f'), &mut d);
         app.on_key(Key::Left, &mut d);
         assert_eq!(app.preferences.location.row, selected);
         assert_eq!(app.preferences.location.cursor, 0);
@@ -13338,5 +13509,144 @@ mod tests {
         assert!(matches!(reopened.field, Field::ModelCustomReasoning { .. }));
         assert!(reopened.choices.contains(&"extreme".to_string()));
         assert!(reopened.choices.contains(&"+ Add new...".to_string()));
+    }
+
+    #[test]
+    fn alt_f_focuses_search_on_models_and_sub_agent_models() {
+        let mut d = super::super::test_driver("alt-f-search");
+        let mut app = app();
+
+        app.preferences.navigate(Page::Models);
+        app.preferences.location.focus = ModelFocus::List;
+        assert!(key(&mut app, &Key::Alt('f'), &mut d));
+        assert_eq!(app.preferences.location.focus, ModelFocus::Search);
+
+        app.preferences.navigate(Page::SubAgentModels);
+        app.preferences.location.focus = ModelFocus::List;
+        assert!(key(&mut app, &Key::Alt('f'), &mut d));
+        assert_eq!(app.preferences.location.focus, ModelFocus::Search);
+
+        // WheelUp when focused on SubAgentModels search must not trap focus in tabs.
+        key(
+            &mut app,
+            &Key::Mouse(super::super::input::Mouse {
+                kind: super::super::input::Click::WheelUp,
+                row: 8,
+                col: 10,
+                modifiers: super::super::input::Modifiers::NONE,
+            }),
+            &mut d,
+        );
+        assert!(!app.preferences.tabs);
+        d.engine.shutdown();
+    }
+
+    #[test]
+    fn appearance_exposes_interactive_scroll_and_pointer_controls() {
+        let mut d = super::super::test_driver("appearance-scroll-controls");
+        let mut app = app();
+        app.preferences.navigate(Page::Appearance);
+        let rs = rows(&app);
+
+        let lines_idx = rs
+            .iter()
+            .position(|r| matches!(r.kind, Kind::UiScrollLines))
+            .expect("Wheel scroll lines row");
+        let smooth_idx = rs
+            .iter()
+            .position(|r| matches!(r.kind, Kind::UiBool("ui.scroll_smooth")))
+            .expect("Smooth wheel glide row");
+        let auto_idx = rs
+            .iter()
+            .position(|r| matches!(r.kind, Kind::UiBool("ui.auto_scroll")))
+            .expect("Auto-follow tail row");
+        let mouse_idx = rs
+            .iter()
+            .position(|r| matches!(r.kind, Kind::UiBool("ui.mouse")))
+            .expect("Pointer reporting row");
+
+        // Adjust ui.scroll_lines via Right / Left / Enter
+        let initial_lines = ui_scroll_lines_value(&app);
+        app.preferences.location.row = lines_idx;
+        key(&mut app, &Key::Right, &mut d);
+        assert_eq!(ui_scroll_lines_value(&app), (initial_lines + 1).min(30));
+        key(&mut app, &Key::Left, &mut d);
+        assert_eq!(ui_scroll_lines_value(&app), initial_lines);
+        key(&mut app, &Key::Enter, &mut d);
+        assert_eq!(
+            ui_scroll_lines_value(&app),
+            if initial_lines >= 30 {
+                1
+            } else {
+                initial_lines + 1
+            }
+        );
+
+        // Toggle ui.scroll_smooth
+        app.preferences.location.row = smooth_idx;
+        key(&mut app, &Key::Left, &mut d);
+        assert!(!ui_bool_value(&app, "ui.scroll_smooth"));
+        key(&mut app, &Key::Right, &mut d);
+        assert!(ui_bool_value(&app, "ui.scroll_smooth"));
+        key(&mut app, &Key::Enter, &mut d);
+        assert!(!ui_bool_value(&app, "ui.scroll_smooth"));
+
+        // Toggle ui.auto_scroll
+        app.preferences.location.row = auto_idx;
+        key(&mut app, &Key::Left, &mut d);
+        assert!(!ui_bool_value(&app, "ui.auto_scroll"));
+        key(&mut app, &Key::Enter, &mut d);
+        assert!(ui_bool_value(&app, "ui.auto_scroll"));
+
+        // Toggle ui.mouse and verify app.mouse + app.mouse_dirty mirror
+        app.preferences.location.row = mouse_idx;
+        app.mouse_dirty = false;
+        key(&mut app, &Key::Left, &mut d);
+        assert!(!app.mouse);
+        assert!(app.mouse_dirty);
+        assert!(!ui_bool_value(&app, "ui.mouse"));
+        key(&mut app, &Key::Enter, &mut d);
+        assert!(app.mouse);
+        assert!(ui_bool_value(&app, "ui.mouse"));
+
+        d.engine.shutdown();
+    }
+
+    #[test]
+    fn settings_wheel_steps_by_ui_scroll_lines() {
+        let mut d = super::super::test_driver("settings-wheel-scroll-lines");
+        let mut app = app();
+        app.preferences.navigate(Page::Tools);
+        settle(&mut app);
+
+        let rs = rows(&app);
+        let nav_positions: Vec<usize> = rs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| r.navigable().then_some(i))
+            .collect();
+        let expected_step =
+            (super::super::runtime_configuration().number("ui.scroll_lines") as usize).max(1);
+        assert!(nav_positions.len() > expected_step + 2);
+        let start_pos = nav_positions
+            .iter()
+            .position(|&idx| idx == app.preferences.location.row)
+            .unwrap();
+
+        key(
+            &mut app,
+            &Key::Mouse(super::super::input::Mouse {
+                kind: super::super::input::Click::WheelDown,
+                row: 10,
+                col: 10,
+                modifiers: super::super::input::Modifiers::NONE,
+            }),
+            &mut d,
+        );
+        assert_eq!(
+            app.preferences.location.row,
+            nav_positions[(start_pos + expected_step).min(nav_positions.len() - 1)]
+        );
+        d.engine.shutdown();
     }
 }

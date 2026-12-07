@@ -521,6 +521,57 @@ impl Db {
         Ok(())
     }
 
+    /// Read the global last-used `ModelSettings` JSON and its monotonic stamp, if set.
+    pub fn get_global_settings(&self) -> Result<Option<(String, i64)>> {
+        let exists: bool = self.conn().query_row(
+            "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'global_settings'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Ok(None);
+        }
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT value, updated_at FROM global_settings WHERE key = 'last_model_settings'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Read the global last-used `ModelSettings` JSON, if any.
+    pub fn get_global_settings_json(&self) -> Result<Option<String>> {
+        Ok(self.get_global_settings()?.map(|(json, _)| json))
+    }
+
+    /// Read the monotonic stamp of the global last-used `ModelSettings`, or 0.
+    pub fn get_global_settings_updated_at(&self) -> Result<i64> {
+        Ok(self.get_global_settings()?.map_or(0, |(_, ts)| ts))
+    }
+
+    /// Persist the global last-used `ModelSettings` JSON across sessions, drafts, and projects.
+    pub fn set_global_settings_json(&self, json: &str) -> Result<()> {
+        let ts = monotonic_stamp();
+        super::while_busy(|| {
+            self.conn().execute_batch(
+                "CREATE TABLE IF NOT EXISTS global_settings (
+                    key         TEXT PRIMARY KEY,
+                    value       TEXT NOT NULL,
+                    updated_at  INTEGER NOT NULL
+                );",
+            )?;
+            self.conn().execute(
+                "INSERT INTO global_settings (key, value, updated_at)
+                 VALUES ('last_model_settings', ?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![json, ts],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Return the stored settings JSON of recent sessions, ordered newest first.
     pub fn recent_settings_json(&self, limit: usize) -> Result<Vec<String>> {
         let mut stmt = self.conn().prepare(
@@ -982,6 +1033,22 @@ pub(crate) fn action_of(args: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Strictly increasing stamp within this process so same-millisecond updates
+/// between SQLite `global_settings` and `drafts.json` preserve exact recency order.
+pub(crate) fn monotonic_stamp() -> i64 {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static LAST: AtomicI64 = AtomicI64::new(0);
+    let now = now_ms();
+    let mut prev = LAST.load(Ordering::Relaxed);
+    loop {
+        let next = now.max(prev.saturating_add(1));
+        match LAST.compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(observed) => prev = observed,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RewindTurnPreview {
     pub turn: i64,
@@ -1000,6 +1067,20 @@ pub struct RewindPreview {
 impl Db {
     pub fn list_branches(&self, session: i64) -> Result<Vec<super::jsonl::BranchInfo>> {
         self.jsonl.list_branches(session)
+    }
+
+    pub fn rename_branch(&self, session: i64, branch_id: &str, label: &str) -> Result<()> {
+        self.jsonl.rename_branch(session, branch_id, label)?;
+        let ts = now_ms();
+        self.conn().execute(
+            "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
+            params![session, ts],
+        )?;
+        if let Some(mut meta) = self.jsonl.read_meta(session)? {
+            meta.updated_at = ts;
+            self.jsonl.write_meta(&meta)?;
+        }
+        Ok(())
     }
 
     fn sync_meta_from_db(&self, session: i64) -> Result<()> {

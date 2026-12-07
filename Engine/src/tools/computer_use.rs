@@ -79,6 +79,43 @@ fn is_browser_op(op: &str) -> bool {
     )
 }
 
+fn is_read_only_op(op: &str) -> bool {
+    matches!(
+        op,
+        "status"
+            | "list_apps"
+            | "list_windows"
+            | "list_chrome_profiles"
+            | "inspect_tree"
+            | "browser_tabs"
+            | "browser_snapshot"
+            | "browser_screenshot"
+            | "screenshot"
+    )
+}
+
+fn call_is_read_only(args: &Value) -> bool {
+    let Some(raw) = args.get("operation").and_then(Value::as_str) else {
+        return false;
+    };
+    let op = raw.trim().to_ascii_lowercase();
+    if is_read_only_op(&op) {
+        return true;
+    }
+    if op == "batch" {
+        if let Some(actions) = args.get("actions").and_then(Value::as_array) {
+            return !actions.is_empty()
+                && actions.iter().all(|step| {
+                    step.get("operation")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .is_some_and(|s| is_read_only_op(&s))
+                });
+        }
+    }
+    false
+}
+
 fn preview_text(text: &str, max: usize) -> String {
     let flat = text.replace(['\n', '\r', '\t'], " ");
     let count = flat.chars().count();
@@ -105,13 +142,27 @@ impl Tool for ComputerUse {
         true
     }
 
+    fn mutates_call(&self, args: &Value) -> bool {
+        !call_is_read_only(args)
+    }
+
+    fn external(&self, _args: &Value) -> bool {
+        true
+    }
+
     fn unconfinable(&self, _: &Value) -> Option<String> {
         Some("Desktop GUI automation reaches applications outside the project workspace.".into())
     }
 
     fn risk(&self, _: &Value) -> Risk {
-        Risk::AskEvery {
-            why: "Desktop GUI and browser automation interacts with live windows outside the workspace".into(),
+        Risk::Normal
+    }
+
+    fn grant_key(&self, args: &Value) -> String {
+        if call_is_read_only(args) {
+            "computer_use:read".into()
+        } else {
+            "computer_use:action".into()
         }
     }
 
@@ -240,6 +291,7 @@ impl Tool for ComputerUse {
                                 "wait_ms": {"type": "integer", "minimum": 0, "maximum": 60000},
                                 "url": {"type": "string"},
                                 "tab_id": {"type": "string"},
+                                "chrome_profile": {"type": "string"},
                                 "browser_do": {"type": "string"},
                                 "element_index": {"type": "integer", "minimum": 1},
                                 "selector": {"type": "string"}
@@ -257,7 +309,7 @@ impl Tool for ComputerUse {
                     },
                     "chrome_profile": {
                         "type": "string",
-                        "description": "User browser profile dir/name/email to attach, or `rune-<name>` for persistent isolated profile."
+                        "description": "Browser profile dir/name/email (or `rune-<name>`) for `launch_chrome` and routing `browser_*` operations separately."
                     },
                     "guest": {
                         "type": "boolean",
@@ -572,13 +624,27 @@ impl ComputerUse {
         }
         let fallback_handle = field_opt_str(args, "window_handle");
         let fallback_tab = field_opt_str(args, "tab_id");
+        let fallback_profile = field_opt_str(args, "chrome_profile");
         let mut steps: Vec<(String, Value)> = Vec::with_capacity(actions.len());
         let mut running_handle: Option<String> = fallback_handle
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from);
+        let mut running_profile: Option<String> = fallback_profile
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let mut running_tab: Option<String> = fallback_tab
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
         for action in actions {
-            let step = batch_step_args(action, running_handle.as_deref(), fallback_tab)?;
+            let step = batch_step_args(
+                action,
+                running_handle.as_deref(),
+                running_tab.as_deref(),
+                running_profile.as_deref(),
+            )?;
             if let Some(h) = step
                 .get("window_handle")
                 .and_then(Value::as_str)
@@ -586,6 +652,22 @@ impl ComputerUse {
                 .filter(|s| !s.is_empty())
             {
                 running_handle = Some(h.to_string());
+            }
+            if let Some(p) = step
+                .get("chrome_profile")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                running_profile = Some(p.to_string());
+            }
+            if let Some(t) = step
+                .get("tab_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                running_tab = Some(t.to_string());
             }
             let op = step["operation"].as_str().unwrap_or_default().to_string();
             steps.push((op, step));
@@ -690,6 +772,12 @@ impl ComputerUse {
                 if let Some(ref h) = handle {
                     synth_args["window_handle"] = json!(h);
                 }
+                if let Some(ref p) = running_profile {
+                    synth_args["chrome_profile"] = json!(p);
+                }
+                if let Some(ref t) = running_tab {
+                    synth_args["tab_id"] = json!(t);
+                }
                 outcome = self.attach_after(ctx, outcome, synth_op, &synth_args)?;
             }
         }
@@ -709,7 +797,8 @@ impl ComputerUse {
                 None => None,
             };
             let tab_id = field_opt_str(args, "tab_id");
-            self.capture_browser(ctx, port, tab_id)?
+            let chrome_profile = field_opt_str(args, "chrome_profile");
+            self.capture_browser(ctx, port, tab_id, chrome_profile)?
         } else {
             let handle = outcome
                 .detail
@@ -737,12 +826,13 @@ impl ComputerUse {
         ctx: &mut ToolCtx<'_>,
         port: Option<u16>,
         tab_id: Option<&str>,
+        chrome_profile: Option<&str>,
     ) -> Result<Outcome> {
         let dir = ctx.results.join("computer_use");
         std::fs::create_dir_all(&dir)?;
         let filename = format!("shot_{}.png", crate::store::now_ms());
         let path = dir.join(&filename);
-        let capture = cu::browser_screenshot(port, tab_id, &path)?;
+        let capture = cu::cdp::browser_screenshot_for_profile(port, tab_id, chrome_profile, &path)?;
         self.format_capture_outcome("browser_screenshot", filename, path, capture)
     }
 
@@ -816,6 +906,9 @@ impl ComputerUse {
             None => None,
         };
         let tab_id = field_opt_str(args, "tab_id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let chrome_profile = field_opt_str(args, "chrome_profile")
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
@@ -1340,12 +1433,13 @@ impl ComputerUse {
                 ))
             }
             "browser_tabs" => {
-                let mut tabs = cu::browser_tabs(cdp_port)?;
+                let mut tabs = cu::cdp::browser_tabs_for_profile(cdp_port, chrome_profile)?;
                 for t in &mut tabs {
                     t.title = clamp_chars(&t.title, 140);
                     t.url = clamp_chars(&t.url, 260);
                 }
-                let active_port = cdp_port.or_else(cu::active_cdp_port);
+                let active_port =
+                    cdp_port.or_else(|| cu::cdp::active_cdp_port_for_profile(chrome_profile));
                 let mut lines = Vec::with_capacity(tabs.len() + 1);
                 lines.push(format!(
                     "Open browser tabs on CDP port {:?} ({}):",
@@ -1357,6 +1451,7 @@ impl ComputerUse {
                 }
                 let payload = json!({
                     "cdp_port": active_port,
+                    "chrome_profile": chrome_profile,
                     "tabs": tabs,
                 });
                 Ok(self.bounded_outcome(
@@ -1369,7 +1464,8 @@ impl ComputerUse {
             }
             "browser_navigate" => {
                 let url = field_str(args, "url")?;
-                let report = cu::browser_navigate(cdp_port, tab_id, url)?;
+                let report =
+                    cu::cdp::browser_navigate_for_profile(cdp_port, tab_id, chrome_profile, url)?;
                 let payload = serde_json::to_value(&report)?;
                 Ok(self.bounded_outcome(
                     cfg,
@@ -1380,7 +1476,7 @@ impl ComputerUse {
                 ))
             }
             "browser_snapshot" => {
-                let snap = cu::browser_snapshot(cdp_port, tab_id)?;
+                let snap = cu::cdp::browser_snapshot_for_profile(cdp_port, tab_id, chrome_profile)?;
                 let mut lines = Vec::with_capacity(snap.elements.len() + 6);
                 lines.push(format!(
                     "Page: \"{}\" ({}) | tab `{}` | viewport {}x{} | scroll ({},{})/{}",
@@ -1464,9 +1560,10 @@ impl ComputerUse {
                     .get("scroll_delta")
                     .and_then(Value::as_i64)
                     .map(|d| d as i32);
-                let report = cu::browser_action(
+                let report = cu::cdp::browser_action_for_profile(
                     cdp_port,
                     tab_id,
+                    chrome_profile,
                     sub,
                     element_index,
                     selector,
@@ -1505,7 +1602,7 @@ impl ComputerUse {
                 };
                 Ok(self.bounded_outcome(cfg, ctx, concise, report.summary, payload))
             }
-            "browser_screenshot" => self.capture_browser(ctx, cdp_port, tab_id),
+            "browser_screenshot" => self.capture_browser(ctx, cdp_port, tab_id, chrome_profile),
             other => Err(Error::invalid(format!(
                 "unknown computer_use operation `{other}`"
             ))),
@@ -1535,6 +1632,7 @@ fn batch_step_args(
     action: &Value,
     fallback_handle: Option<&str>,
     fallback_tab: Option<&str>,
+    fallback_profile: Option<&str>,
 ) -> Result<Value> {
     let object = action.as_object().ok_or_else(|| {
         Error::invalid("each `actions` entry must be an object with an `operation`")
@@ -1577,6 +1675,17 @@ fn batch_step_args(
     if inherited_tab {
         if let Some(tab) = fallback_tab.map(str::trim).filter(|s| !s.is_empty()) {
             step.insert("tab_id".into(), json!(tab));
+        }
+    }
+    let inherited_profile = step
+        .get("chrome_profile")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none();
+    if inherited_profile {
+        if let Some(prof) = fallback_profile.map(str::trim).filter(|s| !s.is_empty()) {
+            step.insert("chrome_profile".into(), json!(prof));
         }
     }
     step.insert("operation".into(), json!(raw));
@@ -1816,23 +1925,91 @@ mod tests {
             &json!({"operation": " Click ", "x": 4, "y": 5}),
             Some("0x400001"),
             Some("tab-9"),
+            Some("rune-acct-a"),
         )
         .unwrap();
         assert_eq!(step["operation"], json!("click"));
         assert_eq!(step["window_handle"], json!("0x400001"));
         assert_eq!(step["tab_id"], json!("tab-9"));
+        assert_eq!(step["chrome_profile"], json!("rune-acct-a"));
 
         let own = batch_step_args(
-            &json!({"operation": "type_text", "text": "hi", "window_handle": "own"}),
+            &json!({"operation": "type_text", "text": "hi", "window_handle": "own", "chrome_profile": "rune-acct-b"}),
             Some("0x400001"),
             None,
+            Some("rune-acct-a"),
         )
         .unwrap();
         assert_eq!(own["window_handle"], json!("own"));
+        assert_eq!(own["chrome_profile"], json!("rune-acct-b"));
 
-        assert!(batch_step_args(&json!({"operation": "launch_app"}), None, None).is_err());
-        assert!(batch_step_args(&json!({"x": 1}), None, None).is_err());
-        assert!(batch_step_args(&json!("click"), None, None).is_err());
+        assert!(batch_step_args(&json!({"operation": "launch_app"}), None, None, None).is_err());
+        assert!(batch_step_args(&json!({"x": 1}), None, None, None).is_err());
+        assert!(batch_step_args(&json!("click"), None, None, None).is_err());
+    }
+
+    #[test]
+    fn permission_metadata_distinguishes_read_only_and_mutating_calls() {
+        let tool = tool();
+        assert!(
+            tool.mutates(),
+            "trait mutates stays true for read_only registry exclusion"
+        );
+        for op in [
+            "status",
+            "list_apps",
+            "list_windows",
+            "list_chrome_profiles",
+            "inspect_tree",
+            "browser_tabs",
+            "browser_snapshot",
+            "browser_screenshot",
+            "screenshot",
+        ] {
+            let args = json!({"action": "read", "operation": op});
+            assert!(!tool.mutates_call(&args), "{op} must be read-only");
+            assert!(tool.external(&args), "{op} must be external");
+            assert_eq!(tool.risk(&args), Risk::Normal);
+            assert_eq!(tool.grant_key(&args), "computer_use:read");
+        }
+        for op in [
+            "click",
+            "double_click",
+            "right_click",
+            "middle_click",
+            "drag",
+            "move",
+            "scroll",
+            "type_text",
+            "key_press",
+            "wait",
+            "launch_app",
+            "launch_chrome",
+            "focus_window",
+            "browser_navigate",
+            "browser_action",
+        ] {
+            let args = json!({"action": "act", "operation": op});
+            assert!(tool.mutates_call(&args), "{op} must mutate");
+            assert!(tool.external(&args), "{op} must be external");
+            assert_eq!(tool.risk(&args), Risk::Normal);
+            assert_eq!(tool.grant_key(&args), "computer_use:action");
+        }
+        let ro_batch = json!({
+            "action": "ro batch",
+            "operation": "batch",
+            "actions": [{"operation": "browser_snapshot"}, {"operation": "browser_screenshot"}]
+        });
+        assert!(!tool.mutates_call(&ro_batch));
+        assert_eq!(tool.grant_key(&ro_batch), "computer_use:read");
+
+        let mixed_batch = json!({
+            "action": "mixed batch",
+            "operation": "batch",
+            "actions": [{"operation": "browser_snapshot"}, {"operation": "click"}]
+        });
+        assert!(tool.mutates_call(&mixed_batch));
+        assert_eq!(tool.grant_key(&mixed_batch), "computer_use:action");
     }
 
     #[test]

@@ -488,7 +488,10 @@ fn a_palette_never_takes_wheel_or_clicks_from_the_sidebar_beside_it() {
     let before = a.plan_scroll;
     a.on_key(wheel(true, row, col, true), &mut d);
     assert_eq!(a.palette_row, 0);
-    assert_eq!(a.plan_scroll, before.saturating_sub(9));
+    // One notch is `ui.scroll_lines` rows; Ctrl triples it (the production
+    // step at the wheel handler, mirrored here so the two cannot drift).
+    let step = (super::runtime_configuration().number("ui.scroll_lines") as usize).max(1);
+    assert_eq!(a.plan_scroll, before.saturating_sub(step.saturating_mul(3)));
     for kind in [Click::Press, Click::Release] {
         a.on_key(
             Key::Mouse(Mouse {
@@ -580,7 +583,9 @@ fn sidebar_and_modified_chat_wheels_ignore_the_presence_of_a_question() {
         a.plan_scroll = a.plan_max;
         let at = a.plan_scroll;
         a.on_key(wheel(true, 4, first + 1, false), &mut d);
-        assert_eq!(a.plan_scroll, at.saturating_sub(3));
+        // One notch is `ui.scroll_lines` rows in the plan as in the chat.
+        let step = (super::runtime_configuration().number("ui.scroll_lines") as usize).max(1);
+        assert_eq!(a.plan_scroll, at.saturating_sub(step));
         assert_eq!(a.scroll, 0);
         a.drawn_rows = 500;
         a.on_key(wheel(true, 4, 5, true), &mut d);

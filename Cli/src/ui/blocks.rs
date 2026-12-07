@@ -28,6 +28,8 @@ use serde_json::Value;
 pub enum ToolState {
     /// The model is still writing the arguments.
     Writing,
+    /// Queued locally (e.g. a manual shell command waiting for the active step).
+    Queued,
     /// Waiting for the user to allow it.
     Asking,
     Running,
@@ -215,6 +217,30 @@ impl Tool {
         }
     }
 
+    pub fn is_manual_shell(&self) -> bool {
+        self.id.starts_with("manual-")
+            || self
+                .detail
+                .as_ref()
+                .is_some_and(|d| d["manual_shell"] == Value::Bool(true))
+    }
+
+    pub fn queued_manual(command: &str, shell: Option<runeengine::shell::ShellInfo>) -> Tool {
+        let mut tool = Tool::new(
+            "manual-queued".into(),
+            "terminal_use".into(),
+            runeengine::session::manual_shell::USER_COMMAND_ACTION.into(),
+        );
+        tool.shell = shell;
+        tool.args = Some(serde_json::json!({
+            "action": runeengine::session::manual_shell::USER_COMMAND_ACTION,
+            "command": command,
+        }));
+        tool.detail = Some(serde_json::json!({ "manual_shell": true }));
+        tool.state = ToolState::Queued;
+        tool
+    }
+
     /// Fold in a piece of streamed argument text and re-read the counters.
     ///
     /// Only the new bytes are read: decoding the whole prefix again on every
@@ -240,7 +266,7 @@ impl Tool {
         self.retarget_counters();
         self.raw.clear();
         self.scanner = ArgScanner::default();
-        if self.state == ToolState::Writing {
+        if matches!(self.state, ToolState::Writing | ToolState::Queued) {
             self.state = ToolState::Running;
         }
         self.started.get_or_insert_with(Instant::now);

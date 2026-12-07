@@ -174,7 +174,7 @@ fn hint(app: &App) -> String {
             }
         }
         Panel::Drafts => {
-            "type below to edit live · pgup/pgdn or wheel to scroll · ctrl+d or esc close".into()
+            "type below to edit live · ↑↓/pgup/pgdn or wheel to scroll · ctrl+d or esc close".into()
         }
         Panel::Tasks | Panel::Help | Panel::Capabilities | Panel::None => {
             "esc close · or just carry on typing".into()
@@ -403,6 +403,7 @@ fn sub_agents_document(app: &App, width: usize) -> super::panel_view::Document {
     let mut doc = super::panel_view::Document::reader();
     if let Some(open_id) = app.sub_agent_open.as_deref() {
         if let Some(sa) = app.sub_agents.iter().find(|a| a.id == open_id) {
+            doc.follow_tail = true;
             let mut out = title(
                 &format!("SUB-AGENT · {}", sa.name),
                 &format!("{} · {} · {}", sa.model, sa.mode, sa.status),
@@ -1140,6 +1141,8 @@ fn logs_document(app: &App, width: usize) -> super::panel_view::Document {
         return doc;
     }
     let selected = app.panel_row.min(shown.len() - 1);
+    let mut seen_keys: std::collections::HashMap<(i64, &str, &str, &str), usize> =
+        std::collections::HashMap::new();
     // cursor, time, level and source take this many columns before the text.
     const SOURCE: usize = 10;
     let indent = 2 + 1 + 1 + 8 + 2 + 5 + 2 + SOURCE + 1;
@@ -1205,11 +1208,29 @@ fn logs_document(app: &App, width: usize) -> super::panel_view::Document {
             let summary = ansi::truncate(&one_line, text_width);
             out.push(format!("{head}{TEXT}{summary}{}", ansi::RESET));
         }
-        let range = doc.append_at(
-            format!("log:{}:{}:{i}", entry.at, entry.code),
-            std::mem::take(&mut out),
-            |_| super::draw::Hit::Log(i),
-        );
+        let occ = seen_keys
+            .entry((
+                entry.at,
+                entry.source.as_str(),
+                entry.code.as_str(),
+                entry.message.as_str(),
+            ))
+            .and_modify(|c| *c += 1)
+            .or_insert(0);
+        let span_key = if *occ == 0 {
+            format!(
+                "log:{}:{}:{}:{}",
+                entry.at, entry.source, entry.code, entry.message
+            )
+        } else {
+            format!(
+                "log:{}:{}:{}:{}:{occ}",
+                entry.at, entry.source, entry.code, entry.message
+            )
+        };
+        let range = doc.append_at(span_key, std::mem::take(&mut out), |_| {
+            super::draw::Hit::Log(i)
+        });
         if title_row > 0 {
             doc.sink.copy[range.start].clear();
         }
@@ -1462,6 +1483,7 @@ fn shells_document(app: &App, width: usize) -> super::panel_view::Document {
         ));
 
         if app.shell_open.as_deref() == Some(entry.task_id.as_str()) {
+            doc.follow_tail = true;
             let max_avail = width.saturating_sub(6).max(24);
             let closed_width = max_avail.min(76);
             let cmd_clean = entry.command.replace(['\r', '\n'], " ↵ ");
@@ -1530,7 +1552,7 @@ fn shells_document(app: &App, width: usize) -> super::panel_view::Document {
         }
 
         let range = doc.append_at(
-            format!("shell:{}:{i}", entry.task_id),
+            format!("shell:{}", entry.task_id),
             std::mem::take(&mut body),
             |_| super::draw::Hit::Shell(i),
         );
@@ -1574,8 +1596,18 @@ pub fn wheel(app: &mut App, up: bool, multiplier: usize, d: &mut Driver) {
         for _ in 0..multiplier {
             key(app, if up { &Key::Up } else { &Key::Down }, d);
         }
+        if app.panel == Panel::Logs && up {
+            let shown_len = shown_logs(app).len();
+            let at = app.panel_row.min(shown_len.saturating_sub(1));
+            if at == 0 && shown_len <= 1 {
+                let rows =
+                    (super::runtime_configuration().number("ui.scroll_lines") as usize).max(1);
+                app.panel_view
+                    .scroll_by(true, rows.saturating_mul(multiplier));
+            }
+        }
     } else {
-        let rows = super::runtime_configuration().number("ui.scroll_lines") as usize;
+        let rows = (super::runtime_configuration().number("ui.scroll_lines") as usize).max(1);
         app.panel_view
             .scroll_by(up, rows.saturating_mul(multiplier));
     }
@@ -1805,9 +1837,13 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
     }
     let reader = matches!(
         app.panel,
-        Panel::Context | Panel::Help | Panel::Tasks | Panel::Capabilities | Panel::Link
+        Panel::Context
+            | Panel::Help
+            | Panel::Tasks
+            | Panel::Capabilities
+            | Panel::Link
+            | Panel::Drafts
     );
-    let page_only_reader = app.panel == Panel::Drafts;
     match key {
         Key::Enter
             if reader
@@ -1825,12 +1861,12 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
             app.panel_view.scroll_by(false, 1);
             true
         }
-        Key::PageUp if reader || page_only_reader => {
+        Key::PageUp if reader => {
             let rows = app.panel_view.page();
             app.panel_view.scroll_by(true, rows);
             true
         }
-        Key::PageDown if reader || page_only_reader => {
+        Key::PageDown if reader => {
             let rows = app.panel_view.page();
             app.panel_view.scroll_by(false, rows);
             true
@@ -2643,5 +2679,151 @@ mod tests {
         let doc = logs_document(&app, 80);
         let after = view.top(Panel::Logs, &doc, 80, 12);
         assert_eq!(after, held, "an upward reader keeps their row");
+    }
+
+    #[test]
+    fn logs_collapsed_wheel_up_stops_pulling_down_and_keeps_anchor_across_drain() {
+        use runeengine::proto::LogLevel;
+        let mut d = super::super::test_driver("logs-wheel-up-pause");
+        let mut app = configured();
+        app.panel = Panel::Logs;
+        app.logs = (0..40)
+            .map(|i| {
+                entry(
+                    i as i64 * 1000,
+                    LogLevel::Info,
+                    "usage",
+                    &format!("line {i}"),
+                )
+            })
+            .collect();
+        app.panel_row = usize::MAX;
+        let doc = document(&app, 80);
+        let first_top = app.panel_view.top(Panel::Logs, &doc, 80, 12);
+        assert_eq!(app.panel_view.scroll, 0);
+
+        // Wheel up while collapsed moves selection off the last row and pauses tail-follow,
+        // even when top still equals max.
+        wheel(&mut app, true, 1, &mut d);
+        assert_eq!(app.panel_row, 38);
+        let after_wheel_doc = document(&app, 80);
+        let held_top = app.panel_view.top(Panel::Logs, &after_wheel_doc, 80, 12);
+        assert_eq!(held_top, first_top);
+
+        // New logs arriving must not drag the viewport down.
+        app.logs
+            .push(entry(40_000, LogLevel::Info, "usage", "line 40"));
+        app.logs
+            .push(entry(41_000, LogLevel::Info, "usage", "line 41"));
+        let grown_doc = document(&app, 80);
+        let after_grow_top = app.panel_view.top(Panel::Logs, &grown_doc, 80, 12);
+        assert_eq!(
+            after_grow_top, held_top,
+            "collapsed /logs must not pull down after wheel-up"
+        );
+
+        // Draining older entries from the front must keep the same anchored row because span keys lack `{i}`.
+        app.logs.drain(..5);
+        let drained_doc = document(&app, 80);
+        let after_drain_top = app.panel_view.top(Panel::Logs, &drained_doc, 80, 12);
+        assert_eq!(
+            after_drain_top,
+            held_top.saturating_sub(10),
+            "anchor stays on the same log entry when earlier logs drain"
+        );
+        d.engine.shutdown();
+    }
+
+    #[test]
+    fn shells_and_sub_agent_detail_set_follow_tail_and_use_stable_keys() {
+        let mut app = configured();
+        app.panel = Panel::Shells;
+        app.shells_detail = vec![json!({
+            "task_id": "bg_tail",
+            "pid": 100,
+            "command": "echo hi",
+            "started_at": 1000,
+            "finished_at": null,
+            "status": "running",
+            "exit_code": null,
+            "tail": (0..30).map(|i| format!("out {i}")).collect::<Vec<_>>().join("\n"),
+            "shell": "Bash",
+            "prompt": "$"
+        })];
+        let closed = shells_document(&app, 80);
+        assert!(!closed.follow_tail);
+
+        app.shell_open = Some("bg_tail".into());
+        let open_shell = shells_document(&app, 80);
+        assert!(open_shell.follow_tail);
+        assert!(open_shell.from_top);
+
+        let dir = std::env::temp_dir().join(format!("rune-sa-doc-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let log_path = dir.join("worker.log");
+        let log_body = (0..30)
+            .map(|i| format!("worker step {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&log_path, &log_body).unwrap();
+
+        app.panel = Panel::SubAgents;
+        app.sub_agents.push(runeengine::proto::SubAgentSummary {
+            id: "sa_1".into(),
+            name: "worker".into(),
+            model: "p:m".into(),
+            mode: "read_only".into(),
+            path: None,
+            task: "check".into(),
+            status: "running".into(),
+            step: 1,
+            step_warning: None,
+            tok_in: 0,
+            tok_out: 0,
+            cache_in: 0,
+            cost_micros: None,
+            files_modified: Vec::new(),
+            started_at: 1,
+            finished_at: None,
+            error: None,
+            summary: None,
+            tasks: Vec::new(),
+            pending_permission: None,
+            log_path: log_path.display().to_string(),
+        });
+        let sa_list = sub_agents_document(&app, 80);
+        assert!(!sa_list.follow_tail);
+
+        app.sub_agent_open = Some("sa_1".into());
+        let sa_detail = sub_agents_document(&app, 80);
+        assert!(sa_detail.follow_tail);
+        assert!(sa_detail.from_top);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drafts_panel_allows_up_and_down_and_wheel_uses_scroll_lines() {
+        let mut d = super::super::test_driver("drafts-up-down");
+        let mut app = configured();
+        app.panel = Panel::Drafts;
+        app.input = (0..60)
+            .map(|i| format!("draft line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let doc = document(&app, 80);
+        assert_eq!(app.panel_view.top(Panel::Drafts, &doc, 80, 12), 0);
+        let max_scroll = app.panel_view.scroll;
+        assert!(max_scroll > 10);
+
+        assert!(key(&mut app, &Key::Down, &mut d));
+        assert_eq!(app.panel_view.scroll, max_scroll - 1);
+        assert!(key(&mut app, &Key::Up, &mut d));
+        assert_eq!(app.panel_view.scroll, max_scroll);
+
+        let lines =
+            (super::super::runtime_configuration().number("ui.scroll_lines") as usize).max(1);
+        wheel(&mut app, false, 1, &mut d);
+        assert_eq!(app.panel_view.scroll, max_scroll - lines);
+        d.engine.shutdown();
     }
 }

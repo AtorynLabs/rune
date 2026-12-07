@@ -1,7 +1,7 @@
 //! Interactive terminal session picker.
 //!
 //! Provides an open, full-width terminal interface matching Foto 1 layout:
-//! live search filter, 2-line session cards with rich metadata, Ctrl+R in-place
+//! live search filter, 2-line session cards with rich metadata, Alt+R in-place
 //! rename, and streamlined shortcut keys.
 
 use std::io::Write;
@@ -30,9 +30,15 @@ pub struct BranchItem {
 
 impl BranchItem {
     pub fn from_json(v: &serde_json::Value) -> Self {
+        let raw_label = v["label"].as_str().unwrap_or("current");
+        let label = if raw_label == "primary session" {
+            "current".to_string()
+        } else {
+            raw_label.to_string()
+        };
         Self {
             branch_id: v["branch_id"].as_str().unwrap_or("main").to_string(),
-            label: v["label"].as_str().unwrap_or("primary session").to_string(),
+            label,
             turns: v["turns"].as_i64().unwrap_or(0),
             created_at: v["created_at"].as_i64().unwrap_or(0),
             active: v["active"].as_bool().unwrap_or(false),
@@ -66,6 +72,7 @@ pub fn format_session_size(bytes: u64) -> String {
 
 impl SessionItem {
     pub fn from_json(v: &serde_json::Value) -> Self {
+        let active_branch = v["active_branch"].as_str().filter(|s| !s.is_empty());
         let mut branches: Vec<BranchItem> = v["branches"]
             .as_array()
             .into_iter()
@@ -74,13 +81,20 @@ impl SessionItem {
             .collect();
         if branches.is_empty() {
             branches.push(BranchItem {
-                branch_id: "main".into(),
-                label: "primary session".into(),
+                branch_id: active_branch.unwrap_or("main").into(),
+                label: "current".into(),
                 turns: 0,
                 created_at: v["created_at"].as_i64().unwrap_or(0),
                 active: true,
             });
+        } else if let Some(ab) = active_branch {
+            if branches.iter().any(|b| b.branch_id == ab) {
+                for b in &mut branches {
+                    b.active = b.branch_id == ab;
+                }
+            }
         }
+        branches.sort_by_key(|b| std::cmp::Reverse(b.active));
         Self {
             id: v["id"].as_i64().unwrap_or(0),
             title: v["title"].as_str().unwrap_or("(untitled)").to_string(),
@@ -92,6 +106,13 @@ impl SessionItem {
             size_bytes: v["size_bytes"].as_u64().unwrap_or(0),
             branches,
         }
+    }
+
+    pub fn active_branch_item(&self) -> Option<&BranchItem> {
+        self.branches
+            .iter()
+            .find(|b| b.active)
+            .or_else(|| self.branches.first())
     }
 }
 
@@ -121,6 +142,8 @@ pub struct SessionPicker {
     pub(super) caret: Option<(u16, u16)>,
     pub rename_session_id: Option<i64>,
     pub pending_rename: Option<(i64, String)>,
+    pub pending_branch_rename: Option<(i64, String, String)>,
+    rename_branch_target: Option<(i64, String)>,
     prev_frame: Vec<String>,
     /// Last drawn row → filtered item; never guess layout in the input path.
     hit_rows: Vec<Option<usize>>,
@@ -157,6 +180,8 @@ impl SessionPicker {
             caret: None,
             rename_session_id: None,
             pending_rename: None,
+            pending_branch_rename: None,
+            rename_branch_target: None,
             prev_frame: Vec::new(),
             hit_rows: Vec::new(),
             selection: None,
@@ -349,14 +374,23 @@ impl SessionPicker {
         } else {
             self.selection_cancelled |= self.selection.take().is_some();
         }
-        // Rename mode handling
+        // Rename mode handling (session title or branch label; Alt+R remains Redo inside editor)
         if self.renaming.is_some() {
             match key {
                 Key::Enter => {
-                    if let Some(new_title) = self.renaming.take() {
-                        let trimmed = new_title.trim().to_string();
+                    if let Some(new_text) = self.renaming.take() {
+                        let trimmed = new_text.trim().to_string();
                         if !trimmed.is_empty() {
-                            if let Some(sid) = self.rename_session_id.take() {
+                            if let Some((sid, branch_id)) = self.rename_branch_target.take() {
+                                if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
+                                    if let Some(b) =
+                                        s.branches.iter_mut().find(|b| b.branch_id == branch_id)
+                                    {
+                                        b.label = trimmed.clone();
+                                    }
+                                }
+                                self.pending_branch_rename = Some((sid, branch_id, trimmed));
+                            } else if let Some(sid) = self.rename_session_id.take() {
                                 if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
                                     s.title = trimmed.clone();
                                 }
@@ -366,10 +400,12 @@ impl SessionPicker {
                     }
                     self.renaming = None;
                     self.rename_session_id = None;
+                    self.rename_branch_target = None;
                 }
                 Key::Esc => {
                     self.renaming = None;
                     self.rename_session_id = None;
+                    self.rename_branch_target = None;
                 }
                 Key::Mouse(m) if m.kind == Click::Release => {
                     self.text_click(m.row, m.col);
@@ -401,6 +437,17 @@ impl SessionPicker {
                     self.branch_view = None;
                     self.branch_selected = 0;
                 }
+                Key::Alt('r' | 'R') => {
+                    if let Some(s) = self.sessions.iter().find(|s| s.id == sid) {
+                        if let Some(b) = s.branches.get(self.branch_selected) {
+                            self.rename_session_id = None;
+                            self.rename_branch_target = Some((s.id, b.branch_id.clone()));
+                            self.rename_cursor = b.label.len();
+                            self.rename_editor.reset();
+                            self.renaming = Some(b.label.clone());
+                        }
+                    }
+                }
                 Key::Ctrl('c') => {
                     self.selected_id = None;
                     self.selected_branch = None;
@@ -422,10 +469,17 @@ impl SessionPicker {
                     }
                 }
                 Key::Mouse(m) if matches!(m.kind, Click::WheelUp | Click::WheelDown) => {
-                    if m.kind == Click::WheelUp {
-                        self.branch_selected = self.branch_selected.saturating_sub(1);
-                    } else if branches_len > 0 {
-                        self.branch_selected = (self.branch_selected + 1).min(branches_len - 1);
+                    let mult = if self.fast_scroll || m.modifiers.ctrl || m.modifiers.alt {
+                        crate::ui::FAST_WHEEL
+                    } else {
+                        1
+                    };
+                    for _ in 0..mult {
+                        if m.kind == Click::WheelUp {
+                            self.branch_selected = self.branch_selected.saturating_sub(1);
+                        } else if branches_len > 0 {
+                            self.branch_selected = (self.branch_selected + 1).min(branches_len - 1);
+                        }
                     }
                 }
                 Key::Mouse(m) if m.kind == Click::Release => {
@@ -459,10 +513,11 @@ impl SessionPicker {
                     self.branch_selected = s.branches.iter().position(|b| b.active).unwrap_or(0);
                 }
             }
-            Key::Ctrl('r') => {
+            Key::Alt('r' | 'R') => {
                 let filtered = self.filtered_indices();
                 if let Some(&idx) = filtered.get(self.selected) {
                     let s = &self.sessions[idx];
+                    self.rename_branch_target = None;
                     self.rename_session_id = Some(s.id);
                     self.rename_cursor = s.title.len();
                     self.rename_editor.reset();
@@ -604,14 +659,24 @@ impl SessionPicker {
         self.caret = None;
         let indent = "  ";
 
-        // 1. Top header line: Resume session (1 of 50) ───────────────────────────
+        // 1. Top header line: Resume session (1 of 50) [Fast scroll] ─────────────────
         let title_prefix = format!("{ACCENT}{BOLD}Resume session{RESET}");
         let count_str = format!("{MUTED}({} of {}){RESET}", current_num, total_filtered);
+        let fast_tag = if self.fast_scroll {
+            format!(" {ACCENT}[Fast scroll]{RESET}")
+        } else {
+            String::new()
+        };
+        let fast_w = if self.fast_scroll {
+            " [Fast scroll]".len()
+        } else {
+            0
+        };
         let visible_prefix_w =
-            14 + 1 + format!("({} of {})", current_num, total_filtered).len() + 1;
+            14 + 1 + format!("({} of {})", current_num, total_filtered).len() + fast_w + 1;
         let rule_len = cols.saturating_sub(visible_prefix_w + 1);
         lines.push(format!(
-            "{title_prefix} {count_str} {RULE}{}{RESET}",
+            "{title_prefix} {count_str}{fast_tag} {RULE}{}{RESET}",
             "─".repeat(rule_len)
         ));
 
@@ -623,10 +688,22 @@ impl SessionPicker {
         let inner_w = box_w.saturating_sub(4);
 
         if self.renaming.is_some() {
-            let tag = if cols < 40 {
-                " Rename ".to_owned()
+            let (tag, label) = if let Some((_, ref bid)) = self.rename_branch_target {
+                let t = if cols < 40 {
+                    " Rename branch ".to_owned()
+                } else {
+                    format!(" Rename branch {bid} ")
+                };
+                let l = if cols < 40 { "Label: " } else { "New label: " };
+                (t, l)
             } else {
-                format!(" Rename session #{} ", self.rename_session_id.unwrap_or(0))
+                let t = if cols < 40 {
+                    " Rename ".to_owned()
+                } else {
+                    format!(" Rename session #{} ", self.rename_session_id.unwrap_or(0))
+                };
+                let l = if cols < 40 { "Title: " } else { "New title: " };
+                (t, l)
             };
             let top_rule_len = box_w.saturating_sub(2 + tag.len() + 1);
             lines.push(format!(
@@ -635,7 +712,6 @@ impl SessionPicker {
             ));
             let cur_val = self.renaming.as_deref().unwrap_or("");
             let projection = super::editor::Projection::single_line(cur_val);
-            let label = if cols < 40 { "Title: " } else { "New title: " };
             let label_width = super::ansi::width(label);
             let (geometry, col) = projection.window(
                 self.rename_cursor,
@@ -694,10 +770,14 @@ impl SessionPicker {
 
         if let Some(sid) = self.branch_view {
             if let Some(s) = self.sessions.iter().find(|s| s.id == sid) {
+                let active_info = s
+                    .active_branch_item()
+                    .map(|b| format!(" · active: {} ({})", b.branch_id, b.label))
+                    .unwrap_or_default();
                 lines.push(format!(
-                    "{indent}{ACCENT}{BOLD}Session #{}{RESET} {TEXT}{}{RESET}",
+                    "{indent}{ACCENT}{BOLD}Session #{}{RESET} {TEXT}{}{RESET}{MUTED}{active_info}{RESET}",
                     s.id,
-                    truncate(&s.title, cols.saturating_sub(20))
+                    truncate(&s.title, cols.saturating_sub(24 + active_info.len()))
                 ));
                 lines.push(String::new());
                 for (bi, b) in s.branches.iter().enumerate() {
@@ -797,10 +877,20 @@ impl SessionPicker {
                 };
                 let size_str = format_session_size(s.size_bytes);
 
-                let branch_note = if s.branches.len() > 1 {
-                    format!(" · {} branches", s.branches.len())
-                } else {
-                    String::new()
+                let branch_note = match s.active_branch_item() {
+                    Some(b) => {
+                        let count_tag = if s.branches.len() > 1 {
+                            format!(" ({} branches)", s.branches.len())
+                        } else {
+                            String::new()
+                        };
+                        if b.label.is_empty() || b.label == b.branch_id {
+                            format!(" · branch {}{count_tag}", b.branch_id)
+                        } else {
+                            format!(" · branch {} ({}){count_tag}", b.branch_id, b.label)
+                        }
+                    }
+                    None => String::new(),
                 };
                 let meta_content = format!(
                     "#{id} · {size} · {dt} · {model} · {act}{branch_note}",
@@ -830,16 +920,21 @@ impl SessionPicker {
         }
 
         if self.renaming.is_some() {
+            let save_what = if self.rename_branch_target.is_some() {
+                "Save label"
+            } else {
+                "Save title"
+            };
             lines.push(format!(
-                "{indent}{MUTED}[Enter]{RESET} {FAINT}Save title{RESET}   {MUTED}[Esc]{RESET} {FAINT}Cancel rename{RESET}"
+                "{indent}{MUTED}[Enter]{RESET} {FAINT}{save_what}{RESET}   {MUTED}[Esc]{RESET} {FAINT}Cancel rename{RESET}"
             ));
         } else if self.branch_view.is_some() {
             lines.push(format!(
-                "{indent}{MUTED}↑/↓{RESET} {FAINT}to navigate{RESET} · {MUTED}Enter{RESET} {FAINT}to resume branch{RESET} · {MUTED}Alt+S/Esc{RESET} {FAINT}back to sessions{RESET} · {MUTED}Ctrl+C{RESET} {FAINT}cancel{RESET}"
+                "{indent}{MUTED}↑/↓{RESET} {FAINT}to navigate{RESET} · {MUTED}Enter{RESET} {FAINT}to resume branch{RESET} · {MUTED}Alt+R{RESET} {FAINT}rename branch{RESET} · {MUTED}Alt+S/Esc{RESET} {FAINT}back to sessions{RESET} · {MUTED}Ctrl+C{RESET} {FAINT}cancel{RESET}"
             ));
         } else {
             lines.push(format!(
-                "{indent}{MUTED}↑/↓{RESET} {FAINT}to navigate{RESET} · {MUTED}Enter{RESET} {FAINT}to resume{RESET} · {MUTED}Ctrl+R{RESET} {FAINT}to rename{RESET} · {MUTED}Alt+S{RESET} {FAINT}to show branch{RESET} · {MUTED}Type{RESET} {FAINT}to search{RESET} · {MUTED}Esc{RESET} {FAINT}to cancel{RESET}"
+                "{indent}{MUTED}↑/↓{RESET} {FAINT}to navigate{RESET} · {MUTED}Enter{RESET} {FAINT}to resume{RESET} · {MUTED}Alt+R{RESET} {FAINT}to rename{RESET} · {MUTED}Alt+S{RESET} {FAINT}to show branch{RESET} · {MUTED}Type{RESET} {FAINT}to search{RESET} · {MUTED}Esc{RESET} {FAINT}to cancel{RESET}"
             ));
         }
 
@@ -978,12 +1073,25 @@ pub fn pick(
                     title: new_title,
                 });
             }
+            if let Some((sid, branch, label)) = picker.pending_branch_rename.take() {
+                let _ = d.call(|id| Command::SessionBranchRename {
+                    id,
+                    session: sid,
+                    branch,
+                    label,
+                });
+            }
+            if picker.done {
+                break;
+            }
             picker.paint(rows, cols, false);
         } else {
+            let input_waiting = crate::ui::input::sent() != applied;
             // A release came while the list was up: the picker activates it as
             // a window does, when nothing typed here would be lost — and comes
             // back as the same list on the new build.
             if !activation_failed
+                && !input_waiting
                 && ticks.is_multiple_of(20)
                 && picker.renaming.is_none()
                 && picker.query.is_empty()
@@ -992,6 +1100,9 @@ pub fn pick(
                 // key typed from now on waits in the terminal for the new
                 // build.
                 let parked = || {
+                    if crate::ui::input::sent() != applied {
+                        return None;
+                    }
                     crate::ui::input::park(Duration::from_millis(250))
                         .filter(|_| crate::ui::input::sent() == applied)
                 };
@@ -1007,7 +1118,12 @@ pub fn pick(
                     continue;
                 }
             }
-            if ticks.is_multiple_of(20) && picker.renaming.is_none() && picker.query.is_empty() {
+            if !input_waiting
+                && crate::ui::input::sent() == applied
+                && ticks.is_multiple_of(20)
+                && picker.renaming.is_none()
+                && picker.query.is_empty()
+            {
                 if let Ok(out) = d.call(|id| Command::SessionList {
                     id,
                     project: project.map(String::from),
@@ -1019,11 +1135,20 @@ pub fn pick(
                         picker.sessions = fresh;
                         picker.selected =
                             picker.selected.min(picker.sessions.len().saturating_sub(1));
-                        picker.paint(rows, cols, false);
+                        if let Some(sid) = picker.branch_view {
+                            if let Some(s) = picker.sessions.iter().find(|s| s.id == sid) {
+                                picker.branch_selected = picker
+                                    .branch_selected
+                                    .min(s.branches.len().saturating_sub(1));
+                            }
+                        }
+                        if crate::ui::input::sent() == applied {
+                            picker.paint(rows, cols, false);
+                        }
                     }
                 }
             }
-            if resized {
+            if resized && crate::ui::input::sent() == applied {
                 picker.paint(rows, cols, true);
             }
         }
@@ -1104,7 +1229,7 @@ mod tests {
                 size_bytes: (i * 1024) as u64,
                 branches: vec![BranchItem {
                     branch_id: "main".into(),
-                    label: "primary session".into(),
+                    label: "current".into(),
                     turns: 1,
                     created_at: 1000,
                     active: true,
@@ -1117,6 +1242,15 @@ mod tests {
     fn canonical_editing_matrix_covers_picker_search_and_rename_without_page_aliases() {
         for rename in [false, true] {
             for case in super::super::editing::cases() {
+                // Alt+R is the browse-mode rename chord (Poin 1): while
+                // searching the canonical Redo chord is consumed as rename
+                // (or a no-op when nothing matches) and never reaches the
+                // query editor. It stays Redo only inside the rename editor
+                // (renaming.is_some()), so that run below feeds the same
+                // chord and still asserts the canonical "one ".
+                if !rename && case.keys.iter().any(|k| matches!(k, Key::Alt('r' | 'R'))) {
+                    continue;
+                }
                 let mut picker = SessionPicker::new(dummy_sessions(1), None);
                 if rename {
                     picker.renaming = Some(case.text.into());
@@ -1448,14 +1582,20 @@ mod tests {
         picker.move_down(10);
         assert_eq!(picker.selected, 1);
 
-        // Press Ctrl+R to start renaming
-        picker.on_key(Key::Ctrl('r'), 24, 80);
+        // Press Alt+R to start renaming
+        picker.on_key(Key::Alt('r'), 24, 80);
         assert_eq!(picker.rename_session_id, Some(2));
         assert_eq!(picker.renaming.as_deref(), Some("Session 2"));
 
         // Type characters
         picker.on_key(Key::Backspace, 24, 80); // removes '2'
         picker.on_key(Key::Char('X'), 24, 80); // adds 'X'
+        assert_eq!(picker.renaming.as_deref(), Some("Session X"));
+
+        // While renaming, Alt+R performs Redo inside the text editor (not restarting rename)
+        picker.on_key(Key::Ctrl('_'), 24, 80); // undo 'X'
+        assert_eq!(picker.renaming.as_deref(), Some("Session "));
+        picker.on_key(Key::Alt('r'), 24, 80); // redo 'X'
         assert_eq!(picker.renaming.as_deref(), Some("Session X"));
 
         // Commit with Enter
@@ -1465,7 +1605,7 @@ mod tests {
         assert_eq!(picker.sessions[1].title, "Session X");
 
         // Esc cancels without committing
-        picker.on_key(Key::Ctrl('r'), 24, 80);
+        picker.on_key(Key::Alt('r'), 24, 80);
         picker.on_key(Key::Char('!'), 24, 80);
         picker.on_key(Key::Esc, 24, 80);
         assert!(picker.renaming.is_none());
@@ -1562,5 +1702,93 @@ mod tests {
         assert!(picker.done);
         assert_eq!(picker.selected_id, Some(1));
         assert_eq!(picker.selected_branch.as_deref(), Some("b1"));
+    }
+
+    #[test]
+    fn session_item_from_json_normalizes_current_and_sorts_active_branch_first() {
+        let item = SessionItem::from_json(&serde_json::json!({
+            "id": 7,
+            "title": "Fix branches",
+            "project": "/work",
+            "created_at": 100,
+            "updated_at": 200,
+            "active_seconds": 60,
+            "size_bytes": 512,
+            "active_branch": "b1",
+            "branches": [
+                {"branch_id": "main", "label": "primary session", "turns": 5, "created_at": 100, "active": true},
+                {"branch_id": "b1", "label": "feature work", "turns": 2, "created_at": 150, "active": false}
+            ]
+        }));
+        assert_eq!(item.branches[0].branch_id, "b1");
+        assert!(item.branches[0].active);
+        assert_eq!(item.branches[0].label, "feature work");
+        assert_eq!(item.branches[1].branch_id, "main");
+        assert!(!item.branches[1].active);
+        assert_eq!(item.branches[1].label, "current");
+
+        let fallback = SessionItem::from_json(&serde_json::json!({
+            "id": 8,
+            "title": "Empty branches",
+            "created_at": 100
+        }));
+        assert_eq!(fallback.branches[0].branch_id, "main");
+        assert_eq!(fallback.branches[0].label, "current");
+        assert!(fallback.branches[0].active);
+    }
+
+    #[test]
+    fn branch_view_alt_r_renames_branch_and_fast_scroll_badge_renders() {
+        let mut sessions = dummy_sessions(2);
+        sessions[0].branches.push(BranchItem {
+            branch_id: "b1".into(),
+            label: "before rewind".into(),
+            turns: 3,
+            created_at: 2000,
+            active: false,
+        });
+        let mut picker = SessionPicker::new(sessions, Some("/workspace".into()));
+        picker.fast_scroll = true;
+
+        let main_frame = picker.compose(24, 140).join("\n");
+        let plain_main = super::super::ansi::plain(&main_frame);
+        assert!(plain_main.contains("[Fast scroll]"), "{plain_main}");
+        assert!(plain_main.contains("Alt+R to rename"), "{plain_main}");
+        assert!(
+            plain_main.contains("branch main (current) (2 branches)"),
+            "{plain_main}"
+        );
+
+        // Open Alt+S branch view and rename b1 with Alt+R
+        picker.on_key(Key::Alt('s'), 24, 140);
+        assert_eq!(picker.branch_view, Some(1));
+        picker.on_key(Key::Down, 24, 140);
+        assert_eq!(picker.branch_selected, 1);
+
+        let branch_view_frame = super::super::ansi::plain(&picker.compose(24, 140).join("\n"));
+        assert!(
+            branch_view_frame.contains("active: main (current)"),
+            "{branch_view_frame}"
+        );
+        assert!(
+            branch_view_frame.contains("Alt+R rename branch"),
+            "{branch_view_frame}"
+        );
+
+        picker.on_key(Key::Alt('r'), 24, 140);
+        assert_eq!(picker.renaming.as_deref(), Some("before rewind"));
+        picker.on_key(Key::Ctrl('u'), 24, 140);
+        for ch in "new label".chars() {
+            picker.on_key(Key::Char(ch), 24, 140);
+        }
+        picker.on_key(Key::Enter, 24, 140);
+        assert!(picker.renaming.is_none());
+        assert_eq!(
+            picker.pending_branch_rename,
+            Some((1, "b1".to_string(), "new label".to_string()))
+        );
+        assert_eq!(picker.sessions[0].branches[1].label, "new label");
+        assert_eq!(picker.branch_view, Some(1));
+        assert!(!picker.done);
     }
 }

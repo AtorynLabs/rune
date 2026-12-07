@@ -259,6 +259,9 @@ pub struct QueuedSteer {
     /// The composer entry the engine filed this message under, once it has: the
     /// message is one thing, and the engine's word on it must not draw it twice.
     pub pending_id: Option<i64>,
+    /// A `!` command submitted while the session was busy: drawn as its own
+    /// queued `Block::Tool`, never as a `Block::User` box (Poin 3).
+    pub manual_shell: bool,
 }
 
 /// The messages waiting for the engine, in the order they were typed.
@@ -914,10 +917,14 @@ pub fn run_with_term(
         (Some(id), _) => format!("Loading session #{id}…"),
         (None, _) => "Starting Rune…".to_string(),
     };
+    // The spinner is on from millisecond zero for both a resume (which may
+    // wait on the session host) and a fresh start (which may wait on the
+    // engine); a load that finishes before the first frame draws none, and
+    // the dwell is short so a fast startup stays fast (Poin 4).
     let (show_after, min_dwell) = if resume.is_some() && handed.is_none() {
-        (Duration::ZERO, Duration::from_millis(280))
+        (Duration::ZERO, Duration::from_millis(80))
     } else {
-        (Duration::from_millis(120), Duration::from_millis(200))
+        (Duration::ZERO, Duration::ZERO)
     };
     let handed_token = handed.as_ref().and_then(|w| w.draft.clone());
     #[cfg(not(test))]
@@ -1306,7 +1313,12 @@ pub fn run_with_term(
         }
         let switched = if let Some((target, branch)) = app.pending_session_switch.take() {
             app.session_picker = None;
-            app.transition = None;
+            // A panel's own loading overlay has no place across a session
+            // switch; a transition frame set by the picker or the draft
+            // follow is handed to the switch itself (Poin 4).
+            if app.transition.as_ref().is_some_and(|t| t.is_panel) {
+                app.transition = None;
+            }
             if app.switch_session_branch_animated(target, branch, &mut d, terminal.as_ref()) {
                 for event in std::mem::take(&mut d.pending_events) {
                     app.on_event(event);
@@ -1409,6 +1421,10 @@ pub fn run_with_term(
             term::set_mouse(app.mouse);
         }
         app.sync_composer(&mut d, false);
+        // Idle-time shared-draft poll (throttled to ~300ms inside): follow a
+        // promotion into its session or pull a peer's edit while this window
+        // is only being looked at (Poin 6).
+        app.poll_draft_signal(&mut d);
         if !app.composition.submits.is_empty() && app.composition.flight.is_none() {
             app.send_submits(&mut d);
         }
@@ -2282,12 +2298,7 @@ impl App {
                 .is_none_or(|b| b == self.active_branch.as_str())
         {
             self.note(format!("Already in session #{target_session}"));
-            return false;
-        }
-        // This runs between event-loop bursts, not inside a keyboard handler.
-        // Keep the old socket alive until target validation/replay succeeds.
-        settings::flush_deferred(self, d, true);
-        if !self.sync_composer(d, true) {
+            self.transition = None;
             return false;
         }
         let label = match &target_branch {
@@ -2299,12 +2310,21 @@ impl App {
         };
         let project = self.project.clone();
         let target_branch_clone = target_branch.clone();
+        // The composer flush and the deferred preference writes are IPC: they
+        // run inside the worker so the loading frame is on screen before any
+        // of it can block (Poin 4). Keep the old socket alive until target
+        // validation/replay succeeds.
+        const COMPOSITION_NOT_SAVED: &str = "\u{1}composition-not-saved";
         let outcome = draw::run_with_loading_transition(
             term,
             &label,
             Duration::ZERO,
             Duration::from_millis(280),
             || -> Result<SwitchLoad, String> {
+                settings::flush_deferred(self, d, true);
+                if !self.sync_composer(d, true) {
+                    return Err(COMPOSITION_NOT_SAVED.to_string());
+                }
                 let previous = d.client.take();
                 #[cfg(not(test))]
                 {
@@ -2362,6 +2382,13 @@ impl App {
         );
         let (previous, id, res, view_res, saved_composer) = match outcome {
             Ok(ok) => ok,
+            Err(e) if e == COMPOSITION_NOT_SAVED => {
+                // The submitted message is still on its way; the switch simply
+                // does not start, exactly as before (Poin 4 keeps the spinner
+                // out of this path).
+                self.transition = None;
+                return false;
+            }
             Err(e) => {
                 self.transition = None;
                 self.note(e);
@@ -3085,6 +3112,19 @@ impl App {
             .filter(|m| m["role"].as_str() == Some("tool"))
             .filter_map(|m| m["tool_call_id"].as_str())
             .collect();
+        // Turns whose `!` command actually ran carry a `context` row of kind
+        // `manual_shell`. A `user` row with `manual_shell` on any other turn
+        // was cancelled (or stored unanswered) before running — it still gets
+        // its own `Block::Tool`, reconstructed as stopped, so replay matches
+        // the live queue (Poin 3).
+        let executed_manual_turns: std::collections::HashSet<i64> = messages
+            .iter()
+            .filter(|m| {
+                m["role"].as_str() == Some("context")
+                    && m["context"]["kind"].as_str() == Some("manual_shell")
+            })
+            .map(|m| m["turn"].as_i64().unwrap_or(0))
+            .collect();
 
         // Map each stored compaction to the message/turn boundary where it was
         // created so both resume and rewind reconstruct the exact divider rows.
@@ -3147,6 +3187,11 @@ impl App {
         let mut turn_unfinished_work = false;
         let mut turn_had_error = false;
         let mut carry_from_hidden_notif = false;
+        // A steer continues the run its prompt opened: the metrics of that run
+        // are carried across the steer's turn boundary and pushed only when
+        // the run really ends (Poin 14).
+        let mut carry_from_unfinished_run = false;
+        let mut turn_work_source: Option<i64> = None;
         let mut acc_has_usage = false;
         let mut acc_tok_in = 0u64;
         let mut acc_tok_out = 0u64;
@@ -3155,7 +3200,7 @@ impl App {
             let turn = m["turn"].as_i64().unwrap_or(0);
             if current_turn != Some(turn) {
                 current_turn = Some(turn);
-                if !carry_from_hidden_notif {
+                if !carry_from_hidden_notif && !carry_from_unfinished_run {
                     turn_start_block = self.blocks.len();
                     turn_started_at = m["created_at"].as_i64().unwrap_or(0);
                     turn_unfinished_work = false;
@@ -3166,6 +3211,10 @@ impl App {
                     acc_usage_at = 0;
                 }
                 carry_from_hidden_notif = false;
+                carry_from_unfinished_run = false;
+            }
+            if let Some(source) = m["work"]["source"].as_i64() {
+                turn_work_source = Some(source);
             }
             if m["role"].as_str() == Some("assistant") {
                 if m["work"]["finished"] == Value::Bool(true) {
@@ -3181,6 +3230,28 @@ impl App {
             match m["role"].as_str().unwrap_or("") {
                 "user" => {
                     if m["manual_shell"] == Value::Bool(true) {
+                        // A `!` command whose turn never produced a
+                        // `manual_shell` context row was cancelled before it
+                        // ran: reconstruct its stopped step so replay shows
+                        // exactly what the live queue showed (Poin 3).
+                        if !executed_manual_turns.contains(&turn) {
+                            if let Some(cmd) = runeengine::session::manual_shell::command(&text) {
+                                let program = runeengine::tools::terminal::shell(
+                                    &runtime_configuration().text("terminal.shell"),
+                                );
+                                let shell = runeengine::shell::ShellInfo::new(&program);
+                                let mut tool = Tool::queued_manual(cmd, Some(shell));
+                                tool.id = format!("manual-{}-{turn}", self.session.unwrap_or(0));
+                                tool.state = ToolState::Stopped;
+                                tool.summary = "cancelled before running".into();
+                                tool.detail = Some(serde_json::json!({
+                                    "manual_shell": true,
+                                    "status": "cancelled",
+                                }));
+                                tool.ended = Some(Instant::now());
+                                self.blocks.push(Block::of(tool));
+                            }
+                        }
                         if !text.is_empty() && !text.starts_with('/') {
                             self.prompt_history.push(text);
                         }
@@ -3426,6 +3497,20 @@ impl App {
                     carry_from_hidden_notif = true;
                     continue;
                 }
+                // The run is still going: the next row is a steer stored
+                // under the same work source, so this turn boundary is not
+                // the end of the run. Carry the accumulators and the start
+                // block across it — the metrics row is pushed only when the
+                // run truly ends (Poin 14).
+                let run_continues = turn_unfinished_work
+                    && next_msg.is_some_and(|next| {
+                        next["role"].as_str() == Some("user")
+                            && next["work"]["source"].as_i64() == turn_work_source
+                    });
+                if run_continues {
+                    carry_from_unfinished_run = true;
+                    continue;
+                }
                 let start_idx = turn_start_block.min(self.blocks.len());
                 let steps = self.blocks[start_idx..]
                     .iter()
@@ -3633,6 +3718,9 @@ impl App {
         // composer with a draft or trigger `DraftPromote` on Enter (owner,
         // 2026-12-01).
         if self.session.is_none() && !self.project.is_empty() {
+            // The read goes to the engine: show the spinner from millisecond
+            // zero so a real wait is visible at once (Poin 4).
+            self.begin_panel_loading("Loading draft…");
             let project = self.project.clone();
             let token = self.composition.draft.as_ref().map(|dr| dr.token.clone());
             self.request(d, Awaiting::DraftOpened, |id| Command::DraftOpen {
@@ -3827,9 +3915,21 @@ impl App {
             return;
         };
         let at = queued.first_user_block + k;
+        let manual = queued.steers[k].manual_shell;
         queued.steers.remove(k);
-        if matches!(self.blocks.get(at), Some(Block::User { text: shown, .. }) if shown == text) {
-            self.blocks.remove(at);
+        // A normal steer was drawn as a `Block::User`; a manual shell was
+        // drawn as its queued `Block::Tool` (Poin 3) — either way the block
+        // that stands in for the message leaves with it.
+        match self.blocks.get_mut(at) {
+            Some(Block::User { text: shown, .. }) if !manual && shown == text => {
+                self.blocks.remove(at);
+            }
+            Some(Block::Tool(tool))
+                if manual && tool.is_manual_shell() && tool.state == ToolState::Queued =>
+            {
+                self.blocks.remove(at);
+            }
+            _ => {}
         }
         if queued.steers.is_empty() {
             self.queued_prompt = None;
@@ -3843,6 +3943,8 @@ impl App {
     /// is kept where it is; otherwise it is drawn now, with its files.
     fn adopt_or_draw_user(
         &mut self,
+        session: i64,
+        turn: i64,
         text: String,
         media: Vec<runeengine::media::Attachment>,
         time: String,
@@ -3851,11 +3953,11 @@ impl App {
         if !text.is_empty() && !text.starts_with('/') && self.prompt_history.last() != Some(&text) {
             self.prompt_history.push(text.clone());
         }
-        if runeengine::session::manual_shell::command(&text).is_some() {
-            return;
-        }
         // 1. A message waiting for the running turn, drawn before the engine
-        //    stored it.
+        //    stored it — including a queued manual shell, whose `Block::Tool`
+        //    is adopted in place and given the id `ToolCall` will look up
+        //    (Poin 3). Its state is kept: a cancel already stopped it, a live
+        //    one stays `Queued` until `ToolCall` settles it.
         if let Some(queued) = &mut self.queued_prompt {
             if let Some(k) = queued
                 .steers
@@ -3863,7 +3965,14 @@ impl App {
                 .position(|steer| steer.text.trim() == text.trim())
             {
                 let at = queued.first_user_block + k;
-                if let Some(Block::User { media: shown, .. }) = self.blocks.get_mut(at) {
+                let manual = queued.steers[k].manual_shell;
+                if manual {
+                    if let Some(Block::Tool(tool)) = self.blocks.get_mut(at) {
+                        if tool.is_manual_shell() {
+                            tool.id = format!("manual-{session}-{turn}");
+                        }
+                    }
+                } else if let Some(Block::User { media: shown, .. }) = self.blocks.get_mut(at) {
                     if shown.is_empty() {
                         *shown = media;
                     }
@@ -3881,6 +3990,11 @@ impl App {
                 return;
             }
         }
+        // A manual command this window never queued: its step is drawn from
+        // `ToolCall`/`ToolResult`, never as a user chat box.
+        if runeengine::session::manual_shell::command(&text).is_some() {
+            return;
+        }
         // 2. Another window's message: drawn now.
         self.blocks.push(Block::user_timed(text, Some(time), media));
     }
@@ -3893,13 +4007,14 @@ impl App {
         let live: std::collections::HashSet<i64> = pending.iter().map(|p| p.id).collect();
         self.shown_pending.retain(|id| live.contains(id));
         for entry in pending {
-            if self.shown_pending.contains(&entry.id) || entry.manual_shell {
+            if self.shown_pending.contains(&entry.id) {
                 continue;
             }
             let own = self.queued_prompt.as_mut().and_then(|queued| {
                 queued.steers.iter_mut().find(|steer| {
                     !steer.remote
                         && steer.pending_id.is_none()
+                        && steer.manual_shell == entry.manual_shell
                         && steer.text.trim() == entry.text.trim()
                 })
             });
@@ -3909,15 +4024,27 @@ impl App {
                 continue;
             }
             let index = self.blocks.len();
-            self.blocks.push(Block::user_timed(
-                entry.text.clone(),
-                Some(term::now_hm()),
-                entry.media.clone(),
-            ));
+            if entry.manual_shell {
+                // Another window's queued `!` command: drawn as its own queued
+                // step here too, so every window shows the same block (Poin 3).
+                let program = runeengine::tools::terminal::shell(
+                    &runtime_configuration().text("terminal.shell"),
+                );
+                let shell = runeengine::shell::ShellInfo::new(&program);
+                self.blocks
+                    .push(Block::of(Tool::queued_manual(&entry.text, Some(shell))));
+            } else {
+                self.blocks.push(Block::user_timed(
+                    entry.text.clone(),
+                    Some(term::now_hm()),
+                    entry.media.clone(),
+                ));
+            }
             let steer = QueuedSteer {
                 text: entry.text.clone(),
                 remote: true,
                 pending_id: Some(entry.id),
+                manual_shell: entry.manual_shell,
             };
             match &mut self.queued_prompt {
                 Some(queued) => queued.steers.push(steer),
@@ -4169,7 +4296,10 @@ impl App {
         self.transition = Some(Transition {
             label: label.into(),
             started: now,
-            show_after: Duration::from_millis(120),
+            // The spinner is on from millisecond zero: a real wait shows it
+            // immediately, and a response that beats it never draws one
+            // (Poin 4).
+            show_after: Duration::ZERO,
             min_until: None,
             ready_view: None,
             done: false,
@@ -4186,8 +4316,10 @@ impl App {
                     true
                 } else {
                     t.done = true;
+                    // Short dwell: an instant response must not feel held back
+                    // by the spinner it beat (Poin 4).
                     t.min_until.get_or_insert_with(|| {
-                        t.started + t.show_after + Duration::from_millis(200)
+                        t.started + t.show_after + Duration::from_millis(80)
                     });
                     t.min_until.is_none_or(|u| now >= u)
                 }
@@ -4211,7 +4343,7 @@ impl App {
         };
         let now_visible = t.visible_at(now);
         if t.is_panel && now_visible && t.min_until.is_none() {
-            t.min_until = Some(now + Duration::from_millis(200));
+            t.min_until = Some(now + Duration::from_millis(80));
         }
         if t.done && t.min_until.is_none_or(|until| now >= until) {
             let ready = t.ready_view.take();
@@ -4375,10 +4507,15 @@ impl App {
     /// is: the reader has chosen a new place, and the next frame should honour
     /// that rather than pull them back to the one they just left.
     pub fn plan_scroll_by(&mut self, up: bool, rows: usize, max: usize) {
+        // Clamp the starting position first: `plan()` parks a following panel
+        // at `usize::MAX`, and `MAX - rows` would still be past the end — one
+        // wheel up from the live end has to land on `max - rows`, not stay at
+        // the tail (Poin 12).
+        let cur = self.plan_scroll.min(max);
         self.plan_scroll = if up {
-            self.plan_scroll.saturating_sub(rows)
+            cur.saturating_sub(rows)
         } else {
-            self.plan_scroll.saturating_add(rows)
+            cur.saturating_add(rows)
         }
         .min(max);
         self.plan_anchor = None;
@@ -4411,19 +4548,17 @@ impl App {
             .iter()
             .filter(|b| matches!(b, Block::Tool(_)))
             .count();
-        // A message waiting for the running turn has not opened one yet.
+        // A message waiting for the running turn has not opened one yet. A
+        // queued manual shell is drawn as its own `Block::Tool` (Poin 3) and
+        // its steer cancels it out here, so the pair counts as neither a turn
+        // nor a minus one while the tool sits in `ToolState::Queued`.
         let waiting = self.queued_prompt.as_ref().map_or(0, |q| q.steers.len());
         self.turns = self
             .blocks
             .iter()
             .filter(|b| match b {
                 Block::User { .. } | Block::Notification { .. } => true,
-                Block::Tool(t) => {
-                    t.id.starts_with("manual-")
-                        || t.detail
-                            .as_ref()
-                            .is_some_and(|d| d["manual_shell"] == Value::Bool(true))
-                }
+                Block::Tool(t) => t.is_manual_shell(),
                 _ => false,
             })
             .count()
@@ -4552,6 +4687,7 @@ impl App {
             // it stays in `/context` and `/logs` (the replay above agrees).
             Event::Context { .. } => {}
             Event::TurnStart {
+                session,
                 turn,
                 text,
                 notification,
@@ -4593,7 +4729,7 @@ impl App {
                     });
                 if matches_queued {
                     if let Some(t) = text {
-                        self.adopt_or_draw_user(t, media, time);
+                        self.adopt_or_draw_user(session, turn, t, media, time);
                     }
                 } else if turn <= self.stored_turn {
                     // Already drawn from the stored conversation (see
@@ -4613,7 +4749,7 @@ impl App {
                         self.transcript_dirty = true;
                     }
                 } else if let Some(t) = text {
-                    self.adopt_or_draw_user(t, media, time);
+                    self.adopt_or_draw_user(session, turn, t, media, time);
                 }
                 if was_idle {
                     self.turn_start_block = self.blocks.len();
@@ -5241,15 +5377,34 @@ impl App {
                 self.scroll = 0;
                 self.scroll_anchor = None;
                 self.glide = None;
+                // Draw the loading frame before the view reload runs (Poin 4).
+                self.begin_transition(format!("Loading Turn {turn}…"), Duration::from_millis(80));
                 self.pending_rewind_reload = true;
                 self.note(format!(
                     "Rewound to Turn {turn} (pre-rewind state saved in branch {branch_id})."
                 ));
                 self.transcript_dirty = true;
             }
-            Event::SessionBranchChanged { branch, .. } => {
-                if self.active_branch != branch {
-                    self.active_branch = branch.clone();
+            Event::SessionBranchChanged {
+                branch,
+                label,
+                active_branch,
+                ..
+            } => {
+                // A rename of a branch while this window stays where it is:
+                // refresh the screen without tearing the session down. A real
+                // branch switch carries `active_branch` naming the new branch
+                // (Poin 5).
+                let active = active_branch.as_deref().unwrap_or(branch.as_str());
+                if label.is_some() && active == self.active_branch.as_str() {
+                    if let Some(label) = label {
+                        self.note(format!("Branch {branch} renamed to {label}."));
+                    }
+                    self.sidebar_cache = None;
+                    self.resync = true;
+                    self.transcript_dirty = true;
+                } else if active != self.active_branch.as_str() {
+                    self.active_branch = active.to_string();
                     self.busy = false;
                     self.stored_turn = 0;
                     self.queued_prompt = None;
@@ -5264,8 +5419,14 @@ impl App {
                     self.scroll = 0;
                     self.scroll_anchor = None;
                     self.glide = None;
+                    // Frame first: the view reload the event triggers is drawn
+                    // under a loading transition (Poin 4).
+                    self.begin_transition(
+                        format!("Loading session branch {active}…"),
+                        Duration::from_millis(80),
+                    );
                     self.pending_rewind_reload = true;
-                    self.note(format!("Session switched to branch {branch}."));
+                    self.note(format!("Session switched to branch {active}."));
                     self.transcript_dirty = true;
                 }
             }
@@ -5303,6 +5464,7 @@ impl App {
                     | Awaiting::UndoFiles { .. }
                     | Awaiting::UndoDiff { .. }
                     | Awaiting::Capabilities
+                    | Awaiting::DraftOpened
             ) {
                 self.transition = None;
             }
@@ -5363,6 +5525,7 @@ impl App {
         let data = data.unwrap_or(Value::Null);
         match what {
             Awaiting::DraftOpened => {
+                self.finish_panel_loading();
                 if self.session.is_none() {
                     if let Some(draft) = data
                         .get("draft")
@@ -5596,7 +5759,9 @@ impl App {
                     .get("entries")
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                     .unwrap_or_default();
-                if self.panel == Panel::Logs {
+                if self.panel == Panel::Logs && self.panel_view.scroll == 0 {
+                    // Only a reader at the live end follows the reload; one who
+                    // scrolled up from the bottom keeps their place (Poin 12).
                     self.panel_view.reset();
                     self.panel_view.reveal();
                 }
@@ -5664,8 +5829,15 @@ impl App {
                         self.note("Session history compacted");
                         self.transcript_dirty = true;
                     }
+                    // The engine started it alongside the running step (Poin 13).
+                    "parallel" => {
+                        self.note("Compaction is running in parallel with the current step");
+                    }
                     "queued" => {
-                        self.note("Compaction queued for next API request boundary");
+                        self.note("Compaction queued — it completes at the current step boundary");
+                    }
+                    "started" => {
+                        self.note("Compacting session history…");
                     }
                     "nothing_to_compact" => {
                         self.note("History is already compacted or minimal");
@@ -7262,6 +7434,7 @@ mod wheel_tests {
     #[test]
     fn manual_shell_history_and_cross_process_events_never_draw_user_box_or_tick_timer() {
         let mut app = App::for_test();
+        let session = app.session.unwrap();
         let note = serde_json::json!({
             "id": "manual-1-1",
             "name": "terminal_use",
@@ -7323,7 +7496,7 @@ mod wheel_tests {
         assert_eq!(tool_after.elapsed(), Duration::from_millis(50));
 
         // Remote TurnStart and queued pending for manual_shell also never push Block::User
-        app.adopt_or_draw_user("!/etc".into(), Vec::new(), "22:15".into());
+        app.adopt_or_draw_user(session, 1, "!/etc".into(), Vec::new(), "22:15".into());
         app.sync_pending(&[runeengine::store::composer::PendingPrompt {
             id: 99,
             manual_shell: true,
@@ -7425,5 +7598,327 @@ mod wheel_tests {
             )),
             "compaction divider with compaction_id must survive rewind/resume reload"
         );
+    }
+}
+
+/// Wave 3: the manual-shell queue (Poin 3), shared-draft signal (Poin 6) and
+/// the steer-aware TurnMetrics replay (Poin 14).
+#[cfg(test)]
+mod wave3_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Poin 14: a steer that continues an unfinished run must not split its
+    /// metrics — the accumulators cross the steer's turn boundary and exactly
+    /// one `TurnMetrics` row is pushed when the run really ends.
+    #[test]
+    fn replay_carries_metrics_across_a_steer_and_pushes_one_row_at_the_end() {
+        let mut app = App::for_test();
+        let work = |source: i64, finished: bool| json!({ "source": source, "finished": finished });
+        let history = vec![
+            json!({"id":1,"turn":1,"role":"user","content":"go","created_at":1000,
+                   "media":[],"work":work(1,false)}),
+            json!({"id":2,"turn":1,"role":"assistant","content":"part one","created_at":1100,
+                   "work":work(1,false),
+                   "tool_calls":[{"id":"t1","name":"terminal_use",
+                                  "args":r#"{"action":"run","command":"x"}"#}]}),
+            // The steer continues the same run — no finished answer yet.
+            json!({"id":3,"turn":2,"role":"user","content":"continue","created_at":1200,
+                   "media":[],"work":work(1,false)}),
+            json!({"id":4,"turn":2,"role":"assistant","content":"part two","created_at":1300,
+                   "work":work(1,true)}),
+        ];
+        let usage = vec![
+            json!({"turn":1,"tok_in":100,"tok_out":50,"completed_at":1100}),
+            json!({"turn":2,"tok_in":120,"tok_out":60,"completed_at":1300}),
+        ];
+        app.load_history(&history, &[], &json!([]), &usage);
+        let rows = app
+            .blocks
+            .iter()
+            .filter(|b| matches!(b, Block::TurnMetrics { .. }))
+            .count();
+        assert_eq!(rows, 1, "one metrics row for the whole run");
+        match app.blocks.last().expect("metrics close the run") {
+            Block::TurnMetrics {
+                tok_in,
+                tok_out,
+                status,
+                ..
+            } => {
+                assert_eq!(*tok_in, 220, "tokens accumulate across the steer");
+                assert_eq!(*tok_out, 110, "tokens accumulate across the steer");
+                assert_eq!(status.as_str(), "done");
+            }
+            _ => panic!("the run's metrics must be its last row"),
+        }
+    }
+
+    /// Poin 3: `!` typed while the session is busy becomes a queued
+    /// `Block::Tool`, is adopted in place by `TurnStart` + `ToolCall` without
+    /// a duplicate box, and cancels to a stopped step whose replay matches.
+    #[test]
+    fn a_manual_command_queued_while_busy_is_adopted_in_place_and_replays_cancelled() {
+        let mut d = test_driver("manual-queued-adopt");
+        let mut app = App::for_test_with(json!({
+            "settings": { "provider": "mimo", "model": "mimo-v2.5-pro" }
+        }));
+        app.busy = true;
+        app.input = "! echo hi".into();
+        app.cursor = app.input.len();
+        app.submit(&mut d);
+
+        // 1. It is on screen as its own queued step, not a chat box.
+        assert_eq!(app.composition.submits.len(), 0, "the submit was sent");
+        let queued_tool = app
+            .blocks
+            .iter()
+            .find_map(Block::tool)
+            .expect("the queued manual step");
+        assert_eq!(queued_tool.state, ToolState::Queued);
+        assert!(queued_tool.is_manual_shell());
+        assert!(!app.blocks.iter().any(|b| matches!(b, Block::User { .. })));
+        let queued = app
+            .queued_prompt
+            .as_ref()
+            .expect("the command waits its turn");
+        assert_eq!(queued.steers.len(), 1);
+        assert!(queued.steers[0].manual_shell);
+        app.recount();
+        assert_eq!(app.turns, 0, "a queued command has not opened a turn");
+
+        // 2. `TurnStart` adopts that very block and `ToolCall` settles it.
+        let session = app.session.unwrap();
+        app.on_event(Event::TurnStart {
+            session,
+            turn: 7,
+            text: Some("! echo hi".into()),
+            notification: false,
+            media: Vec::new(),
+            at: 1,
+        });
+        assert_eq!(app.blocks.len(), 1, "adopted in place, no duplicate box");
+        assert!(!app.blocks.iter().any(|b| matches!(b, Block::User { .. })));
+        assert!(app.queued_prompt.is_none(), "the steer was recognised");
+        assert_eq!(app.blocks[0].tool().unwrap().id, "manual-1-7");
+        assert_eq!(app.blocks[0].tool().unwrap().state, ToolState::Queued);
+        app.recount();
+        assert_eq!(app.turns, 1, "the adopted step is its own turn");
+
+        app.on_event(Event::ToolCall {
+            session,
+            id: "manual-1-7".into(),
+            name: "terminal_use".into(),
+            action: runeengine::session::manual_shell::USER_COMMAND_ACTION.into(),
+            args: json!({
+                "action": runeengine::session::manual_shell::USER_COMMAND_ACTION,
+                "command": "echo hi",
+            }),
+            at: 1_000,
+        });
+        assert_eq!(app.blocks.len(), 1, "ToolCall settles the adopted step");
+        let tool = app.blocks[0].tool().unwrap();
+        assert_eq!(tool.state, ToolState::Running);
+        assert!(tool.started.is_some());
+
+        // 3. Esc stops the running step.
+        app.on_key(input::Key::Esc, &mut d);
+        assert!(app.stop_armed, "first Esc arms the stop");
+        app.on_key(input::Key::Esc, &mut d);
+        assert_eq!(app.blocks[0].tool().unwrap().state, ToolState::Stopped);
+
+        // 4. A second command cancelled while still queued says so, and the
+        //    replay reconstructs both exactly.
+        app.input = "! echo two".into();
+        app.cursor = app.input.len();
+        app.submit(&mut d);
+        app.on_event(Event::TurnStart {
+            session,
+            turn: 8,
+            text: Some("! echo two".into()),
+            notification: false,
+            media: Vec::new(),
+            at: 2,
+        });
+        assert_eq!(app.blocks.len(), 2, "the second step joined in place");
+        app.on_key(input::Key::Esc, &mut d);
+        app.on_key(input::Key::Esc, &mut d);
+        let second = app.blocks[1].tool().unwrap();
+        assert_eq!(second.state, ToolState::Stopped);
+        assert_eq!(second.summary, "cancelled before running");
+        assert_eq!(
+            second.detail.as_ref().unwrap()["status"].as_str(),
+            Some("cancelled")
+        );
+
+        let history = vec![
+            json!({"id":11,"turn":7,"role":"user","content":"! echo hi","manual_shell":true,
+                   "created_at":1000,"media":[],"work":{"source":11,"finished":false}}),
+            json!({"id":12,"turn":8,"role":"user","content":"! echo two","manual_shell":true,
+                   "created_at":2000,"media":[],"work":{"source":12,"finished":false}}),
+        ];
+        let mut replay = App::for_test();
+        replay.load_history(&history, &[], &json!([]), &[]);
+        let tools: Vec<&Tool> = replay.blocks.iter().filter_map(Block::tool).collect();
+        assert_eq!(tools.len(), 2, "each cancelled command replays as a step");
+        for (tool, turn) in tools.into_iter().zip([7, 8]) {
+            assert_eq!(tool.id, format!("manual-1-{turn}"));
+            assert_eq!(tool.state, ToolState::Stopped);
+            assert_eq!(tool.summary, "cancelled before running");
+            assert_eq!(
+                tool.detail.as_ref().unwrap()["status"].as_str(),
+                Some("cancelled")
+            );
+        }
+        assert!(!replay
+            .blocks
+            .iter()
+            .any(|b| matches!(b, Block::User { .. })));
+        replay.recount();
+        assert_eq!(replay.turns, 2);
+        d.shutdown();
+    }
+
+    /// Poin 6: the shared-draft signal pulls a peer's edit without erasing
+    /// local typing, follows a promotion into its session, and adopts a
+    /// generation bump that is not a promotion while keeping every keystroke.
+    #[test]
+    fn draft_signal_keeps_local_typing_and_follows_a_promotion() {
+        let name = "draft-signal-follow";
+        let mut d = test_driver(name);
+        let project = runeengine::platform::canonical(&std::env::temp_dir()).unwrap();
+        let opened = d
+            .local(Command::DraftOpen {
+                id: 0,
+                project: project.to_string_lossy().into_owned(),
+                token: None,
+            })
+            .expect("the draft opens");
+        let mut app = App::for_test();
+        app.session = None;
+        app.project = project.to_string_lossy().into_owned();
+        app.take_draft(
+            serde_json::from_value(opened["draft"].clone()).expect("a draft"),
+            opened.get("settings").cloned(),
+        );
+        app.composition.ready = true;
+        app.input = "typing in B".into();
+        app.cursor = app.input.len();
+        assert!(app.sync_composer(&mut d, true), "the seed draft saves");
+
+        let root = std::env::temp_dir()
+            .join("rune-test")
+            .join(format!("rune-{name}-{}", std::process::id()));
+        let registry: Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("drafts.json")).expect("registry"),
+        )
+        .expect("valid registry");
+        let key = registry["projects"]
+            .as_object()
+            .and_then(|projects| projects.keys().next())
+            .cloned()
+            .expect("the draft was saved under its project key");
+        std::fs::create_dir_all(root.join("run")).unwrap();
+        let write_signal = |generation: u64, revision: u64, session: Option<i64>| {
+            std::fs::write(
+                root.join("run").join(format!("{key}.gen")),
+                serde_json::to_vec(&json!({
+                    "generation": generation,
+                    "revision": revision,
+                    "session": session,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+
+        // 1. A newer revision pulls the shared draft; local typing survives.
+        let draft = app.composition.draft.clone().expect("the draft");
+        write_signal(draft.generation, draft.composer.revision + 1, None);
+        app.composition.generation_checked = None;
+        app.poll_draft_signal(&mut d);
+        assert!(
+            app.awaiting
+                .values()
+                .any(|w| matches!(w, Awaiting::DraftOpened)),
+            "a newer revision pulls the shared draft"
+        );
+        while !app.awaiting.is_empty() {
+            let event = d
+                .events
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the engine answers");
+            app.on_event(event);
+        }
+        assert_eq!(app.input, "typing in B", "peer sync must not erase typing");
+
+        // 2. A generation bump carrying a promoted session attaches this
+        //    window to that session (auto-follow).
+        let draft = app.composition.draft.clone().expect("the draft");
+        write_signal(draft.generation + 1, 0, Some(77));
+        app.composition.generation_checked = None;
+        app.poll_draft_signal(&mut d);
+        assert_eq!(
+            app.pending_session_switch,
+            Some((77, None)),
+            "DraftCheck with a promoted session attaches this window to it"
+        );
+        assert!(app.transition.as_ref().is_some_and(|t| !t.is_panel));
+        assert_eq!(app.input, "typing in B", "the switch has not run yet");
+
+        // 3. A generation bump without a promotion adopts the generation and
+        //    keeps every keystroke.
+        app.pending_session_switch = None;
+        app.transition = None;
+        let draft = app.composition.draft.clone().expect("the draft");
+        write_signal(draft.generation + 2, 0, None);
+        app.composition.generation_checked = None;
+        app.poll_draft_signal(&mut d);
+        assert_eq!(
+            app.composition
+                .draft
+                .as_ref()
+                .expect("the draft")
+                .generation,
+            draft.generation + 2
+        );
+        assert_eq!(app.input, "typing in B", "local typing survives the bump");
+        assert!(app.pending_session_switch.is_none());
+        d.shutdown();
+    }
+
+    /// Poin 6: a peer's draft edit in the same generation merges with what is
+    /// typed here instead of replacing either side.
+    #[test]
+    fn a_peer_draft_edit_merges_with_local_typing() {
+        let mut app = App::for_test();
+        app.session = None;
+        app.project = "/tmp".into();
+        let base = runeengine::store::composer::Composer {
+            revision: 3,
+            ..Default::default()
+        };
+        app.restore_composer(base.clone(), true);
+        let mut incoming = runeengine::store::drafts::Draft {
+            token: "tok".into(),
+            project: "/tmp".into(),
+            generation: 1,
+            updated_at: 0,
+            promoted_session: None,
+            composer: base.clone(),
+            history: Vec::new(),
+        };
+        app.composition.draft = Some(incoming.clone());
+        app.input = "local".into();
+        app.cursor = app.input.len();
+
+        incoming.composer.revision = 4;
+        incoming.composer.text = "peer".into();
+        app.take_draft(incoming, None);
+
+        let merged = app.input.clone();
+        assert!(merged.contains("local"), "local typing survived: {merged}");
+        assert!(merged.contains("peer"), "the peer's edit arrived: {merged}");
+        assert_eq!(app.composition.authoritative.revision, 4);
     }
 }

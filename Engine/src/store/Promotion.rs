@@ -134,10 +134,20 @@ impl Db {
                 .generation
                 .checked_add(1)
                 .ok_or_else(|| Error::Internal("Draft generation exhausted".into()))?;
+            stored.revision = 0;
+            stored.shared = None;
+            stored.cleared = 0;
             stored.entries.clear();
-            let _ = std::fs::write(
-                self.jsonl.root().join(format!("run/{key}.gen")),
-                stored.generation.to_le_bytes(),
+            stored.promoted_session = Some(promotion.meta.id);
+            stored.updated_at = super::sessions::monotonic_stamp();
+            Drafts::write_signal(
+                self.jsonl.root(),
+                &key,
+                super::drafts::DraftSignal {
+                    generation: stored.generation,
+                    revision: stored.revision,
+                    session: stored.promoted_session,
+                },
             );
         }
         Ok(())
@@ -300,10 +310,11 @@ mod tests {
             )
             .unwrap();
         let peer = drafts.open(&project, Composer::default(), None).unwrap();
+        assert_eq!(peer.composer.text, "a");
         let peer = drafts
             .save(
                 &peer,
-                0,
+                peer.composer.revision,
                 Composer {
                     text: "b".into(),
                     ..Default::default()
@@ -312,11 +323,21 @@ mod tests {
             .unwrap();
         let committed = db.promote(&peer, Vec::new()).unwrap();
         assert_eq!(committed.message.content, "b");
+        assert_eq!(
+            drafts.read_signal(&project).unwrap(),
+            crate::store::drafts::DraftSignal {
+                generation: 1,
+                revision: 0,
+                session: Some(committed.meta.id),
+            }
+        );
         let consumed = drafts
             .save(&first, first.composer.revision, first.composer.clone())
             .unwrap();
         assert!(consumed.composer.text.is_empty());
         assert!(consumed.history.is_empty());
+        assert_eq!(consumed.generation, 1);
+        assert_eq!(consumed.promoted_session, Some(committed.meta.id));
         let next = drafts.open(&project, Composer::default(), None).unwrap();
         let next = drafts
             .save(
@@ -328,6 +349,14 @@ mod tests {
                 },
             )
             .unwrap();
+        assert_eq!(
+            drafts.read_signal(&project).unwrap(),
+            crate::store::drafts::DraftSignal {
+                generation: 1,
+                revision: 1,
+                session: Some(committed.meta.id),
+            }
+        );
         assert_eq!(
             db.promote(&peer, Vec::new()).unwrap().meta.id,
             committed.meta.id
@@ -345,6 +374,14 @@ mod tests {
         reused.composer.text = "next generation".into();
         let later = db.promote(&reused, Vec::new()).unwrap();
         assert_ne!(later.meta.id, committed.meta.id);
+        assert_eq!(
+            drafts.read_signal(&project).unwrap(),
+            crate::store::drafts::DraftSignal {
+                generation: 2,
+                revision: 0,
+                session: Some(later.meta.id),
+            }
+        );
         assert_eq!(
             db.conn()
                 .query_row("SELECT COUNT(*) FROM sessions", [], |row| row

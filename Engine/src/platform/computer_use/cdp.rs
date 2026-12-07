@@ -9,10 +9,11 @@
 //! the target tab — the user sees the browser window on screen, while their
 //! physical cursor and keyboard focus are never touched.
 
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -25,6 +26,8 @@ use super::{
     spawn_gui_background, Capture, LaunchReport, MAX_SCREENSHOT_EDGE,
 };
 use crate::error::{Error, Result};
+
+const CDP_WS_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn default_browser_label() -> String {
     "Google Chrome".to_string()
@@ -49,6 +52,8 @@ pub struct BrowserTab {
     pub url: String,
     #[serde(default, skip_serializing)]
     pub ws_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_context_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,27 +111,85 @@ pub struct BrowserActionReport {
 }
 
 #[derive(Debug, Clone, Default)]
-struct ActiveCdpState {
-    port: Option<u16>,
+struct ProfileRoute {
+    port: u16,
+    user_data_dir: Option<PathBuf>,
+    profile_dir: Option<String>,
+    browser_context_id: Option<String>,
+    owned_tab_ids: HashSet<String>,
+    last_tab_id: Option<String>,
+}
+
+struct CdpBrowserSession {
+    port: u16,
     browser_ws_url: Option<String>,
+    pooled_ws: Option<Arc<Mutex<WsClient>>>,
+    tab_sessions: HashMap<String, String>,
+    direct_tab_ws: HashMap<String, Arc<Mutex<WsClient>>>,
     is_user_attached: bool,
     last_tab_id: Option<String>,
     pid: Option<u32>,
     owned_port: Option<u16>,
     owned_data_dir: Option<PathBuf>,
     cleanup_data_dir: bool,
+    user_data_dir: Option<PathBuf>,
+    browser_label: Option<String>,
 }
 
-static ACTIVE_CDP: Mutex<ActiveCdpState> = Mutex::new(ActiveCdpState {
-    port: None,
-    browser_ws_url: None,
-    is_user_attached: false,
-    last_tab_id: None,
-    pid: None,
-    owned_port: None,
-    owned_data_dir: None,
-    cleanup_data_dir: false,
-});
+impl CdpBrowserSession {
+    fn new(port: u16) -> Self {
+        Self {
+            port,
+            browser_ws_url: None,
+            pooled_ws: None,
+            tab_sessions: HashMap::new(),
+            direct_tab_ws: HashMap::new(),
+            is_user_attached: false,
+            last_tab_id: None,
+            pid: None,
+            owned_port: None,
+            owned_data_dir: None,
+            cleanup_data_dir: false,
+            user_data_dir: None,
+            browser_label: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct CdpRegistry {
+    sessions: HashMap<u16, CdpBrowserSession>,
+    active_port: Option<u16>,
+    profile_routes: HashMap<String, ProfileRoute>,
+}
+
+static CDP_REGISTRY: OnceLock<Mutex<CdpRegistry>> = OnceLock::new();
+
+fn registry() -> &'static Mutex<CdpRegistry> {
+    CDP_REGISTRY.get_or_init(|| Mutex::new(CdpRegistry::default()))
+}
+
+fn paths_same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn normalize_profile_key(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("rune-") || lower.starts_with("rune:") {
+        return format!("rune:{}", sanitize_profile_slug(t));
+    }
+    lower
+}
 
 fn tcp_alive(port: u16, timeout_ms: u64) -> bool {
     let Ok(addr) = format!("127.0.0.1:{port}").parse::<SocketAddr>() else {
@@ -135,45 +198,114 @@ fn tcp_alive(port: u16, timeout_ms: u64) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms)).is_ok()
 }
 
-pub fn active_cdp_port() -> Option<u16> {
-    let (port, has_bws) = {
-        let g = crate::panic::lock(&ACTIVE_CDP);
-        (g.port?, g.browser_ws_url.is_some())
-    };
+fn port_alive(port: u16, has_bws: bool) -> bool {
     if has_bws {
-        tcp_alive(port, 350).then_some(port)
-    } else if cdp_http_get(port, "/json/version").is_ok() {
-        Some(port)
+        tcp_alive(port, 350)
     } else {
-        None
+        cdp_http_get(port, "/json/version").is_ok()
     }
+}
+
+pub fn active_cdp_port() -> Option<u16> {
+    active_cdp_port_for_profile(None)
+}
+
+pub fn active_cdp_port_for_profile(profile: Option<&str>) -> Option<u16> {
+    if let Some(raw) = profile.map(str::trim).filter(|s| !s.is_empty()) {
+        let pk = normalize_profile_key(raw);
+        let candidate = {
+            let g = crate::panic::lock(registry());
+            g.profile_routes.get(&pk).and_then(|r| {
+                g.sessions
+                    .get(&r.port)
+                    .map(|s| (r.port, s.browser_ws_url.is_some() || s.pooled_ws.is_some()))
+            })
+        };
+        if let Some((port, has_bws)) = candidate {
+            if port_alive(port, has_bws) {
+                return Some(port);
+            }
+        }
+        return None;
+    }
+
+    let (active, candidates) = {
+        let g = crate::panic::lock(registry());
+        let active = g.active_port.and_then(|p| {
+            g.sessions
+                .get(&p)
+                .map(|s| (p, s.browser_ws_url.is_some() || s.pooled_ws.is_some()))
+        });
+        let others: Vec<(u16, bool)> = g
+            .sessions
+            .values()
+            .map(|s| (s.port, s.browser_ws_url.is_some() || s.pooled_ws.is_some()))
+            .collect();
+        (active, others)
+    };
+    if let Some((p, has_bws)) = active {
+        if port_alive(p, has_bws) {
+            return Some(p);
+        }
+    }
+    for (p, has_bws) in candidates {
+        if port_alive(p, has_bws) {
+            return Some(p);
+        }
+    }
+    None
 }
 
 pub fn set_active_cdp(port: u16, tab_id: Option<String>, pid: Option<u32>) {
-    let mut guard = crate::panic::lock(&ACTIVE_CDP);
-    if guard.port != Some(port) {
-        guard.browser_ws_url = None;
-        guard.is_user_attached = false;
-    }
-    guard.port = Some(port);
+    let mut guard = crate::panic::lock(registry());
+    guard.active_port = Some(port);
+    let sess = guard
+        .sessions
+        .entry(port)
+        .or_insert_with(|| CdpBrowserSession::new(port));
     if tab_id.is_some() {
-        guard.last_tab_id = tab_id;
+        sess.last_tab_id = tab_id;
     }
     if pid.is_some() {
-        guard.pid = pid;
+        sess.pid = pid;
     }
 }
 
-fn set_attached_browser_ws(port: u16, ws_url: String, tab_id: Option<String>, user_attached: bool) {
-    let mut guard = crate::panic::lock(&ACTIVE_CDP);
-    guard.port = Some(port);
-    guard.browser_ws_url = Some(ws_url);
-    guard.is_user_attached = user_attached;
-    guard.last_tab_id = tab_id;
-    guard.pid = None;
-    guard.owned_port = None;
-    guard.owned_data_dir = None;
-    guard.cleanup_data_dir = false;
+fn set_attached_browser_ws(
+    port: u16,
+    ws_url: String,
+    tab_id: Option<String>,
+    user_attached: bool,
+    user_data_dir: Option<PathBuf>,
+    browser_label: Option<String>,
+) {
+    let mut guard = crate::panic::lock(registry());
+    guard.active_port = Some(port);
+    let sess = guard
+        .sessions
+        .entry(port)
+        .or_insert_with(|| CdpBrowserSession::new(port));
+    if sess.browser_ws_url.as_deref() != Some(ws_url.as_str()) {
+        sess.browser_ws_url = Some(ws_url);
+        sess.pooled_ws = None;
+        sess.tab_sessions.clear();
+    }
+    if user_attached {
+        sess.is_user_attached = true;
+        sess.pid = None;
+        sess.owned_port = None;
+        sess.owned_data_dir = None;
+        sess.cleanup_data_dir = false;
+    }
+    if let Some(tid) = tab_id {
+        sess.last_tab_id = Some(tid);
+    }
+    if let Some(dir) = user_data_dir {
+        sess.user_data_dir = Some(dir);
+    }
+    if let Some(lbl) = browser_label {
+        sess.browser_label = Some(lbl);
+    }
 }
 
 fn set_owned_cdp(
@@ -182,61 +314,146 @@ fn set_owned_cdp(
     pid: u32,
     data_dir: PathBuf,
     cleanup_data_dir: bool,
+    browser_ws_url: Option<String>,
 ) {
-    let mut guard = crate::panic::lock(&ACTIVE_CDP);
-    guard.port = Some(port);
-    guard.browser_ws_url = None;
-    guard.is_user_attached = false;
-    guard.last_tab_id = tab_id;
-    guard.pid = Some(pid);
-    guard.owned_port = Some(port);
-    guard.owned_data_dir = Some(data_dir);
-    guard.cleanup_data_dir = cleanup_data_dir;
+    let mut guard = crate::panic::lock(registry());
+    guard.active_port = Some(port);
+    let sess = guard
+        .sessions
+        .entry(port)
+        .or_insert_with(|| CdpBrowserSession::new(port));
+    if sess.browser_ws_url != browser_ws_url {
+        sess.browser_ws_url = browser_ws_url;
+        sess.pooled_ws = None;
+        sess.tab_sessions.clear();
+    }
+    sess.direct_tab_ws.clear();
+    sess.is_user_attached = false;
+    sess.last_tab_id = tab_id;
+    sess.pid = Some(pid);
+    sess.owned_port = Some(port);
+    sess.owned_data_dir = Some(data_dir.clone());
+    sess.user_data_dir = Some(data_dir);
+    sess.cleanup_data_dir = cleanup_data_dir;
 }
 
 fn browser_ws_for_port(port: u16) -> Option<(String, bool)> {
-    let g = crate::panic::lock(&ACTIVE_CDP);
-    if g.port == Some(port) {
-        g.browser_ws_url.clone().map(|u| (u, g.is_user_attached))
-    } else {
-        None
+    let g = crate::panic::lock(registry());
+    g.sessions
+        .get(&port)
+        .and_then(|s| s.browser_ws_url.clone().map(|u| (u, s.is_user_attached)))
+}
+
+fn has_browser_ws(port: u16) -> bool {
+    let g = crate::panic::lock(registry());
+    g.sessions
+        .get(&port)
+        .is_some_and(|s| s.browser_ws_url.is_some())
+}
+
+fn registry_has_session(port: u16) -> bool {
+    let g = crate::panic::lock(registry());
+    g.sessions.contains_key(&port)
+}
+
+fn record_profile_route(
+    raw_profile: &str,
+    port: u16,
+    user_data_dir: Option<PathBuf>,
+    profile_dir: Option<String>,
+    browser_context_id: Option<String>,
+    tab_id: Option<String>,
+) {
+    let pk = normalize_profile_key(raw_profile);
+    if pk.is_empty() {
+        return;
+    }
+    let mut guard = crate::panic::lock(registry());
+    let route = guard.profile_routes.entry(pk).or_default();
+    if route.port != port {
+        route.port = port;
+        route.owned_tab_ids.clear();
+        route.last_tab_id = None;
+        route.browser_context_id = None;
+    }
+    if user_data_dir.is_some() {
+        route.user_data_dir = user_data_dir;
+    }
+    if profile_dir.is_some() {
+        route.profile_dir = profile_dir;
+    }
+    if let Some(bcid) = browser_context_id.filter(|s| !s.is_empty()) {
+        route.browser_context_id = Some(bcid);
+    }
+    if let Some(tid) = tab_id.filter(|s| !s.is_empty()) {
+        route.owned_tab_ids.insert(tid.clone());
+        route.last_tab_id = Some(tid);
     }
 }
 
-fn clear_active_tab(closed_id: &str) {
-    let mut guard = crate::panic::lock(&ACTIVE_CDP);
-    if guard.last_tab_id.as_deref() == Some(closed_id) {
-        guard.last_tab_id = None;
-    }
-}
-
-fn take_owned_cdp_for_port(port: u16) -> (Option<u32>, Option<PathBuf>, bool) {
-    let mut guard = crate::panic::lock(&ACTIVE_CDP);
-    let is_user = guard.port == Some(port) && guard.is_user_attached;
-    let pid = if guard.owned_port == Some(port) && !is_user {
-        guard.pid.take()
-    } else {
-        None
-    };
-    let dir = if guard.owned_port == Some(port) {
-        guard.owned_port = None;
-        let d = guard.owned_data_dir.take();
-        if guard.cleanup_data_dir {
-            guard.cleanup_data_dir = false;
-            d
-        } else {
-            None
+fn clear_active_tab(port: u16, closed_id: &str) {
+    let mut guard = crate::panic::lock(registry());
+    if let Some(sess) = guard.sessions.get_mut(&port) {
+        if sess.last_tab_id.as_deref() == Some(closed_id) {
+            sess.last_tab_id = None;
         }
-    } else {
-        None
-    };
-    if guard.port == Some(port) {
-        guard.port = None;
-        guard.browser_ws_url = None;
-        guard.is_user_attached = false;
-        guard.last_tab_id = None;
+        sess.tab_sessions.remove(closed_id);
+        sess.direct_tab_ws.remove(closed_id);
     }
-    (pid, dir, is_user)
+    for route in guard.profile_routes.values_mut() {
+        if route.port == port {
+            route.owned_tab_ids.remove(closed_id);
+            if route.last_tab_id.as_deref() == Some(closed_id) {
+                route.last_tab_id = route.owned_tab_ids.iter().next().cloned();
+            }
+        }
+    }
+}
+
+struct RemovedCdpSession {
+    owned_pid: Option<u32>,
+    cleanup_dir: Option<PathBuf>,
+    is_user_attached: bool,
+    pooled_ws: Option<Arc<Mutex<WsClient>>>,
+    direct_tab_ws: HashMap<String, Arc<Mutex<WsClient>>>,
+}
+
+fn take_owned_cdp_for_port(port: u16) -> RemovedCdpSession {
+    let mut guard = crate::panic::lock(registry());
+    guard.profile_routes.retain(|_, r| r.port != port);
+    let removed = guard.sessions.remove(&port);
+    if guard.active_port == Some(port) {
+        guard.active_port = guard.sessions.keys().copied().next();
+    }
+    match removed {
+        Some(mut sess) => {
+            let is_user = sess.is_user_attached;
+            let pid = if sess.owned_port == Some(port) && !is_user {
+                sess.pid.take()
+            } else {
+                None
+            };
+            let dir = if sess.owned_port == Some(port) && sess.cleanup_data_dir {
+                sess.owned_data_dir.take()
+            } else {
+                None
+            };
+            RemovedCdpSession {
+                owned_pid: pid,
+                cleanup_dir: dir,
+                is_user_attached: is_user,
+                pooled_ws: sess.pooled_ws.take(),
+                direct_tab_ws: std::mem::take(&mut sess.direct_tab_ws),
+            }
+        }
+        None => RemovedCdpSession {
+            owned_pid: None,
+            cleanup_dir: None,
+            is_user_attached: false,
+            pooled_ws: None,
+            direct_tab_ws: HashMap::new(),
+        },
+    }
 }
 
 fn kill_pid(pid: u32) {
@@ -277,30 +494,127 @@ fn url_encode_query_value(raw: &str) -> String {
     out
 }
 
+fn probe_devtools_active_port_for_port(target_port: u16) -> Option<(PathBuf, String)> {
+    for browser in discover_browsers() {
+        if let Some(ref udir) = browser.user_data_dir {
+            if let Some((p, ws)) = probe_devtools_active_port(udir) {
+                if p == target_port {
+                    return Some((udir.clone(), ws));
+                }
+            }
+        }
+    }
+    if let Some(root) = rune_persistent_profiles_root() {
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    if let Some((port, ws)) = probe_devtools_active_port(&p) {
+                        if port == target_port {
+                            return Some((p, ws));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn resolve_cdp_port(explicit: Option<u16>) -> Result<u16> {
+    resolve_cdp_port_for_profile(explicit, None)
+}
+
+fn resolve_cdp_port_for_profile(explicit: Option<u16>, profile: Option<&str>) -> Result<u16> {
     if let Some(p) = explicit {
         if browser_ws_for_port(p).is_some() && tcp_alive(p, 400) {
             return Ok(p);
         }
-        if cdp_http_get(p, "/json/version").is_ok() {
-            set_active_cdp(p, None, None);
+        if let Some((dir, ws_url)) = probe_devtools_active_port_for_port(p) {
+            set_attached_browser_ws(p, ws_url, None, true, Some(dir), None);
+            return Ok(p);
+        }
+        if let Ok(ver_json) = cdp_http_get(p, "/json/version") {
+            let bws = serde_json::from_str::<Value>(&ver_json)
+                .ok()
+                .and_then(|v| v["webSocketDebuggerUrl"].as_str().map(str::to_string))
+                .filter(|u| u.starts_with("ws://"));
+            if let Some(ws_url) = bws {
+                set_attached_browser_ws(p, ws_url, None, false, None, None);
+            } else {
+                set_active_cdp(p, None, None);
+            }
             return Ok(p);
         }
         return Err(Error::NotFound(format!(
             "no browser DevTools endpoint is listening on 127.0.0.1:{p}. Call `launch_chrome` first."
         )));
     }
-    let (active, has_bws) = {
-        let g = crate::panic::lock(&ACTIVE_CDP);
-        (g.port, g.browser_ws_url.is_some())
-    };
-    if let Some(p) = active {
-        if has_bws && tcp_alive(p, 400) {
-            return Ok(p);
+
+    if let Some(raw_prof) = profile.map(str::trim).filter(|s| !s.is_empty()) {
+        let pk = normalize_profile_key(raw_prof);
+        let route_info = {
+            let g = crate::panic::lock(registry());
+            g.profile_routes.get(&pk).map(|r| {
+                let has_bws = g
+                    .sessions
+                    .get(&r.port)
+                    .is_some_and(|s| s.browser_ws_url.is_some() || s.pooled_ws.is_some());
+                (
+                    r.port,
+                    has_bws,
+                    r.user_data_dir.clone(),
+                    r.profile_dir.clone(),
+                )
+            })
+        };
+        if let Some((port, has_bws, udir, pdir)) = route_info {
+            if port_alive(port, has_bws) {
+                return Ok(port);
+            }
+            if let Some(ref dir) = udir {
+                if let Some((new_port, new_ws)) = probe_devtools_active_port(dir) {
+                    let is_user = !(raw_prof.to_ascii_lowercase().starts_with("rune-")
+                        || raw_prof.to_ascii_lowercase().starts_with("rune:"));
+                    set_attached_browser_ws(
+                        new_port,
+                        new_ws,
+                        None,
+                        is_user,
+                        Some(dir.clone()),
+                        None,
+                    );
+                    record_profile_route(raw_prof, new_port, Some(dir.clone()), pdir, None, None);
+                    return Ok(new_port);
+                }
+            }
+            let pdir_note = pdir
+                .as_deref()
+                .map(|d| format!(" (profile directory `{d}`)"))
+                .unwrap_or_default();
+            return Err(Error::NotFound(format!(
+                "browser CDP session for `chrome_profile` `{raw_prof}`{pdir_note} on 127.0.0.1:{port} is no longer running. Call `launch_chrome` with `chrome_profile: \"{raw_prof}\"` to reopen or re-attach."
+            )));
         }
-        if !has_bws && cdp_http_get(p, "/json/version").is_ok() {
-            return Ok(p);
+        let raw_lower = raw_prof.to_ascii_lowercase();
+        if raw_lower.starts_with("rune-") || raw_lower.starts_with("rune:") {
+            if let Some(root) = rune_persistent_profiles_root() {
+                let dir = root.join(sanitize_profile_slug(raw_prof));
+                if dir.is_dir() {
+                    if let Some(port) = find_live_session_for_rune_dir(&pk, &dir) {
+                        record_profile_route(raw_prof, port, Some(dir), None, None, None);
+                        return Ok(port);
+                    }
+                }
+            }
         }
+        return Err(Error::NotFound(format!(
+            "no active browser CDP session found for `chrome_profile` `{raw_prof}`. Call `launch_chrome` with `chrome_profile: \"{raw_prof}\"` first."
+        )));
+    }
+
+    if let Some(p) = active_cdp_port_for_profile(None) {
+        return Ok(p);
     }
     Err(Error::NotFound(
         "no active browser CDP session found. Launch or attach a browser first with `launch_chrome`."
@@ -562,7 +876,51 @@ pub fn discover_browsers() -> Vec<BrowserInstall> {
             }
         }
     }
+
+    let rune_root = rune_persistent_profiles_root();
+    for proc_info in super::linux::scan_running_browser_processes() {
+        let Some(udir) = proc_info.user_data_dir else {
+            continue;
+        };
+        if rune_root.as_ref().is_some_and(|r| udir.starts_with(r)) {
+            continue;
+        }
+        if out.iter().any(|b| {
+            b.user_data_dir
+                .as_ref()
+                .is_some_and(|d| paths_same_dir(d, &udir))
+        }) {
+            continue;
+        }
+        let (kind, display_name, inspect_url) = browser_spec_for_executable(&proc_info.executable);
+        out.push(BrowserInstall {
+            kind,
+            display_name,
+            inspect_url,
+            executable: proc_info.executable,
+            user_data_dir: Some(udir),
+        });
+    }
     out
+}
+
+fn browser_spec_for_executable(exe: &str) -> (&'static str, &'static str, &'static str) {
+    let lower = exe.to_ascii_lowercase();
+    if lower.contains("brave") {
+        ("brave", "Brave", "brave://inspect/#remote-debugging")
+    } else if lower.contains("edge") || lower.contains("msedge") {
+        ("edge", "Microsoft Edge", "edge://inspect/#remote-debugging")
+    } else if lower.contains("vivaldi") {
+        ("vivaldi", "Vivaldi", "vivaldi://inspect/#remote-debugging")
+    } else if lower.contains("chromium") {
+        ("chromium", "Chromium", "chrome://inspect/#remote-debugging")
+    } else {
+        (
+            "chrome",
+            "Google Chrome",
+            "chrome://inspect/#remote-debugging",
+        )
+    }
 }
 
 /// Locate the primary installed Chromium-family browser executable across Linux,
@@ -600,40 +958,75 @@ fn rune_persistent_profiles_root() -> Option<PathBuf> {
     crate::platform::home_dir().map(|h| h.join(".rune/browser-profiles"))
 }
 
+fn profiles_in_user_data_dir(
+    data_dir: &Path,
+    browser_name: &str,
+    live_ready: bool,
+) -> Vec<ChromeProfile> {
+    let state_path = data_dir.join("Local State");
+    if let Ok(raw) = std::fs::read_to_string(&state_path) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            if let Some(cache) = val
+                .pointer("/profile/info_cache")
+                .and_then(|v| v.as_object())
+            {
+                let mut b_profiles: Vec<ChromeProfile> = cache
+                    .iter()
+                    .map(|(dir, info)| ChromeProfile {
+                        browser: browser_name.to_string(),
+                        directory: dir.clone(),
+                        name: info["name"].as_str().unwrap_or(dir).to_string(),
+                        email: info["user_name"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                        live_attach_ready: live_ready,
+                    })
+                    .collect();
+                b_profiles.sort_by(|a, b| a.directory.cmp(&b.directory));
+                return b_profiles;
+            }
+        }
+    }
+    Vec::new()
+}
+
 /// Enumerate local Chromium-family profiles (`Google Chrome`, `Brave`, `Microsoft Edge`,
 /// `Chromium`, `Vivaldi`) with live remote-debugging readiness, plus persistent
 /// Rune profiles (`rune-*`).
 pub fn list_chrome_profiles() -> Vec<ChromeProfile> {
     let mut all = Vec::new();
+    let running = super::linux::scan_running_browser_processes();
     for browser in discover_browsers() {
         let Some(ref data_dir) = browser.user_data_dir else {
             continue;
         };
         let live_ready = probe_devtools_active_port(data_dir).is_some();
-        let state_path = data_dir.join("Local State");
-        if let Ok(raw) = std::fs::read_to_string(&state_path) {
-            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                if let Some(cache) = val
-                    .pointer("/profile/info_cache")
-                    .and_then(|v| v.as_object())
-                {
-                    let mut b_profiles: Vec<ChromeProfile> = cache
-                        .iter()
-                        .map(|(dir, info)| ChromeProfile {
-                            browser: browser.display_name.to_string(),
-                            directory: dir.clone(),
-                            name: info["name"].as_str().unwrap_or(dir).to_string(),
-                            email: info["user_name"]
-                                .as_str()
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string),
-                            live_attach_ready: live_ready,
-                        })
-                        .collect();
-                    b_profiles.sort_by(|a, b| a.directory.cmp(&b.directory));
-                    all.extend(b_profiles);
-                }
-            }
+        let b_profiles = profiles_in_user_data_dir(data_dir, browser.display_name, live_ready);
+        if !b_profiles.is_empty() {
+            all.extend(b_profiles);
+        } else if live_ready {
+            let dir_name = running
+                .iter()
+                .find(|r| {
+                    r.user_data_dir
+                        .as_ref()
+                        .is_some_and(|d| paths_same_dir(d, data_dir))
+                })
+                .and_then(|r| r.profile_directory.clone())
+                .unwrap_or_else(|| "Default".to_string());
+            let label = data_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&dir_name)
+                .to_string();
+            all.push(ChromeProfile {
+                browser: browser.display_name.to_string(),
+                directory: dir_name,
+                name: label,
+                email: None,
+                live_attach_ready: true,
+            });
         }
     }
 
@@ -719,6 +1112,464 @@ fn sanitize_profile_slug(raw: &str) -> String {
     }
 }
 
+fn get_or_connect_browser_ws(port: u16) -> Result<(Arc<Mutex<WsClient>>, bool, Option<PathBuf>)> {
+    let (existing, bws_url, udir, label) = {
+        let g = crate::panic::lock(registry());
+        let sess = g.sessions.get(&port).ok_or_else(|| {
+            Error::NotFound(format!("no active browser CDP session on 127.0.0.1:{port}"))
+        })?;
+        (
+            sess.pooled_ws.clone(),
+            sess.browser_ws_url.clone(),
+            sess.user_data_dir.clone(),
+            sess.browser_label.clone(),
+        )
+    };
+    if let Some(ws_arc) = existing {
+        return Ok((ws_arc, true, udir));
+    }
+    let url = bws_url.ok_or_else(|| {
+        let lbl = label.as_deref().unwrap_or("browser");
+        Error::NotFound(format!(
+            "no {lbl} WebSocket URL recorded for CDP port {port}"
+        ))
+    })?;
+    let ws = WsClient::connect_with_timeout(&url, CDP_WS_IO_TIMEOUT)?;
+    let new_arc = Arc::new(Mutex::new(ws));
+    let mut g = crate::panic::lock(registry());
+    if let Some(sess) = g.sessions.get_mut(&port) {
+        if let Some(ref race_winner) = sess.pooled_ws {
+            return Ok((Arc::clone(race_winner), true, sess.user_data_dir.clone()));
+        }
+        sess.pooled_ws = Some(Arc::clone(&new_arc));
+    }
+    Ok((new_arc, false, udir))
+}
+
+fn evict_pooled_browser_ws(port: u16, ws_arc: &Arc<Mutex<WsClient>>, refresh_dir: Option<&Path>) {
+    let mut g = crate::panic::lock(registry());
+    if let Some(sess) = g.sessions.get_mut(&port) {
+        if sess
+            .pooled_ws
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, ws_arc))
+        {
+            sess.pooled_ws = None;
+            sess.tab_sessions.clear();
+            if let Some(dir) = refresh_dir {
+                if let Some((new_port, new_ws)) = probe_devtools_active_port(dir) {
+                    if new_port == port {
+                        sess.browser_ws_url = Some(new_ws);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn browser_ws_call(port: u16, method: &str, params: Value) -> Result<Value> {
+    for attempt in 0..2 {
+        let (ws_arc, was_reused, udir) = get_or_connect_browser_ws(port)?;
+        let (res, poisoned) = {
+            let mut ws = crate::panic::lock(&ws_arc);
+            let r = ws.call_on(None, method, params.clone());
+            let p = ws.poisoned;
+            (r, p)
+        };
+        match res {
+            Ok(val) => return Ok(val),
+            Err(err) => {
+                if poisoned {
+                    evict_pooled_browser_ws(port, &ws_arc, udir.as_deref());
+                    if was_reused && attempt == 0 {
+                        continue;
+                    }
+                }
+                return Err(err);
+            }
+        }
+    }
+    unreachable!()
+}
+
+fn is_stale_session_error(err: &Error) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("session with given id not found")
+        || msg.contains("session not found")
+        || msg.contains("no target with given id")
+        || msg.contains("target closed")
+}
+
+fn get_or_connect_direct_tab_ws(
+    port: u16,
+    tab: &BrowserTab,
+) -> Result<(Arc<Mutex<WsClient>>, bool)> {
+    let existing = {
+        let g = crate::panic::lock(registry());
+        g.sessions
+            .get(&port)
+            .and_then(|s| s.direct_tab_ws.get(&tab.id).cloned())
+    };
+    if let Some(ws_arc) = existing {
+        return Ok((ws_arc, true));
+    }
+    let ws_url = if !tab.ws_url.is_empty() {
+        tab.ws_url.clone()
+    } else {
+        list_tabs_on_port(port)?
+            .into_iter()
+            .find(|t| t.id == tab.id)
+            .map(|t| t.ws_url)
+            .filter(|u| !u.is_empty())
+            .ok_or_else(|| {
+                Error::NotFound(format!(
+                    "tab `{}` has no WebSocket URL on port {port}",
+                    tab.id
+                ))
+            })?
+    };
+    let ws = WsClient::connect_with_timeout(&ws_url, CDP_WS_IO_TIMEOUT)?;
+    let new_arc = Arc::new(Mutex::new(ws));
+    let mut g = crate::panic::lock(registry());
+    let sess = g
+        .sessions
+        .entry(port)
+        .or_insert_with(|| CdpBrowserSession::new(port));
+    if let Some(race_winner) = sess.direct_tab_ws.get(&tab.id) {
+        return Ok((Arc::clone(race_winner), true));
+    }
+    sess.direct_tab_ws
+        .insert(tab.id.clone(), Arc::clone(&new_arc));
+    Ok((new_arc, false))
+}
+
+fn evict_direct_tab_ws(port: u16, tab_id: &str, ws_arc: &Arc<Mutex<WsClient>>) {
+    let mut g = crate::panic::lock(registry());
+    if let Some(sess) = g.sessions.get_mut(&port) {
+        if sess
+            .direct_tab_ws
+            .get(tab_id)
+            .is_some_and(|cur| Arc::ptr_eq(cur, ws_arc))
+        {
+            sess.direct_tab_ws.remove(tab_id);
+        }
+    }
+}
+
+fn tab_session_call(port: u16, tab: &BrowserTab, method: &str, params: Value) -> Result<Value> {
+    if has_browser_ws(port) {
+        for attempt in 0..2 {
+            let (ws_arc, was_reused, udir) = get_or_connect_browser_ws(port)?;
+            let cached_sid = {
+                let g = crate::panic::lock(registry());
+                g.sessions
+                    .get(&port)
+                    .and_then(|s| s.tab_sessions.get(&tab.id).cloned())
+            };
+            let mut updated_sid: Option<String> = None;
+            let mut dropped_sid = false;
+            let (res, poisoned) = {
+                let mut ws = crate::panic::lock(&ws_arc);
+                let mut was_cached = cached_sid.is_some();
+                let mut sid_res: Result<String> = match cached_sid {
+                    Some(s) => Ok(s),
+                    None => ws
+                        .call_on(
+                            None,
+                            "Target.attachToTarget",
+                            json!({ "targetId": tab.id, "flatten": true }),
+                        )
+                        .and_then(|attach| {
+                            let s = attach["sessionId"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| {
+                                    Error::tool("CDP Target.attachToTarget returned no sessionId")
+                                })?
+                                .to_string();
+                            updated_sid = Some(s.clone());
+                            Ok(s)
+                        }),
+                };
+                let call_res = match sid_res {
+                    Ok(ref sid) => match ws.call_on(Some(sid), method, params.clone()) {
+                        Ok(v) => Ok(v),
+                        Err(err) if !ws.poisoned && was_cached && is_stale_session_error(&err) => {
+                            dropped_sid = true;
+                            was_cached = false;
+                            sid_res = ws
+                                .call_on(
+                                    None,
+                                    "Target.attachToTarget",
+                                    json!({ "targetId": tab.id, "flatten": true }),
+                                )
+                                .and_then(|attach| {
+                                    let s = attach["sessionId"]
+                                        .as_str()
+                                        .filter(|s| !s.is_empty())
+                                        .ok_or_else(|| {
+                                            Error::tool(
+                                                "CDP Target.attachToTarget returned no sessionId",
+                                            )
+                                        })?
+                                        .to_string();
+                                    updated_sid = Some(s.clone());
+                                    Ok(s)
+                                });
+                            match sid_res {
+                                Ok(ref fresh_sid) => {
+                                    ws.call_on(Some(fresh_sid), method, params.clone())
+                                }
+                                Err(attach_err) => Err(attach_err),
+                            }
+                        }
+                        Err(err) => Err(err),
+                    },
+                    Err(attach_err) => Err(attach_err),
+                };
+                (call_res, ws.poisoned)
+            };
+            if poisoned {
+                evict_pooled_browser_ws(port, &ws_arc, udir.as_deref());
+                if was_reused && attempt == 0 {
+                    continue;
+                }
+            } else {
+                let mut g = crate::panic::lock(registry());
+                if let Some(sess) = g.sessions.get_mut(&port) {
+                    if let Some(ns) = updated_sid {
+                        sess.tab_sessions.insert(tab.id.clone(), ns);
+                    } else if dropped_sid {
+                        sess.tab_sessions.remove(&tab.id);
+                    }
+                }
+            }
+            return res;
+        }
+        unreachable!()
+    }
+
+    let mut cur_tab = tab.clone();
+    for attempt in 0..2 {
+        let (ws_arc, was_reused) = get_or_connect_direct_tab_ws(port, &cur_tab)?;
+        let (res, poisoned) = {
+            let mut ws = crate::panic::lock(&ws_arc);
+            let r = ws.call_on(None, method, params.clone());
+            let p = ws.poisoned;
+            (r, p)
+        };
+        match res {
+            Ok(v) => return Ok(v),
+            Err(err) => {
+                if poisoned {
+                    evict_direct_tab_ws(port, &cur_tab.id, &ws_arc);
+                    if was_reused && attempt == 0 {
+                        cur_tab.ws_url.clear();
+                        continue;
+                    }
+                }
+                return Err(err);
+            }
+        }
+    }
+    unreachable!()
+}
+
+fn tab_session_call_batch(port: u16, tab: &BrowserTab, commands: &[(&str, Value)]) -> Result<()> {
+    if commands.is_empty() {
+        return Ok(());
+    }
+    if has_browser_ws(port) {
+        for attempt in 0..2 {
+            let (ws_arc, was_reused, udir) = get_or_connect_browser_ws(port)?;
+            let cached_sid = {
+                let g = crate::panic::lock(registry());
+                g.sessions
+                    .get(&port)
+                    .and_then(|s| s.tab_sessions.get(&tab.id).cloned())
+            };
+            let mut updated_sid: Option<String> = None;
+            let mut dropped_sid = false;
+            let (res, poisoned) = {
+                let mut ws = crate::panic::lock(&ws_arc);
+                let was_cached = cached_sid.is_some();
+                let sid_res: Result<String> = match cached_sid {
+                    Some(s) => Ok(s),
+                    None => ws
+                        .call_on(
+                            None,
+                            "Target.attachToTarget",
+                            json!({ "targetId": tab.id, "flatten": true }),
+                        )
+                        .and_then(|attach| {
+                            let s = attach["sessionId"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| {
+                                    Error::tool("CDP Target.attachToTarget returned no sessionId")
+                                })?
+                                .to_string();
+                            updated_sid = Some(s.clone());
+                            Ok(s)
+                        }),
+                };
+                let batch_res = match sid_res {
+                    Ok(ref sid) => match ws.call_batch_on(Some(sid), commands) {
+                        Ok(()) => Ok(()),
+                        Err(err) if !ws.poisoned && was_cached && is_stale_session_error(&err) => {
+                            dropped_sid = true;
+                            match ws.call_on(
+                                None,
+                                "Target.attachToTarget",
+                                json!({ "targetId": tab.id, "flatten": true }),
+                            ) {
+                                Ok(attach) => match attach["sessionId"]
+                                    .as_str()
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                                {
+                                    Some(fresh_sid) => {
+                                        updated_sid = Some(fresh_sid.clone());
+                                        ws.call_batch_on(Some(&fresh_sid), commands)
+                                    }
+                                    None => Err(Error::tool(
+                                        "CDP Target.attachToTarget returned no sessionId",
+                                    )),
+                                },
+                                Err(attach_err) => Err(attach_err),
+                            }
+                        }
+                        Err(err) => Err(err),
+                    },
+                    Err(attach_err) => Err(attach_err),
+                };
+                (batch_res, ws.poisoned)
+            };
+            if poisoned {
+                evict_pooled_browser_ws(port, &ws_arc, udir.as_deref());
+                if was_reused && attempt == 0 {
+                    continue;
+                }
+            } else {
+                let mut g = crate::panic::lock(registry());
+                if let Some(sess) = g.sessions.get_mut(&port) {
+                    if let Some(ns) = updated_sid {
+                        sess.tab_sessions.insert(tab.id.clone(), ns);
+                    } else if dropped_sid {
+                        sess.tab_sessions.remove(&tab.id);
+                    }
+                }
+            }
+            return res;
+        }
+        unreachable!()
+    }
+
+    let mut cur_tab = tab.clone();
+    for attempt in 0..2 {
+        let (ws_arc, was_reused) = get_or_connect_direct_tab_ws(port, &cur_tab)?;
+        let (res, poisoned) = {
+            let mut ws = crate::panic::lock(&ws_arc);
+            let r = ws.call_batch_on(None, commands);
+            let p = ws.poisoned;
+            (r, p)
+        };
+        match res {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if poisoned {
+                    evict_direct_tab_ws(port, &cur_tab.id, &ws_arc);
+                    if was_reused && attempt == 0 {
+                        cur_tab.ws_url.clear();
+                        continue;
+                    }
+                }
+                return Err(err);
+            }
+        }
+    }
+    unreachable!()
+}
+
+fn other_profile_ownership_on_port(
+    port: u16,
+    current_pk: &str,
+) -> (HashSet<String>, HashSet<String>) {
+    let g = crate::panic::lock(registry());
+    let mut other_tabs = HashSet::new();
+    let mut other_bcids = HashSet::new();
+    for (k, route) in &g.profile_routes {
+        if route.port == port && k != current_pk {
+            other_tabs.extend(route.owned_tab_ids.iter().cloned());
+            if let Some(ref bcid) = route.browser_context_id {
+                other_bcids.insert(bcid.clone());
+            }
+        }
+    }
+    (other_tabs, other_bcids)
+}
+
+fn filter_tabs_for_profile(
+    port: u16,
+    tabs: Vec<BrowserTab>,
+    profile: Option<&str>,
+) -> Vec<BrowserTab> {
+    let Some(raw_prof) = profile.map(str::trim).filter(|s| !s.is_empty()) else {
+        return tabs;
+    };
+    let pk = normalize_profile_key(raw_prof);
+    let (route_opt, other_tabs, other_bcids) = {
+        let g = crate::panic::lock(registry());
+        let route_opt = g.profile_routes.get(&pk).cloned();
+        let mut other_tabs = HashSet::new();
+        let mut other_bcids = HashSet::new();
+        for (k, r) in &g.profile_routes {
+            if r.port == port && k != &pk {
+                other_tabs.extend(r.owned_tab_ids.iter().cloned());
+                if let Some(ref b) = r.browser_context_id {
+                    other_bcids.insert(b.clone());
+                }
+            }
+        }
+        (route_opt, other_tabs, other_bcids)
+    };
+    let Some(route) = route_opt else {
+        return tabs
+            .into_iter()
+            .filter(|t| !other_tabs.contains(&t.id))
+            .collect();
+    };
+    if route.port != port {
+        return Vec::new();
+    }
+    let has_distinct_bcid = route
+        .browser_context_id
+        .as_ref()
+        .is_some_and(|b| !other_bcids.contains(b));
+
+    if !route.owned_tab_ids.is_empty() {
+        tabs.into_iter()
+            .filter(|t| {
+                route.owned_tab_ids.contains(&t.id)
+                    || (has_distinct_bcid
+                        && !other_tabs.contains(&t.id)
+                        && t.browser_context_id.as_deref() == route.browser_context_id.as_deref())
+            })
+            .collect()
+    } else if has_distinct_bcid {
+        tabs.into_iter()
+            .filter(|t| {
+                !other_tabs.contains(&t.id)
+                    && t.browser_context_id.as_deref() == route.browser_context_id.as_deref()
+            })
+            .collect()
+    } else {
+        tabs.into_iter()
+            .filter(|t| !other_tabs.contains(&t.id))
+            .collect()
+    }
+}
+
 /// Attach directly to a live browser instance via its `DevToolsActivePort` file
 /// (`ws://127.0.0.1:<port>/devtools/browser/<uuid>`) using multiplexed flat
 /// CDP sessions (`Target.attachToTarget` with `flatten: true`), preserving the
@@ -729,6 +1580,26 @@ pub fn attach_devtools_active_port_dir(
     url: Option<&str>,
     user_owned: bool,
 ) -> Result<LaunchReport> {
+    attach_devtools_active_port_dir_for_profile(
+        user_data_dir,
+        browser_label,
+        None,
+        None,
+        None,
+        url,
+        user_owned,
+    )
+}
+
+pub fn attach_devtools_active_port_dir_for_profile(
+    user_data_dir: &Path,
+    browser_label: &str,
+    browser_executable: Option<&str>,
+    matched_profile_dir: Option<&str>,
+    profile_key: Option<&str>,
+    url: Option<&str>,
+    user_owned: bool,
+) -> Result<LaunchReport> {
     let (port, ws_url) = probe_devtools_active_port(user_data_dir).ok_or_else(|| {
         Error::NotFound(format!(
             "no live `DevToolsActivePort` endpoint found in `{}`",
@@ -736,9 +1607,19 @@ pub fn attach_devtools_active_port_dir(
         ))
     })?;
 
-    set_attached_browser_ws(port, ws_url.clone(), None, user_owned);
+    let had_existing_session = registry_has_session(port);
+    set_attached_browser_ws(
+        port,
+        ws_url.clone(),
+        None,
+        user_owned,
+        Some(user_data_dir.to_path_buf()),
+        Some(browser_label.to_string()),
+    );
     let tabs = list_tabs_on_port(port).map_err(|e| {
-        let _ = take_owned_cdp_for_port(port);
+        if !had_existing_session {
+            let _ = take_owned_cdp_for_port(port);
+        }
         Error::tool(format!(
             "connected to {browser_label} on 127.0.0.1:{port} (`DevToolsActivePort`), but CDP session handshake was refused or timed out ({e}). If {browser_label} showed an 'Allow remote debugging' prompt, click Allow and retry."
         ))
@@ -747,13 +1628,242 @@ pub fn attach_devtools_active_port_dir(
     let target_url = url
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "about:blank");
-    let mut active_tab_id = tabs.first().map(|t| t.id.clone());
+    let raw_pk = profile_key.map(str::trim).filter(|s| !s.is_empty());
 
+    if let Some(pk_raw) = raw_pk {
+        let norm_pk = normalize_profile_key(pk_raw);
+        let existing_route = crate::panic::lock(registry())
+            .profile_routes
+            .get(&norm_pk)
+            .cloned();
+        let (other_tabs, other_bcids) = other_profile_ownership_on_port(port, &norm_pk);
+
+        let mut profile_tabs: Vec<BrowserTab> = if let Some(ref route) = existing_route {
+            if route.port == port {
+                tabs.iter()
+                    .filter(|t| {
+                        route.owned_tab_ids.contains(&t.id)
+                            || (route
+                                .browser_context_id
+                                .as_ref()
+                                .is_some_and(|b| !other_bcids.contains(b))
+                                && !other_tabs.contains(&t.id)
+                                && t.browser_context_id.as_deref()
+                                    == route.browser_context_id.as_deref())
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        if profile_tabs.is_empty() && !other_tabs.is_empty() {
+            // Look for an unowned tab in a distinct browserContextId not owned by other profiles.
+            if let Some(distinct_tab) = tabs.iter().find(|t| {
+                !other_tabs.contains(&t.id)
+                    && t.browser_context_id
+                        .as_ref()
+                        .is_some_and(|b| !other_bcids.contains(b))
+            }) {
+                let distinct_bcid = distinct_tab.browser_context_id.clone();
+                profile_tabs = tabs
+                    .iter()
+                    .filter(|t| {
+                        !other_tabs.contains(&t.id) && t.browser_context_id == distinct_bcid
+                    })
+                    .cloned()
+                    .collect();
+            }
+        } else if profile_tabs.is_empty() && other_tabs.is_empty() {
+            profile_tabs = tabs.clone();
+        }
+
+        let mut route_bcid = existing_route
+            .as_ref()
+            .filter(|r| r.port == port)
+            .and_then(|r| r.browser_context_id.clone())
+            .or_else(|| {
+                profile_tabs
+                    .first()
+                    .and_then(|t| t.browser_context_id.clone())
+            });
+
+        // If another profile already owns existing tabs on this port and no tab/context
+        // exists for this profile yet, help launch `--profile-directory` if available
+        // (respecting focus guard), or open an isolated tab for this profile.
+        if profile_tabs.is_empty() && !other_tabs.is_empty() {
+            record_profile_route(
+                pk_raw,
+                port,
+                Some(user_data_dir.to_path_buf()),
+                matched_profile_dir.map(str::to_string),
+                route_bcid.clone(),
+                None,
+            );
+            if let (Some(exe), Some(pdir)) = (browser_executable, matched_profile_dir) {
+                let exe_exists =
+                    Path::new(exe).is_file() || crate::platform::find_program(exe).is_some();
+                if exe_exists {
+                    let before_ids: HashSet<String> = tabs.iter().map(|t| t.id.clone()).collect();
+                    let screen_locked = super::is_screen_locked();
+                    let focus_guard = (!screen_locked).then(capture_focus_guard);
+                    let launch_url = target_url.unwrap_or("about:blank");
+                    let args = vec![
+                        format!("--user-data-dir={}", user_data_dir.display()),
+                        format!("--profile-directory={pdir}"),
+                        launch_url.to_string(),
+                    ];
+                    if spawn_gui_background(exe, &args, None).is_ok() {
+                        let poll_deadline = Instant::now() + Duration::from_millis(3500);
+                        let mut spawned_tab: Option<BrowserTab> = None;
+                        while Instant::now() < poll_deadline {
+                            if let Ok(cur_tabs) = list_tabs_on_port(port) {
+                                if let Some(new_t) =
+                                    cur_tabs.into_iter().find(|t| !before_ids.contains(&t.id))
+                                {
+                                    spawned_tab = Some(new_t);
+                                    break;
+                                }
+                            }
+                            std::thread::sleep(Duration::from_millis(120));
+                        }
+                        if let Some(ref guard) = focus_guard {
+                            let _ = isolate_and_restore_after_launch(guard, None);
+                        }
+                        if let Some(st) = spawned_tab {
+                            route_bcid = route_bcid.or_else(|| st.browser_context_id.clone());
+                            record_profile_route(
+                                pk_raw,
+                                port,
+                                Some(user_data_dir.to_path_buf()),
+                                Some(pdir.to_string()),
+                                route_bcid,
+                                Some(st.id.clone()),
+                            );
+                            set_active_cdp(port, Some(st.id.clone()), None);
+                            if target_url.is_some() {
+                                let _ = wait_for_ready_state(
+                                    port,
+                                    &st.id,
+                                    Some(pk_raw),
+                                    None,
+                                    Duration::from_secs(6),
+                                )?;
+                            }
+                            return Ok(LaunchReport {
+                                message: format!(
+                                    "Attached directly to live {browser_label} profile `{pdir}` on 127.0.0.1:{port} (tab `{}`). Logged-in accounts and tabs are isolated via background CDP.",
+                                    st.id
+                                ),
+                                pid: None,
+                                resolved: browser_label.to_string(),
+                                window_handle: None,
+                                window_title: (!st.title.is_empty()).then_some(st.title),
+                                cdp_port: Some(port),
+                                tab_id: Some(st.id),
+                                workspace: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if profile_tabs.is_empty() {
+            record_profile_route(
+                pk_raw,
+                port,
+                Some(user_data_dir.to_path_buf()),
+                matched_profile_dir.map(str::to_string),
+                route_bcid.clone(),
+                None,
+            );
+        } else {
+            for t in profile_tabs.iter().rev() {
+                record_profile_route(
+                    pk_raw,
+                    port,
+                    Some(user_data_dir.to_path_buf()),
+                    matched_profile_dir.map(str::to_string),
+                    route_bcid.clone().or_else(|| t.browser_context_id.clone()),
+                    Some(t.id.clone()),
+                );
+            }
+        }
+
+        let mut active_tab_id = profile_tabs.first().map(|t| t.id.clone());
+        let mut active_title = profile_tabs.first().map(|t| t.title.clone());
+        if let Some(u) = target_url {
+            let rep = browser_action_for_profile(
+                Some(port),
+                None,
+                Some(pk_raw),
+                "new_tab",
+                None,
+                None,
+                Some(u),
+                None,
+                None,
+                None,
+                None,
+            )?;
+            if rep.tab_id.is_empty() {
+                return Err(Error::tool(format!(
+                    "opened new tab in {browser_label} for `{u}` on 127.0.0.1:{port}, but CDP returned no tab_id"
+                )));
+            }
+            active_tab_id = Some(rep.tab_id);
+            if !rep.title.is_empty() {
+                active_title = Some(rep.title);
+            }
+        } else if active_tab_id.is_none() && !other_tabs.is_empty() {
+            let rep = browser_action_for_profile(
+                Some(port),
+                None,
+                Some(pk_raw),
+                "new_tab",
+                None,
+                None,
+                Some("about:blank"),
+                None,
+                None,
+                None,
+                None,
+            )?;
+            if !rep.tab_id.is_empty() {
+                active_tab_id = Some(rep.tab_id);
+            }
+        } else if let Some(ref tid) = active_tab_id {
+            set_active_cdp(port, Some(tid.clone()), None);
+        }
+
+        return Ok(LaunchReport {
+            message: format!(
+                "Attached directly to live {browser_label} session on 127.0.0.1:{port} ({} profile tab(s), active tab `{}`). Logged-in accounts and open tabs are ready via background CDP (0% cursor/focus interruption).",
+                profile_tabs.len().max(usize::from(active_tab_id.is_some())),
+                active_tab_id.as_deref().unwrap_or("none"),
+            ),
+            pid: None,
+            resolved: browser_label.to_string(),
+            window_handle: None,
+            window_title: active_title,
+            cdp_port: Some(port),
+            tab_id: active_tab_id,
+            workspace: None,
+        });
+    }
+
+    let mut active_tab_id = tabs.first().map(|t| t.id.clone());
+    let mut active_title = tabs.first().map(|t| t.title.clone());
     if let Some(u) = target_url {
         // When attaching to the user's live browser, open requested URL in a new tab
         // rather than overwriting the user's currently open tab unless no tabs exist.
-        if let Ok(rep) = browser_action(
+        let rep = browser_action_for_profile(
             Some(port),
+            None,
             None,
             "new_tab",
             None,
@@ -763,10 +1873,15 @@ pub fn attach_devtools_active_port_dir(
             None,
             None,
             None,
-        ) {
-            if !rep.tab_id.is_empty() {
-                active_tab_id = Some(rep.tab_id);
-            }
+        )?;
+        if rep.tab_id.is_empty() {
+            return Err(Error::tool(format!(
+                "opened new tab in {browser_label} for `{u}` on 127.0.0.1:{port}, but CDP returned no tab_id"
+            )));
+        }
+        active_tab_id = Some(rep.tab_id);
+        if !rep.title.is_empty() {
+            active_title = Some(rep.title);
         }
     } else if let Some(ref tid) = active_tab_id {
         set_active_cdp(port, Some(tid.clone()), None);
@@ -781,7 +1896,7 @@ pub fn attach_devtools_active_port_dir(
         pid: None,
         resolved: browser_label.to_string(),
         window_handle: None,
-        window_title: tabs.first().map(|t| t.title.clone()),
+        window_title: active_title,
         cdp_port: Some(port),
         tab_id: active_tab_id,
         workspace: None,
@@ -814,6 +1929,144 @@ fn select_browser(hint: Option<&str>, browsers: &[BrowserInstall]) -> Option<Bro
     browsers.first().cloned()
 }
 
+fn match_browser_profile<'a>(
+    candidate_browsers: &[&'a BrowserInstall],
+    prof_query: &str,
+    running: &[super::linux::RunningBrowserProcess],
+) -> Option<(&'a BrowserInstall, Option<ChromeProfile>)> {
+    let q = prof_query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    let mut ordered: Vec<&'a BrowserInstall> = Vec::with_capacity(candidate_browsers.len());
+    for &b in candidate_browsers {
+        if b.user_data_dir
+            .as_ref()
+            .is_some_and(|d| probe_devtools_active_port(d).is_some())
+        {
+            ordered.push(b);
+        }
+    }
+    for &b in candidate_browsers {
+        if !b
+            .user_data_dir
+            .as_ref()
+            .is_some_and(|d| probe_devtools_active_port(d).is_some())
+        {
+            ordered.push(b);
+        }
+    }
+    // 1. Exact case-insensitive match on Local State directory, name, or email.
+    for &b in &ordered {
+        let Some(ref udir) = b.user_data_dir else {
+            continue;
+        };
+        let profs = profiles_in_user_data_dir(udir, b.display_name, false);
+        if let Some(cp) = profs.into_iter().find(|cp| {
+            cp.directory.eq_ignore_ascii_case(q)
+                || cp.name.eq_ignore_ascii_case(q)
+                || cp
+                    .email
+                    .as_deref()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(q))
+        }) {
+            return Some((b, Some(cp)));
+        }
+    }
+    // 2. Match running browser process `--profile-directory` or `--user-data-dir` path/basename.
+    for &b in &ordered {
+        let Some(ref udir) = b.user_data_dir else {
+            continue;
+        };
+        if udir.to_string_lossy().eq_ignore_ascii_case(q)
+            || udir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case(q))
+        {
+            return Some((b, None));
+        }
+        if running.iter().any(|r| {
+            r.user_data_dir
+                .as_ref()
+                .is_some_and(|d| paths_same_dir(d, udir))
+                && r.profile_directory
+                    .as_deref()
+                    .is_some_and(|pd| pd.eq_ignore_ascii_case(q))
+        }) {
+            return Some((
+                b,
+                Some(ChromeProfile {
+                    browser: b.display_name.to_string(),
+                    directory: q.to_string(),
+                    name: q.to_string(),
+                    email: None,
+                    live_attach_ready: probe_devtools_active_port(udir).is_some(),
+                }),
+            ));
+        }
+    }
+    // 3. Substring match on Local State name or email.
+    let q_low = q.to_ascii_lowercase();
+    for &b in &ordered {
+        let Some(ref udir) = b.user_data_dir else {
+            continue;
+        };
+        let profs = profiles_in_user_data_dir(udir, b.display_name, false);
+        if let Some(cp) = profs.into_iter().find(|cp| {
+            cp.name.to_ascii_lowercase().contains(&q_low)
+                || cp
+                    .email
+                    .as_deref()
+                    .is_some_and(|e| e.to_ascii_lowercase().contains(&q_low))
+        }) {
+            return Some((b, Some(cp)));
+        }
+    }
+    None
+}
+
+fn find_live_session_for_rune_dir(profile_key: &str, dir: &Path) -> Option<u16> {
+    let reg_port = {
+        let g = crate::panic::lock(registry());
+        let from_route = g.profile_routes.get(profile_key).and_then(|r| {
+            g.sessions
+                .get(&r.port)
+                .map(|s| (r.port, s.browser_ws_url.is_some() || s.pooled_ws.is_some()))
+        });
+        from_route.or_else(|| {
+            g.sessions
+                .values()
+                .find(|s| {
+                    s.owned_data_dir
+                        .as_ref()
+                        .is_some_and(|d| paths_same_dir(d, dir))
+                        || s.user_data_dir
+                            .as_ref()
+                            .is_some_and(|d| paths_same_dir(d, dir))
+                })
+                .map(|s| (s.port, s.browser_ws_url.is_some() || s.pooled_ws.is_some()))
+        })
+    };
+    if let Some((p, has_bws)) = reg_port {
+        if port_alive(p, has_bws) {
+            return Some(p);
+        }
+    }
+    if let Some((p, ws_url)) = probe_devtools_active_port(dir) {
+        set_attached_browser_ws(
+            p,
+            ws_url,
+            None,
+            false,
+            Some(dir.to_path_buf()),
+            Some("Rune Isolated".into()),
+        );
+        return Some(p);
+    }
+    None
+}
+
 /// Launch or attach a Chromium-family browser (`Google Chrome`, `Brave`,
 /// `Microsoft Edge`, `Chromium`, `Vivaldi`) with background CDP control.
 pub fn launch_chrome(
@@ -835,7 +2088,7 @@ pub fn launch_chrome_with_browser(
     headless: bool,
 ) -> Result<LaunchReport> {
     let browsers = discover_browsers();
-    if browsers.is_empty() && browser_hint.is_none() {
+    if browsers.is_empty() && browser_hint.is_none() && debug_port.is_none() {
         return Err(Error::NotFound(
             "no Chromium-based browser (`google-chrome`, `brave`, `msedge`, `chromium`, or `vivaldi`) was found on this machine"
                 .into(),
@@ -844,19 +2097,115 @@ pub fn launch_chrome_with_browser(
 
     // 1. Explicit `debug_port` attach if already listening.
     if let Some(port) = debug_port {
-        if cdp_http_get(port, "/json/version").is_ok() {
+        let mut live = browser_ws_for_port(port).is_some() && tcp_alive(port, 400);
+        let mut discovered_dir: Option<PathBuf> = None;
+        if !live {
+            if let Some((dir, ws_url)) = probe_devtools_active_port_for_port(port) {
+                set_attached_browser_ws(
+                    port,
+                    ws_url,
+                    None,
+                    true,
+                    Some(dir.clone()),
+                    Some("Chromium Browser".into()),
+                );
+                discovered_dir = Some(dir);
+                live = true;
+            }
+        }
+        if !live {
+            if let Ok(ver_json) = cdp_http_get(port, "/json/version") {
+                let bws = serde_json::from_str::<Value>(&ver_json)
+                    .ok()
+                    .and_then(|v| v["webSocketDebuggerUrl"].as_str().map(str::to_string))
+                    .filter(|u| u.starts_with("ws://"));
+                if let Some(ws_url) = bws {
+                    set_attached_browser_ws(port, ws_url, None, false, None, None);
+                } else {
+                    set_active_cdp(port, None, None);
+                }
+                live = true;
+            }
+        }
+        if live {
+            let tabs = list_tabs_on_port(port)?;
             let target_url = url
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("about:blank");
-            let tabs = browser_tabs(Some(port)).unwrap_or_default();
-            let tab_id = if let Some(first) = tabs.first() {
-                if target_url != "about:blank" {
-                    let _ = browser_navigate(Some(port), Some(&first.id), target_url);
+            let prof_raw = profile.map(str::trim).filter(|s| !s.is_empty());
+            let mut active_title = tabs.first().map(|t| t.title.clone());
+            let tab_id = if let Some(pk) = prof_raw {
+                let norm_pk = normalize_profile_key(pk);
+                let (other_tabs, _) = other_profile_ownership_on_port(port, &norm_pk);
+                let existing_scoped = filter_tabs_for_profile(port, tabs.clone(), Some(pk));
+                if let Some(existing) = existing_scoped.first() {
+                    record_profile_route(
+                        pk,
+                        port,
+                        discovered_dir.clone(),
+                        None,
+                        existing.browser_context_id.clone(),
+                        Some(existing.id.clone()),
+                    );
+                    if target_url != "about:blank" {
+                        let nav = browser_navigate_for_profile(
+                            Some(port),
+                            Some(&existing.id),
+                            Some(pk),
+                            target_url,
+                        )?;
+                        active_title = Some(nav.title);
+                    }
+                    Some(existing.id.clone())
+                } else if target_url != "about:blank" || !other_tabs.is_empty() {
+                    record_profile_route(pk, port, discovered_dir.clone(), None, None, None);
+                    let rep = browser_action_for_profile(
+                        Some(port),
+                        None,
+                        Some(pk),
+                        "new_tab",
+                        None,
+                        None,
+                        Some(target_url),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )?;
+                    if !rep.title.is_empty() {
+                        active_title = Some(rep.title);
+                    }
+                    (!rep.tab_id.is_empty()).then_some(rep.tab_id)
+                } else {
+                    record_profile_route(pk, port, discovered_dir.clone(), None, None, None);
+                    None
                 }
-                Some(first.id.clone())
+            } else if target_url != "about:blank" {
+                if let Some(first) = tabs.first() {
+                    let nav = browser_navigate(Some(port), Some(&first.id), target_url)?;
+                    active_title = Some(nav.title);
+                    Some(first.id.clone())
+                } else {
+                    let rep = browser_action(
+                        Some(port),
+                        None,
+                        "new_tab",
+                        None,
+                        None,
+                        Some(target_url),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )?;
+                    if !rep.title.is_empty() {
+                        active_title = Some(rep.title);
+                    }
+                    (!rep.tab_id.is_empty()).then_some(rep.tab_id)
+                }
             } else {
-                None
+                tabs.first().map(|t| t.id.clone())
             };
             set_active_cdp(port, tab_id.clone(), None);
             let resolved_name = select_browser(browser_hint, &browsers)
@@ -870,7 +2219,7 @@ pub fn launch_chrome_with_browser(
                 pid: None,
                 resolved: resolved_name,
                 window_handle: None,
-                window_title: tabs.first().map(|t| t.title.clone()),
+                window_title: active_title,
                 cdp_port: Some(port),
                 tab_id,
                 workspace: None,
@@ -881,6 +2230,7 @@ pub fn launch_chrome_with_browser(
     // 2. Profile handling: distinguish `rune-*` persistent isolated profiles vs
     //    the user's main logged-in browser profiles (`Default`, `Profile 100`, email/name).
     let mut persistent_rune_dir: Option<PathBuf> = None;
+    let mut rune_profile_raw: Option<String> = None;
     let mut effective_browser_hint = browser_hint.map(str::to_string);
 
     if !guest {
@@ -895,8 +2245,10 @@ pub fn launch_chrome_with_browser(
                 effective_browser_hint = Some(bp.to_string());
             }
 
-            if raw_prof.starts_with("rune-") || raw_prof.starts_with("rune:") {
+            let raw_lower = raw_prof.to_ascii_lowercase();
+            if raw_lower.starts_with("rune-") || raw_lower.starts_with("rune:") {
                 let slug = sanitize_profile_slug(raw_prof);
+                let norm_pk = normalize_profile_key(raw_prof);
                 if let Some(root) = rune_persistent_profiles_root() {
                     let dir = root.join(&slug);
                     let _ = std::fs::create_dir_all(&dir);
@@ -906,7 +2258,78 @@ pub fn launch_chrome_with_browser(
                         let _ =
                             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
                     }
+
+                    // Re-attach to an already-running `rune-*` profile instead of hitting SingletonLock!
+                    if let Some(existing_port) = find_live_session_for_rune_dir(&norm_pk, &dir) {
+                        let tabs = list_tabs_on_port(existing_port)?;
+                        let scoped =
+                            filter_tabs_for_profile(existing_port, tabs.clone(), Some(raw_prof));
+                        let chosen_tab = scoped.first().or_else(|| tabs.first()).cloned();
+                        let bcid = chosen_tab
+                            .as_ref()
+                            .and_then(|t| t.browser_context_id.clone());
+                        record_profile_route(
+                            raw_prof,
+                            existing_port,
+                            Some(dir.clone()),
+                            None,
+                            bcid,
+                            chosen_tab.as_ref().map(|t| t.id.clone()),
+                        );
+                        let target_url = url
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && *s != "about:blank");
+                        let mut active_title = chosen_tab.as_ref().map(|t| t.title.clone());
+                        let final_tab_id = if let Some(u) = target_url {
+                            if let Some(ref tab) = chosen_tab {
+                                let nav = browser_navigate_for_profile(
+                                    Some(existing_port),
+                                    Some(&tab.id),
+                                    Some(raw_prof),
+                                    u,
+                                )?;
+                                active_title = Some(nav.title);
+                                Some(nav.tab_id)
+                            } else {
+                                let rep = browser_action_for_profile(
+                                    Some(existing_port),
+                                    None,
+                                    Some(raw_prof),
+                                    "new_tab",
+                                    None,
+                                    None,
+                                    Some(u),
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                )?;
+                                if !rep.title.is_empty() {
+                                    active_title = Some(rep.title);
+                                }
+                                (!rep.tab_id.is_empty()).then_some(rep.tab_id)
+                            }
+                        } else {
+                            chosen_tab.map(|t| t.id)
+                        };
+                        set_active_cdp(existing_port, final_tab_id.clone(), None);
+                        return Ok(LaunchReport {
+                            message: format!(
+                                "Re-attached to running persistent AI profile `{raw_prof}` on 127.0.0.1:{existing_port} (tab `{}`). All browser operations run in the background without moving your cursor.",
+                                final_tab_id.as_deref().unwrap_or("default")
+                            ),
+                            pid: None,
+                            resolved: dir.display().to_string(),
+                            window_handle: None,
+                            window_title: active_title,
+                            cdp_port: Some(existing_port),
+                            tab_id: final_tab_id,
+                            workspace: None,
+                        });
+                    }
+
                     persistent_rune_dir = Some(dir);
+                    rune_profile_raw = Some(raw_prof.to_string());
                 }
             } else {
                 // User requested one of their real browser profiles (`Default`, `Profile 100`, `Buya`, email, or `"live"`/`"active"`).
@@ -925,48 +2348,68 @@ pub fn launch_chrome_with_browser(
                         browsers.iter().collect()
                     };
 
-                // First check if any matching browser already has `DevToolsActivePort` live!
-                for b in &candidate_browsers {
-                    if let Some(ref udir) = b.user_data_dir {
+                if prof_query.eq_ignore_ascii_case("live")
+                    || prof_query.eq_ignore_ascii_case("active")
+                {
+                    for b in &candidate_browsers {
+                        if let Some(ref udir) = b.user_data_dir {
+                            if probe_devtools_active_port(udir).is_some() {
+                                return attach_devtools_active_port_dir_for_profile(
+                                    udir,
+                                    b.display_name,
+                                    Some(&b.executable),
+                                    None,
+                                    Some(raw_prof),
+                                    url,
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // Match `prof_query` to the exact browser owning this profile BEFORE attaching!
+                let running = super::linux::scan_running_browser_processes();
+                let matched = match_browser_profile(&candidate_browsers, prof_query, &running);
+                if let Some((owner_browser, matched_cp)) = matched {
+                    if let Some(ref udir) = owner_browser.user_data_dir {
                         if probe_devtools_active_port(udir).is_some() {
-                            return attach_devtools_active_port_dir(
+                            return attach_devtools_active_port_dir_for_profile(
                                 udir,
-                                b.display_name,
+                                owner_browser.display_name,
+                                Some(&owner_browser.executable),
+                                matched_cp.as_ref().map(|c| c.directory.as_str()),
+                                Some(raw_prof),
                                 url,
                                 true,
                             );
                         }
                     }
+                    let prof_desc = match matched_cp {
+                        Some(mp) => format!("`{}` (\"{}\")", mp.directory, mp.name),
+                        None => format!("`{prof_query}`"),
+                    };
+                    return Err(Error::Denied(format!(
+                        "cannot attach to {} user profile {prof_desc} yet because modern Chromium (136+) blocks external attachment to main user profiles unless remote debugging is enabled inside the browser. To let Rune control your logged-in {} account and open tabs without opening a blank profile: in your {} window, open `{}`, enable 'Allow remote debugging for this browser instance', then retry `launch_chrome` (and click Allow on the browser banner). For a separate clean or persistent automation browser that needs no toggle, omit `chrome_profile` or pass `chrome_profile: \"rune-default\"`.",
+                        owner_browser.display_name,
+                        owner_browser.display_name,
+                        owner_browser.display_name,
+                        owner_browser.inspect_url
+                    )));
                 }
 
-                // Not live yet: locate which browser owns this profile to give exact 1-step guidance
-                // instead of opening a deceptive blank `/tmp/rcdp-...` window.
-                let all_profs = list_chrome_profiles();
-                let matched_prof = all_profs.iter().find(|cp| {
-                    cp.browser != "Rune Isolated"
-                        && (cp.directory.eq_ignore_ascii_case(prof_query)
-                            || cp.name.eq_ignore_ascii_case(prof_query)
-                            || cp
-                                .email
-                                .as_deref()
-                                .is_some_and(|e| e.eq_ignore_ascii_case(prof_query)))
-                });
-                let owner_browser = matched_prof
-                    .and_then(|mp| browsers.iter().find(|b| b.display_name == mp.browser))
-                    .or_else(|| candidate_browsers.first().copied())
+                let fallback_browser = candidate_browsers
+                    .first()
+                    .copied()
                     .or_else(|| browsers.first());
-                let b_name = owner_browser
+                let b_name = fallback_browser
                     .map(|b| b.display_name)
                     .unwrap_or("Google Chrome");
-                let inspect_url = owner_browser
+                let inspect_url = fallback_browser
                     .map(|b| b.inspect_url)
                     .unwrap_or("chrome://inspect/#remote-debugging");
-                let prof_desc = match matched_prof {
-                    Some(mp) => format!("`{}` (\"{}\")", mp.directory, mp.name),
-                    None => format!("`{prof_query}`"),
-                };
                 return Err(Error::Denied(format!(
-                    "cannot attach to {b_name} user profile {prof_desc} yet because modern Chromium (136+) blocks external attachment to main user profiles unless remote debugging is enabled inside the browser. To let Rune control your logged-in {b_name} account and open tabs without opening a blank profile: in your {b_name} window, open `{inspect_url}`, enable 'Allow remote debugging for this browser instance', then retry `launch_chrome` (and click Allow on the browser banner). For a separate clean or persistent automation browser that needs no toggle, omit `chrome_profile` or pass `chrome_profile: \"rune-default\"`."
+                    "cannot attach to {b_name} user profile `{prof_query}`: no matching live or configured browser profile was found with remote debugging active. To let Rune control your logged-in {b_name} account: in your {b_name} window, open `{inspect_url}`, enable 'Allow remote debugging for this browser instance', then retry `launch_chrome` (and click Allow on the browser banner). For a separate clean or persistent automation browser that needs no toggle, omit `chrome_profile` or pass `chrome_profile: \"rune-default\"`."
                 )));
             }
         }
@@ -1059,8 +2502,46 @@ pub fn launch_chrome_with_browser(
         )));
     }
     invalidate_window_cache();
+    let discovered_bws = probe_devtools_active_port(&data_dir)
+        .filter(|(p, _)| *p == port)
+        .map(|(_, ws)| ws)
+        .or_else(|| {
+            cdp_http_get(port, "/json/version").ok().and_then(|v| {
+                serde_json::from_str::<Value>(&v)
+                    .ok()
+                    .and_then(|json_v| json_v["webSocketDebuggerUrl"].as_str().map(str::to_string))
+                    .filter(|u| u.starts_with("ws://"))
+            })
+        });
     let tab_id = first_tab.as_ref().map(|t| t.id.clone());
-    set_owned_cdp(port, tab_id.clone(), pid, data_dir.clone(), cleanup_dir);
+    set_owned_cdp(
+        port,
+        tab_id.clone(),
+        pid,
+        data_dir.clone(),
+        cleanup_dir,
+        discovered_bws,
+    );
+    if let Some(ref rprof) = rune_profile_raw {
+        let rich_tab = if has_browser_ws(port) {
+            list_tabs_on_port(port)
+                .ok()
+                .and_then(|ts| ts.into_iter().next())
+        } else {
+            first_tab.clone()
+        };
+        record_profile_route(
+            rprof,
+            port,
+            Some(data_dir.clone()),
+            None,
+            rich_tab.as_ref().and_then(|t| t.browser_context_id.clone()),
+            rich_tab
+                .as_ref()
+                .map(|t| t.id.clone())
+                .or_else(|| tab_id.clone()),
+        );
+    }
 
     // Poll for the newly spawned browser window (matching exact `--user-data-dir`
     // process tree on Linux, spawned PID, or newly appeared browser window) and
@@ -1119,7 +2600,15 @@ pub fn launch_chrome_with_browser(
     // Perform deterministic CDP Page.navigate if an initial URL was given.
     if initial_url != "about:blank" {
         if let Some(ref tid) = tab_id {
-            let _ = browser_navigate(Some(port), Some(tid), initial_url);
+            if let Err(err) = browser_navigate_for_profile(
+                Some(port),
+                Some(tid),
+                rune_profile_raw.as_deref(),
+                initial_url,
+            ) {
+                let _ = browser_close(Some(port));
+                return Err(err);
+            }
         }
     }
 
@@ -1156,31 +2645,9 @@ pub fn launch_chrome_with_browser(
     })
 }
 
-fn connect_tab_ws(port: u16, tab: &BrowserTab) -> Result<WsClient> {
-    if let Some((bws_url, _)) = browser_ws_for_port(port) {
-        let mut ws = WsClient::connect_with_timeout(&bws_url, Duration::from_secs(30))?;
-        let attach = ws.call(
-            "Target.attachToTarget",
-            json!({
-                "targetId": tab.id,
-                "flatten": true
-            }),
-        )?;
-        let sid = attach["sessionId"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| Error::tool("CDP Target.attachToTarget returned no sessionId"))?
-            .to_string();
-        ws.session_id = Some(sid);
-        return Ok(ws);
-    }
-    WsClient::connect(&tab.ws_url)
-}
-
 fn list_tabs_on_port(port: u16) -> Result<Vec<BrowserTab>> {
-    if let Some((bws_url, _)) = browser_ws_for_port(port) {
-        let mut ws = WsClient::connect_with_timeout(&bws_url, Duration::from_secs(30))?;
-        let res = ws.call("Target.getTargets", json!({}))?;
+    if has_browser_ws(port) {
+        let res = browser_ws_call(port, "Target.getTargets", json!({}))?;
         let arr = res["targetInfos"].as_array().cloned().unwrap_or_default();
         let mut tabs = Vec::new();
         for item in arr {
@@ -1196,11 +2663,16 @@ fn list_tabs_on_port(port: u16) -> Result<Vec<BrowserTab>> {
             if id.is_empty() {
                 continue;
             }
+            let browser_context_id = item["browserContextId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             tabs.push(BrowserTab {
                 id,
                 title: item["title"].as_str().unwrap_or("").to_string(),
                 url: url.to_string(),
                 ws_url: String::new(),
+                browser_context_id,
             });
         }
         return Ok(tabs);
@@ -1227,34 +2699,53 @@ fn list_tabs_on_port(port: u16) -> Result<Vec<BrowserTab>> {
         if id.is_empty() || ws_url.is_empty() {
             continue;
         }
+        let browser_context_id = item["browserContextId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         tabs.push(BrowserTab {
             id,
             title: item["title"].as_str().unwrap_or("").to_string(),
             url: url.to_string(),
             ws_url,
+            browser_context_id,
         });
     }
     Ok(tabs)
 }
 
 pub fn browser_tabs(cdp_port: Option<u16>) -> Result<Vec<BrowserTab>> {
-    let port = resolve_cdp_port(cdp_port)?;
-    list_tabs_on_port(port)
+    browser_tabs_for_profile(cdp_port, None)
 }
 
-fn resolve_tab(port: u16, tab_id: Option<&str>) -> Result<BrowserTab> {
+pub fn browser_tabs_for_profile(
+    cdp_port: Option<u16>,
+    profile: Option<&str>,
+) -> Result<Vec<BrowserTab>> {
+    let port = resolve_cdp_port_for_profile(cdp_port, profile)?;
     let tabs = list_tabs_on_port(port)?;
+    Ok(filter_tabs_for_profile(port, tabs, profile))
+}
+
+fn resolve_tab_for_profile(
+    port: u16,
+    tab_id: Option<&str>,
+    profile: Option<&str>,
+) -> Result<BrowserTab> {
+    let all_tabs = list_tabs_on_port(port)?;
+    let prof_clean = profile.map(str::trim).filter(|s| !s.is_empty());
+    let tabs = filter_tabs_for_profile(port, all_tabs, prof_clean);
     if tabs.is_empty() {
-        return Err(Error::NotFound(format!(
-            "browser on 127.0.0.1:{port} has no open page tabs"
-        )));
+        return Err(Error::NotFound(match prof_clean {
+            Some(pk) => {
+                format!("browser on 127.0.0.1:{port} has no open page tabs for profile `{pk}`")
+            }
+            None => format!("browser on 127.0.0.1:{port} has no open page tabs"),
+        }));
     }
-    let wanted = tab_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| crate::panic::lock(&ACTIVE_CDP).last_tab_id.clone());
-    if let Some(ref w) = wanted {
+
+    let explicit_tab = tab_id.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(w) = explicit_tab {
         let q = w.to_ascii_lowercase();
         if let Some(found) = tabs
             .iter()
@@ -1269,31 +2760,90 @@ fn resolve_tab(port: u16, tab_id: Option<&str>) -> Result<BrowserTab> {
             })
         {
             set_active_cdp(port, Some(found.id.clone()), None);
+            if let Some(pk) = prof_clean {
+                record_profile_route(
+                    pk,
+                    port,
+                    None,
+                    None,
+                    found.browser_context_id.clone(),
+                    Some(found.id.clone()),
+                );
+            }
+            return Ok(found.clone());
+        }
+        return Err(Error::NotFound(match prof_clean {
+            Some(pk) => format!("tab `{w}` was not found for profile `{pk}` on 127.0.0.1:{port}"),
+            None => format!("tab `{w}` was not found on 127.0.0.1:{port}"),
+        }));
+    }
+
+    let stored_last = {
+        let g = crate::panic::lock(registry());
+        if let Some(pk) = prof_clean {
+            let norm = normalize_profile_key(pk);
+            g.profile_routes
+                .get(&norm)
+                .filter(|r| r.port == port)
+                .and_then(|r| r.last_tab_id.clone())
+        } else {
+            g.sessions.get(&port).and_then(|s| s.last_tab_id.clone())
+        }
+    };
+    if let Some(ref w) = stored_last {
+        if let Some(found) = tabs.iter().find(|t| t.id.eq_ignore_ascii_case(w)) {
+            set_active_cdp(port, Some(found.id.clone()), None);
             return Ok(found.clone());
         }
     }
     let first = tabs[0].clone();
     set_active_cdp(port, Some(first.id.clone()), None);
+    if let Some(pk) = prof_clean {
+        record_profile_route(
+            pk,
+            port,
+            None,
+            None,
+            first.browser_context_id.clone(),
+            Some(first.id.clone()),
+        );
+    }
     Ok(first)
 }
 
 fn wait_for_ready_state(
     port: u16,
     tab_id: &str,
+    profile: Option<&str>,
     prev_marker: Option<&str>,
     timeout: Duration,
 ) -> Result<(String, String, bool)> {
-    let tab = resolve_tab(port, Some(tab_id))?;
-    let mut ws = connect_tab_ws(port, &tab)?;
+    let tab = resolve_tab_for_profile(port, Some(tab_id), profile)?;
     let deadline = Instant::now() + timeout;
     loop {
-        let res = ws.call(
+        let eval_res = tab_session_call(
+            port,
+            &tab,
             "Runtime.evaluate",
             json!({
                 "expression": "({ready: document.readyState, url: String(location.href || ''), title: String(document.title || ''), marker: String(window.__runeNavGen || ''), hasBody: Boolean(document.body && document.body.children && document.body.children.length > 0)})",
                 "returnByValue": true
             }),
-        )?;
+        );
+        let res = match eval_res {
+            Ok(r) => r,
+            Err(err) => {
+                let msg = err.to_string().to_ascii_lowercase();
+                if (msg.contains("execution context was destroyed")
+                    || msg.contains("cannot find context with specified id"))
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(60));
+                    continue;
+                }
+                return Err(err);
+            }
+        };
         let val = &res["result"]["value"];
         let ready = val["ready"].as_str().unwrap_or("");
         let url = val["url"].as_str().unwrap_or(&tab.url).to_string();
@@ -1325,18 +2875,29 @@ pub fn browser_navigate(
     tab_id: Option<&str>,
     url: &str,
 ) -> Result<BrowserActionReport> {
-    let port = resolve_cdp_port(cdp_port)?;
-    let tab = resolve_tab(port, tab_id)?;
+    browser_navigate_for_profile(cdp_port, tab_id, None, url)
+}
+
+/// Navigate a browser tab scoped to an optional `chrome_profile` via CDP.
+pub fn browser_navigate_for_profile(
+    cdp_port: Option<u16>,
+    tab_id: Option<&str>,
+    profile: Option<&str>,
+    url: &str,
+) -> Result<BrowserActionReport> {
+    let port = resolve_cdp_port_for_profile(cdp_port, profile)?;
+    let tab = resolve_tab_for_profile(port, tab_id, profile)?;
     let target = url.trim();
     if target.is_empty() {
         return Err(Error::invalid(
             "`url` cannot be empty for `browser_navigate`",
         ));
     }
-    let mut ws = connect_tab_ws(port, &tab)?;
-    let _ = ws.call("Page.enable", json!({}));
+    let _ = tab_session_call(port, &tab, "Page.enable", json!({}))?;
     let nav_marker = format!("gen_{}", crate::store::now_ms());
-    let _ = ws.call(
+    let _ = tab_session_call(
+        port,
+        &tab,
         "Runtime.evaluate",
         json!({
             "expression": format!("window.__runeNavGen = {}; true", serde_json::to_string(&nav_marker).unwrap_or_else(|_| "\"\"".into())),
@@ -1345,25 +2906,29 @@ pub fn browser_navigate(
     );
     let action_name = match target.to_ascii_lowercase().as_str() {
         "back" => {
-            let _ = ws.call(
+            let _ = tab_session_call(
+                port,
+                &tab,
                 "Runtime.evaluate",
                 json!({"expression": "history.back(); true", "returnByValue": true}),
             )?;
             "back"
         }
         "forward" => {
-            let _ = ws.call(
+            let _ = tab_session_call(
+                port,
+                &tab,
                 "Runtime.evaluate",
                 json!({"expression": "history.forward(); true", "returnByValue": true}),
             )?;
             "forward"
         }
         "reload" => {
-            let _ = ws.call("Page.reload", json!({}))?;
+            let _ = tab_session_call(port, &tab, "Page.reload", json!({}))?;
             "reload"
         }
         _ => {
-            let nav = ws.call("Page.navigate", json!({ "url": target }))?;
+            let nav = tab_session_call(port, &tab, "Page.navigate", json!({ "url": target }))?;
             if let Some(err) = nav["errorText"].as_str().filter(|s| !s.is_empty()) {
                 return Err(Error::tool(format!(
                     "CDP navigation to `{target}` failed: {err}"
@@ -1372,21 +2937,20 @@ pub fn browser_navigate(
             "navigate"
         }
     };
-    drop(ws);
     std::thread::sleep(Duration::from_millis(80));
     let expect_new_doc = matches!(action_name, "reload" | "back" | "forward")
         || target.eq_ignore_ascii_case(&tab.url);
     let (final_url, final_title, verified) = wait_for_ready_state(
         port,
         &tab.id,
+        profile,
         if expect_new_doc {
             Some(nav_marker.as_str())
         } else {
             None
         },
         Duration::from_secs(6),
-    )
-    .unwrap_or((tab.url.clone(), tab.title.clone(), false));
+    )?;
     Ok(BrowserActionReport {
         cdp_port: port,
         tab_id: tab.id.clone(),
@@ -1407,9 +2971,18 @@ pub fn browser_navigate(
 /// via CDP, stamping each element with a 1-based `index` (`data-rune-idx`) so
 /// `browser_action` can target it deterministically.
 pub fn browser_snapshot(cdp_port: Option<u16>, tab_id: Option<&str>) -> Result<BrowserSnapshot> {
-    let port = resolve_cdp_port(cdp_port)?;
-    let tab = resolve_tab(port, tab_id)?;
-    let mut ws = connect_tab_ws(port, &tab)?;
+    browser_snapshot_for_profile(cdp_port, tab_id, None)
+}
+
+/// Inspect the active DOM and interactive elements of a tab scoped to an
+/// optional `chrome_profile` via CDP.
+pub fn browser_snapshot_for_profile(
+    cdp_port: Option<u16>,
+    tab_id: Option<&str>,
+    profile: Option<&str>,
+) -> Result<BrowserSnapshot> {
+    let port = resolve_cdp_port_for_profile(cdp_port, profile)?;
+    let tab = resolve_tab_for_profile(port, tab_id, profile)?;
     let js = r#"
 (() => {
     for (const stale of document.querySelectorAll('[data-rune-idx]')) {
@@ -1487,7 +3060,9 @@ pub fn browser_snapshot(cdp_port: Option<u16>, tab_id: Option<&str>) -> Result<B
     };
 })()
 "#;
-    let res = ws.call(
+    let res = tab_session_call(
+        port,
+        &tab,
         "Runtime.evaluate",
         json!({
             "expression": js,
@@ -1495,9 +3070,22 @@ pub fn browser_snapshot(cdp_port: Option<u16>, tab_id: Option<&str>) -> Result<B
             "awaitPromise": true
         }),
     )?;
-    let val = &res["result"]["value"];
+    check_js_exception(&res)?;
+    let val = res
+        .pointer("/result/value")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| {
+            Error::tool(format!(
+                "CDP `browser_snapshot` on tab `{}` returned no DOM snapshot payload",
+                tab.id
+            ))
+        })?;
     let elements: Vec<BrowserElement> =
-        serde_json::from_value(val["elements"].clone()).unwrap_or_default();
+        serde_json::from_value(val["elements"].clone()).map_err(|e| {
+            Error::tool(format!(
+                "CDP `browser_snapshot` returned invalid elements: {e}"
+            ))
+        })?;
     Ok(BrowserSnapshot {
         cdp_port: port,
         tab_id: tab.id,
@@ -1562,7 +3150,8 @@ fn check_js_exception(res: &Value) -> Result<()> {
 }
 
 fn resolve_element_center_in_tab(
-    ws: &mut WsClient,
+    port: u16,
+    tab: &BrowserTab,
     element_index: Option<usize>,
     selector: Option<&str>,
 ) -> Result<(i32, i32, String, String)> {
@@ -1582,7 +3171,9 @@ fn resolve_element_center_in_tab(
             }};
         }})()"#
     );
-    let res = ws.call(
+    let res = tab_session_call(
+        port,
+        tab,
         "Runtime.evaluate",
         json!({ "expression": js, "returnByValue": true, "awaitPromise": true }),
     )?;
@@ -1607,6 +3198,37 @@ fn resolve_element_center_in_tab(
 pub fn browser_action(
     cdp_port: Option<u16>,
     tab_id: Option<&str>,
+    action: &str,
+    element_index: Option<usize>,
+    selector: Option<&str>,
+    text: Option<&str>,
+    key: Option<&str>,
+    coords: Option<(i32, i32)>,
+    end_coords: Option<(i32, i32)>,
+    scroll_delta: Option<i32>,
+) -> Result<BrowserActionReport> {
+    browser_action_for_profile(
+        cdp_port,
+        tab_id,
+        None,
+        action,
+        element_index,
+        selector,
+        text,
+        key,
+        coords,
+        end_coords,
+        scroll_delta,
+    )
+}
+
+/// Perform a DOM / input action inside a browser tab scoped to an optional
+/// `chrome_profile` over CDP without moving the user's cursor or stealing focus.
+#[allow(clippy::too_many_arguments)]
+pub fn browser_action_for_profile(
+    cdp_port: Option<u16>,
+    tab_id: Option<&str>,
+    profile: Option<&str>,
     action: &str,
     element_index: Option<usize>,
     selector: Option<&str>,
@@ -1642,7 +3264,8 @@ pub fn browser_action(
         )));
     }
 
-    let port = resolve_cdp_port(cdp_port)?;
+    let port = resolve_cdp_port_for_profile(cdp_port, profile)?;
+    let prof_clean = profile.map(str::trim).filter(|s| !s.is_empty());
 
     match kind.as_str() {
         "close_browser" => {
@@ -1665,9 +3288,20 @@ pub fn browser_action(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("about:blank");
-            let (new_id, new_title) = if let Some((bws_url, _)) = browser_ws_for_port(port) {
-                let mut ws = WsClient::connect_with_timeout(&bws_url, Duration::from_secs(30))?;
-                let res = ws.call("Target.createTarget", json!({ "url": target_url }))?;
+            let prof_bcid = prof_clean.and_then(|pk| {
+                let norm = normalize_profile_key(pk);
+                let g = crate::panic::lock(registry());
+                g.profile_routes
+                    .get(&norm)
+                    .filter(|r| r.port == port)
+                    .and_then(|r| r.browser_context_id.clone())
+            });
+            let (new_id, mut new_title) = if has_browser_ws(port) {
+                let mut create_params = json!({ "url": target_url });
+                if let Some(ref bcid) = prof_bcid {
+                    create_params["browserContextId"] = json!(bcid);
+                }
+                let res = browser_ws_call(port, "Target.createTarget", create_params)?;
                 let id = res["targetId"].as_str().unwrap_or("").to_string();
                 (id, String::new())
             } else {
@@ -1681,17 +3315,38 @@ pub fn browser_action(
                     val["title"].as_str().unwrap_or("").to_string(),
                 )
             };
+            let mut final_url = target_url.to_string();
             if !new_id.is_empty() {
                 set_active_cdp(port, Some(new_id.clone()), None);
+                if let Some(pk) = prof_clean {
+                    let created_bcid = list_tabs_on_port(port)
+                        .ok()
+                        .and_then(|ts| ts.into_iter().find(|t| t.id == new_id))
+                        .and_then(|t| t.browser_context_id)
+                        .or(prof_bcid);
+                    record_profile_route(pk, port, None, None, created_bcid, Some(new_id.clone()));
+                }
                 if target_url != "about:blank" {
-                    let _ = wait_for_ready_state(port, &new_id, None, Duration::from_secs(6));
+                    let (u, t, _) = wait_for_ready_state(
+                        port,
+                        &new_id,
+                        prof_clean,
+                        None,
+                        Duration::from_secs(6),
+                    )?;
+                    if !u.is_empty() {
+                        final_url = u;
+                    }
+                    if new_title.is_empty() && !t.is_empty() {
+                        new_title = t;
+                    }
                 }
             }
             return Ok(BrowserActionReport {
                 cdp_port: port,
                 tab_id: new_id.clone(),
                 action: "new_tab".into(),
-                url: target_url.to_string(),
+                url: final_url,
                 title: new_title,
                 verified: !new_id.is_empty(),
                 delivery: "cdp_background".into(),
@@ -1700,14 +3355,13 @@ pub fn browser_action(
             });
         }
         "close_tab" => {
-            let tab = resolve_tab(port, tab_id)?;
-            if let Some((bws_url, _)) = browser_ws_for_port(port) {
-                let mut ws = WsClient::connect_with_timeout(&bws_url, Duration::from_secs(30))?;
-                let _ = ws.call("Target.closeTarget", json!({ "targetId": tab.id }))?;
+            let tab = resolve_tab_for_profile(port, tab_id, prof_clean)?;
+            if has_browser_ws(port) {
+                let _ = browser_ws_call(port, "Target.closeTarget", json!({ "targetId": tab.id }))?;
             } else {
                 let _ = cdp_http_get(port, &format!("/json/close/{}", tab.id))?;
             }
-            clear_active_tab(&tab.id);
+            clear_active_tab(port, &tab.id);
             std::thread::sleep(Duration::from_millis(60));
             let still_open = list_tabs_on_port(port)
                 .map(|tabs| tabs.iter().any(|t| t.id == tab.id))
@@ -1730,8 +3384,18 @@ pub fn browser_action(
         "activate_tab" => {
             // Select active CDP target internally without calling `/json/activate`,
             // which on several window managers raises the browser window and steals focus.
-            let tab = resolve_tab(port, tab_id.or(selector))?;
+            let tab = resolve_tab_for_profile(port, tab_id.or(selector), prof_clean)?;
             set_active_cdp(port, Some(tab.id.clone()), None);
+            if let Some(pk) = prof_clean {
+                record_profile_route(
+                    pk,
+                    port,
+                    None,
+                    None,
+                    tab.browser_context_id.clone(),
+                    Some(tab.id.clone()),
+                );
+            }
             return Ok(BrowserActionReport {
                 cdp_port: port,
                 tab_id: tab.id.clone(),
@@ -1750,8 +3414,7 @@ pub fn browser_action(
         _ => {}
     }
 
-    let tab = resolve_tab(port, tab_id)?;
-    let mut ws = connect_tab_ws(port, &tab)?;
+    let tab = resolve_tab_for_profile(port, tab_id, prof_clean)?;
 
     match kind.as_str() {
         "click" => {
@@ -1780,7 +3443,9 @@ pub fn browser_action(
                         }};
                     }})()"#
                 );
-                let res = ws.call(
+                let res = tab_session_call(
+                    port,
+                    &tab,
                     "Runtime.evaluate",
                     json!({ "expression": js, "returnByValue": true, "awaitPromise": true }),
                 )?;
@@ -1824,8 +3489,8 @@ pub fn browser_action(
                         json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1 }),
                     ),
                 ];
-                ws.call_batch(&cmds)?;
-                let (url, title) = current_url_title(&mut ws, &tab);
+                tab_session_call_batch(port, &tab, &cmds)?;
+                let (url, title) = current_url_title(port, &tab);
                 Ok(BrowserActionReport {
                     cdp_port: port,
                     tab_id: tab.id,
@@ -1848,7 +3513,7 @@ pub fn browser_action(
                 || selector.map(str::trim).filter(|s| !s.is_empty()).is_some()
             {
                 let (cx, cy, tag, name) =
-                    resolve_element_center_in_tab(&mut ws, element_index, selector)?;
+                    resolve_element_center_in_tab(port, &tab, element_index, selector)?;
                 (cx, cy, format!("<{tag}> `{name}` ({cx}, {cy})"))
             } else if let Some((px, py)) = coords {
                 let (mx, my) = map_browser_point(Some(&tab.id), px, py);
@@ -1897,8 +3562,8 @@ pub fn browser_action(
                     ),
                 ]
             };
-            ws.call_batch(&cmds)?;
-            let (url, title) = current_url_title(&mut ws, &tab);
+            tab_session_call_batch(port, &tab, &cmds)?;
+            let (url, title) = current_url_title(port, &tab);
             Ok(BrowserActionReport {
                 cdp_port: port,
                 tab_id: tab.id,
@@ -1916,7 +3581,7 @@ pub fn browser_action(
                 || selector.map(str::trim).filter(|s| !s.is_empty()).is_some()
             {
                 let (cx, cy, _, _) =
-                    resolve_element_center_in_tab(&mut ws, element_index, selector)?;
+                    resolve_element_center_in_tab(port, &tab, element_index, selector)?;
                 (cx, cy)
             } else if let Some((px, py)) = coords {
                 map_browser_point(Some(&tab.id), px, py)
@@ -1925,7 +3590,9 @@ pub fn browser_action(
                     "`browser_action` `move` requires `x`/`y` coordinates or `element_index`/`selector`",
                 ));
             };
-            ws.call(
+            tab_session_call(
+                port,
+                &tab,
                 "Input.dispatchMouseEvent",
                 json!({
                     "type": "mouseMoved",
@@ -1936,7 +3603,7 @@ pub fn browser_action(
                     "clickCount": 0
                 }),
             )?;
-            let (url, title) = current_url_title(&mut ws, &tab);
+            let (url, title) = current_url_title(port, &tab);
             Ok(BrowserActionReport {
                 cdp_port: port,
                 tab_id: tab.id,
@@ -1956,7 +3623,7 @@ pub fn browser_action(
                 || selector.map(str::trim).filter(|s| !s.is_empty()).is_some()
             {
                 let (cx, cy, _, _) =
-                    resolve_element_center_in_tab(&mut ws, element_index, selector)?;
+                    resolve_element_center_in_tab(port, &tab, element_index, selector)?;
                 (cx, cy)
             } else {
                 return Err(Error::invalid(
@@ -1991,8 +3658,8 @@ pub fn browser_action(
                 "Input.dispatchMouseEvent",
                 json!({ "type": "mouseReleased", "x": ex, "y": ey, "button": "left", "buttons": 0, "clickCount": 1 }),
             ));
-            ws.call_batch(&cmds)?;
-            let (url, title) = current_url_title(&mut ws, &tab);
+            tab_session_call_batch(port, &tab, &cmds)?;
+            let (url, title) = current_url_title(port, &tab);
             Ok(BrowserActionReport {
                 cdp_port: port,
                 tab_id: tab.id,
@@ -2048,7 +3715,9 @@ pub fn browser_action(
                         }};
                     }})()"#
                 );
-                let res = ws.call(
+                let res = tab_session_call(
+                    port,
+                    &tab,
                     "Runtime.evaluate",
                     json!({ "expression": js, "returnByValue": true, "awaitPromise": true }),
                 )?;
@@ -2084,8 +3753,13 @@ pub fn browser_action(
                     value: Some(json!({ "readback": readback })),
                 })
             } else {
-                ws.call("Input.insertText", json!({ "text": input_text }))?;
-                let (url, title) = current_url_title(&mut ws, &tab);
+                tab_session_call(
+                    port,
+                    &tab,
+                    "Input.insertText",
+                    json!({ "text": input_text }),
+                )?;
+                let (url, title) = current_url_title(port, &tab);
                 Ok(BrowserActionReport {
                     cdp_port: port,
                     tab_id: tab.id,
@@ -2122,7 +3796,9 @@ pub fn browser_action(
                     return {{ ok: true, selected_value: el.value, selected_text: (opt.text || '').trim(), matched: el.value === opt.value }};
                 }})()"#
             );
-            let res = ws.call(
+            let res = tab_session_call(
+                port,
+                &tab,
                 "Runtime.evaluate",
                 json!({ "expression": js, "returnByValue": true }),
             )?;
@@ -2135,7 +3811,7 @@ pub fn browser_action(
                 )));
             }
             let verified = v["matched"].as_bool().unwrap_or(false);
-            let (url, title) = current_url_title(&mut ws, &tab);
+            let (url, title) = current_url_title(port, &tab);
             Ok(BrowserActionReport {
                 cdp_port: port,
                 tab_id: tab.id,
@@ -2158,8 +3834,8 @@ pub fn browser_action(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| Error::invalid("`browser_action` `press` requires `key`"))?;
-            dispatch_cdp_key(&mut ws, raw_key)?;
-            let (url, title) = current_url_title(&mut ws, &tab);
+            dispatch_cdp_key(port, &tab, raw_key)?;
+            let (url, title) = current_url_title(port, &tab);
             Ok(BrowserActionReport {
                 cdp_port: port,
                 tab_id: tab.id,
@@ -2208,14 +3884,16 @@ pub fn browser_action(
                     return {{ scope: 'window', scroll_y: Math.round(window.scrollY || 0) }};
                 }})()"#
             );
-            let res = ws.call(
+            let res = tab_session_call(
+                port,
+                &tab,
                 "Runtime.evaluate",
                 json!({ "expression": js, "returnByValue": true }),
             )?;
             check_js_exception(&res)?;
             let sy = res["result"]["value"]["scroll_y"].as_i64().unwrap_or(0);
             let scope = res["result"]["value"]["scope"].as_str().unwrap_or("window");
-            let (url, title) = current_url_title(&mut ws, &tab);
+            let (url, title) = current_url_title(port, &tab);
             Ok(BrowserActionReport {
                 cdp_port: port,
                 tab_id: tab.id,
@@ -2232,7 +3910,9 @@ pub fn browser_action(
             let expr = text.or(selector).ok_or_else(|| {
                 Error::invalid("`browser_action` `eval` requires JavaScript expression in `text`")
             })?;
-            let res = ws.call(
+            let res = tab_session_call(
+                port,
+                &tab,
                 "Runtime.evaluate",
                 json!({
                     "expression": expr,
@@ -2251,7 +3931,7 @@ pub fn browser_action(
             } else {
                 Value::String(truncate_utf8(&raw_val_str, 4096))
             };
-            let (url, title) = current_url_title(&mut ws, &tab);
+            let (url, title) = current_url_title(port, &tab);
             Ok(BrowserActionReport {
                 cdp_port: port,
                 tab_id: tab.id,
@@ -2275,29 +3955,42 @@ pub fn browser_screenshot(
     tab_id: Option<&str>,
     out_path: &Path,
 ) -> Result<Capture> {
-    let port = resolve_cdp_port(cdp_port)?;
-    let tab = resolve_tab(port, tab_id)?;
+    browser_screenshot_for_profile(cdp_port, tab_id, None, out_path)
+}
+
+/// Capture a PNG screenshot of a browser tab scoped to an optional
+/// `chrome_profile` over CDP in the background.
+pub fn browser_screenshot_for_profile(
+    cdp_port: Option<u16>,
+    tab_id: Option<&str>,
+    profile: Option<&str>,
+    out_path: &Path,
+) -> Result<Capture> {
+    let port = resolve_cdp_port_for_profile(cdp_port, profile)?;
+    let tab = resolve_tab_for_profile(port, tab_id, profile)?;
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut ws = connect_tab_ws(port, &tab)?;
-    let (css_w, css_h) = ws
-        .call(
-            "Runtime.evaluate",
-            json!({
-                "expression": "({w: Math.round(window.innerWidth || 0), h: Math.round(window.innerHeight || 0)})",
-                "returnByValue": true
-            }),
-        )
-        .ok()
-        .and_then(|r| {
-            let v = &r["result"]["value"];
-            Some((v["w"].as_u64()? as u32, v["h"].as_u64()? as u32))
-        })
-        .filter(|&(w, h)| w > 0 && h > 0)
-        .unwrap_or((0, 0));
+    let (css_w, css_h) = tab_session_call(
+        port,
+        &tab,
+        "Runtime.evaluate",
+        json!({
+            "expression": "({w: Math.round(window.innerWidth || 0), h: Math.round(window.innerHeight || 0)})",
+            "returnByValue": true
+        }),
+    )
+    .ok()
+    .and_then(|r| {
+        let v = &r["result"]["value"];
+        Some((v["w"].as_u64()? as u32, v["h"].as_u64()? as u32))
+    })
+    .filter(|&(w, h)| w > 0 && h > 0)
+    .unwrap_or((0, 0));
 
-    let res = match ws.call(
+    let res = match tab_session_call(
+        port,
+        &tab,
         "Page.captureScreenshot",
         json!({
             "format": "png",
@@ -2309,7 +4002,9 @@ pub fn browser_screenshot(
             // While the OS screen is locked or monitor DPMS is asleep, compositors can
             // pause BeginFrame for visible windows; attempt `fromSurface: false` once
             // and return an honest diagnostic if still blocked.
-            match ws.call(
+            match tab_session_call(
+                port,
+                &tab,
                 "Page.captureScreenshot",
                 json!({
                     "format": "png",
@@ -2367,33 +4062,48 @@ pub fn browser_screenshot(
 /// detach without closing the browser when attached to the user's own browser.
 pub fn browser_close(cdp_port: Option<u16>) -> Result<()> {
     let port = resolve_cdp_port(cdp_port)?;
-    let (owned_pid, owned_dir, is_user_attached) = take_owned_cdp_for_port(port);
-    if is_user_attached || owned_pid.is_none() {
+    let removed = take_owned_cdp_for_port(port);
+    if removed.is_user_attached || removed.owned_pid.is_none() {
         // Attached to user's own browser (or an externally managed debug port):
         // detach cleanly and NEVER kill or close the user's browser window!
+        drop(removed.pooled_ws);
+        drop(removed.direct_tab_ws);
         return Ok(());
     }
-    if let Ok(ver) = cdp_http_get(port, "/json/version") {
-        if let Ok(val) = serde_json::from_str::<Value>(&ver) {
-            if let Some(ws_url) = val["webSocketDebuggerUrl"].as_str() {
-                if let Ok(mut ws) = WsClient::connect(ws_url) {
-                    let _ = ws.call("Browser.close", json!({}));
+    let mut closed_via_pool = false;
+    if let Some(ref ws_arc) = removed.pooled_ws {
+        let mut ws = crate::panic::lock(ws_arc);
+        if ws.call_on(None, "Browser.close", json!({})).is_ok() {
+            closed_via_pool = true;
+        }
+    }
+    drop(removed.pooled_ws);
+    drop(removed.direct_tab_ws);
+    if !closed_via_pool {
+        if let Ok(ver) = cdp_http_get(port, "/json/version") {
+            if let Ok(val) = serde_json::from_str::<Value>(&ver) {
+                if let Some(ws_url) = val["webSocketDebuggerUrl"].as_str() {
+                    if let Ok(mut ws) = WsClient::connect(ws_url) {
+                        let _ = ws.call("Browser.close", json!({}));
+                    }
                 }
             }
         }
     }
     std::thread::sleep(Duration::from_millis(150));
-    if let Some(pid) = owned_pid {
+    if let Some(pid) = removed.owned_pid {
         kill_pid(pid);
     }
-    if let Some(dir) = owned_dir {
+    if let Some(dir) = removed.cleanup_dir {
         let _ = std::fs::remove_dir_all(dir);
     }
     Ok(())
 }
 
-fn current_url_title(ws: &mut WsClient, fallback: &BrowserTab) -> (String, String) {
-    if let Ok(res) = ws.call(
+fn current_url_title(port: u16, fallback: &BrowserTab) -> (String, String) {
+    if let Ok(res) = tab_session_call(
+        port,
+        fallback,
         "Runtime.evaluate",
         json!({
             "expression": "({url: String(location.href || ''), title: String(document.title || '')})",
@@ -2408,7 +4118,7 @@ fn current_url_title(ws: &mut WsClient, fallback: &BrowserTab) -> (String, Strin
     (fallback.url.clone(), fallback.title.clone())
 }
 
-fn dispatch_cdp_key(ws: &mut WsClient, raw: &str) -> Result<()> {
+fn dispatch_cdp_key(port: u16, tab: &BrowserTab, raw: &str) -> Result<()> {
     let chord = super::KeyChord::parse(raw);
     let mut modifiers = 0u32;
     if chord.alt {
@@ -2468,7 +4178,9 @@ fn dispatch_cdp_key(ws: &mut WsClient, raw: &str) -> Result<()> {
     };
 
     if dom_key == "Enter" && modifiers == 0 {
-        let _ = ws.call(
+        let _ = tab_session_call(
+            port,
+            tab,
             "Input.dispatchKeyEvent",
             json!({
                 "type": "rawKeyDown",
@@ -2478,7 +4190,9 @@ fn dispatch_cdp_key(ws: &mut WsClient, raw: &str) -> Result<()> {
                 "nativeVirtualKeyCode": 13
             }),
         )?;
-        let _ = ws.call(
+        let _ = tab_session_call(
+            port,
+            tab,
             "Input.dispatchKeyEvent",
             json!({
                 "type": "char",
@@ -2489,7 +4203,9 @@ fn dispatch_cdp_key(ws: &mut WsClient, raw: &str) -> Result<()> {
                 "unmodifiedText": "\r"
             }),
         )?;
-        let _ = ws.call(
+        let _ = tab_session_call(
+            port,
+            tab,
             "Input.dispatchKeyEvent",
             json!({
                 "type": "keyUp",
@@ -2511,8 +4227,10 @@ fn dispatch_cdp_key(ws: &mut WsClient, raw: &str) -> Result<()> {
     if !text.is_empty() {
         down["text"] = json!(text);
     }
-    ws.call("Input.dispatchKeyEvent", down)?;
-    ws.call(
+    tab_session_call(port, tab, "Input.dispatchKeyEvent", down)?;
+    tab_session_call(
+        port,
+        tab,
         "Input.dispatchKeyEvent",
         json!({
             "type": "keyUp",
@@ -2704,24 +4422,32 @@ pub(crate) fn websocket_accept_key(client_key_b64: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(digest)
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn websocket_accept_key_for_test(client_key_b64: &str) -> String {
+    websocket_accept_key(client_key_b64)
+}
+
 const MAX_WS_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 struct WsClient {
     stream: TcpStream,
     buf: Vec<u8>,
     next_id: u64,
-    session_id: Option<String>,
+    poisoned: bool,
 }
 
 impl Drop for WsClient {
     fn drop(&mut self) {
-        let _ = self.send_frame(0x8, &[]);
+        if !self.poisoned {
+            let _ = self.send_frame(0x8, &[]);
+        }
     }
 }
 
 impl WsClient {
     fn connect(ws_url: &str) -> Result<Self> {
-        Self::connect_with_timeout(ws_url, Duration::from_secs(12))
+        Self::connect_with_timeout(ws_url, CDP_WS_IO_TIMEOUT)
     }
 
     fn connect_with_timeout(ws_url: &str, io_timeout: Duration) -> Result<Self> {
@@ -2735,12 +4461,12 @@ impl WsClient {
         let addr: SocketAddr = host_port.parse().map_err(|e| {
             Error::invalid(format!("invalid CDP WebSocket address `{host_port}`: {e}"))
         })?;
-        let mut stream =
-            TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|e| {
-                Error::tool(format!(
-                    "failed to connect to CDP WebSocket `{ws_url}`: {e}"
-                ))
-            })?;
+        let connect_to = io_timeout.min(Duration::from_secs(3));
+        let mut stream = TcpStream::connect_timeout(&addr, connect_to).map_err(|e| {
+            Error::tool(format!(
+                "failed to connect to CDP WebSocket `{ws_url}`: {e}"
+            ))
+        })?;
         let _ = stream.set_read_timeout(Some(io_timeout));
         let _ = stream.set_write_timeout(Some(io_timeout));
         let _ = stream.set_nodelay(true);
@@ -2795,18 +4521,23 @@ impl WsClient {
         if !accept_ok {
             return Err(Error::tool("CDP WebSocket Sec-WebSocket-Accept mismatch"));
         }
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(12)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(12)));
         let leftover = buf[header_end..].to_vec();
         Ok(Self {
             stream,
             buf: leftover,
             next_id: 1,
-            session_id: None,
+            poisoned: false,
         })
     }
 
     fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.call_on(None, method, params)
+    }
+
+    fn call_on(&mut self, session_id: Option<&str>, method: &str, params: Value) -> Result<Value> {
+        if self.poisoned {
+            return Err(Error::tool("CDP WebSocket connection is closed/poisoned"));
+        }
         let id = self.next_id;
         self.next_id += 1;
         let mut msg = json!({
@@ -2814,17 +4545,31 @@ impl WsClient {
             "method": method,
             "params": params
         });
-        if let Some(ref sid) = self.session_id {
+        if let Some(sid) = session_id {
             msg["sessionId"] = json!(sid);
         }
-        self.send_frame(0x1, msg.to_string().as_bytes())?;
+        if let Err(e) = self.send_frame(0x1, msg.to_string().as_bytes()) {
+            self.poisoned = true;
+            return Err(e);
+        }
         loop {
-            let text = self.recv_text_message()?;
-            let val: Value = serde_json::from_str(&text)
-                .map_err(|e| Error::tool(format!("invalid CDP JSON frame: {e}")))?;
+            let text = match self.recv_text_message() {
+                Ok(t) => t,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(e);
+                }
+            };
+            let val: Value = match serde_json::from_str(&text) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(Error::tool(format!("invalid CDP JSON frame: {e}")));
+                }
+            };
             if val.get("method").and_then(Value::as_str) == Some("Page.javascriptDialogOpening") {
                 let ev_sid = val.get("sessionId").and_then(Value::as_str);
-                if self.session_id.as_deref() == ev_sid {
+                if session_id == ev_sid {
                     let dismiss_id = self.next_id;
                     self.next_id += 1;
                     let mut dismiss = json!({
@@ -2835,7 +4580,10 @@ impl WsClient {
                     if let Some(s) = ev_sid {
                         dismiss["sessionId"] = json!(s);
                     }
-                    let _ = self.send_frame(0x1, dismiss.to_string().as_bytes());
+                    if let Err(e) = self.send_frame(0x1, dismiss.to_string().as_bytes()) {
+                        self.poisoned = true;
+                        return Err(e);
+                    }
                 }
                 continue;
             }
@@ -2849,9 +4597,16 @@ impl WsClient {
         }
     }
 
-    fn call_batch(&mut self, commands: &[(&str, Value)]) -> Result<()> {
+    fn call_batch_on(
+        &mut self,
+        session_id: Option<&str>,
+        commands: &[(&str, Value)],
+    ) -> Result<()> {
         if commands.is_empty() {
             return Ok(());
+        }
+        if self.poisoned {
+            return Err(Error::tool("CDP WebSocket connection is closed/poisoned"));
         }
         let mut pending = std::collections::BTreeSet::new();
         for (method, params) in commands {
@@ -2862,19 +4617,34 @@ impl WsClient {
                 "method": method,
                 "params": params
             });
-            if let Some(ref sid) = self.session_id {
+            if let Some(sid) = session_id {
                 msg["sessionId"] = json!(sid);
             }
-            self.send_frame(0x1, msg.to_string().as_bytes())?;
+            if let Err(e) = self.send_frame(0x1, msg.to_string().as_bytes()) {
+                self.poisoned = true;
+                return Err(e);
+            }
             pending.insert(id);
         }
+        let mut first_cdp_err: Option<Error> = None;
         while !pending.is_empty() {
-            let text = self.recv_text_message()?;
-            let val: Value = serde_json::from_str(&text)
-                .map_err(|e| Error::tool(format!("invalid CDP JSON frame: {e}")))?;
+            let text = match self.recv_text_message() {
+                Ok(t) => t,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(e);
+                }
+            };
+            let val: Value = match serde_json::from_str(&text) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(Error::tool(format!("invalid CDP JSON frame: {e}")));
+                }
+            };
             if val.get("method").and_then(Value::as_str) == Some("Page.javascriptDialogOpening") {
                 let ev_sid = val.get("sessionId").and_then(Value::as_str);
-                if self.session_id.as_deref() == ev_sid {
+                if session_id == ev_sid {
                     let dismiss_id = self.next_id;
                     self.next_id += 1;
                     let mut dismiss = json!({
@@ -2885,18 +4655,27 @@ impl WsClient {
                     if let Some(s) = ev_sid {
                         dismiss["sessionId"] = json!(s);
                     }
-                    let _ = self.send_frame(0x1, dismiss.to_string().as_bytes());
+                    if let Err(e) = self.send_frame(0x1, dismiss.to_string().as_bytes()) {
+                        self.poisoned = true;
+                        return Err(e);
+                    }
                 }
                 continue;
             }
             if let Some(id) = val.get("id").and_then(Value::as_u64) {
                 if pending.remove(&id) {
                     if let Some(err) = val.get("error") {
-                        let msg = err["message"].as_str().unwrap_or("CDP error");
-                        return Err(Error::tool(format!("CDP batch command error: {msg}")));
+                        if first_cdp_err.is_none() {
+                            let msg = err["message"].as_str().unwrap_or("CDP error");
+                            first_cdp_err =
+                                Some(Error::tool(format!("CDP batch command error: {msg}")));
+                        }
                     }
                 }
             }
+        }
+        if let Some(err) = first_cdp_err {
+            return Err(err);
         }
         Ok(())
     }
@@ -3109,11 +4888,702 @@ mod tests {
             title: "Test".into(),
             url: "https://example.com".into(),
             ws_url: "ws://127.0.0.1:9222/devtools/page/T1".into(),
+            browser_context_id: None,
         };
         let serialized = serde_json::to_string(&tab).unwrap();
         assert!(
             !serialized.contains("ws://"),
             "ws_url must not leak to serialized model payload: {serialized}"
         );
+    }
+
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    fn read_ws_client_frame(stream: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+        let mut hdr = [0u8; 2];
+        if stream.read_exact(&mut hdr).is_err() {
+            return None;
+        }
+        let opcode = hdr[0] & 0x0F;
+        let masked = (hdr[1] & 0x80) != 0;
+        let len_code = (hdr[1] & 0x7F) as usize;
+        let payload_len = if len_code < 126 {
+            len_code
+        } else if len_code == 126 {
+            let mut ext = [0u8; 2];
+            if stream.read_exact(&mut ext).is_err() {
+                return None;
+            }
+            u16::from_be_bytes(ext) as usize
+        } else {
+            let mut ext = [0u8; 8];
+            if stream.read_exact(&mut ext).is_err() {
+                return None;
+            }
+            u64::from_be_bytes(ext) as usize
+        };
+        let mut mask = [0u8; 4];
+        if masked && stream.read_exact(&mut mask).is_err() {
+            return None;
+        }
+        let mut payload = vec![0u8; payload_len];
+        if payload_len > 0 && stream.read_exact(&mut payload).is_err() {
+            return None;
+        }
+        if masked {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask[i & 3];
+            }
+        }
+        Some((opcode, payload))
+    }
+
+    fn write_ws_server_text(stream: &mut TcpStream, text: &str) -> std::io::Result<()> {
+        let payload = text.as_bytes();
+        let mut frame = Vec::with_capacity(payload.len() + 10);
+        frame.push(0x81);
+        if payload.len() < 126 {
+            frame.push(payload.len() as u8);
+        } else if payload.len() <= 65535 {
+            frame.push(126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            frame.push(127);
+            frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(payload);
+        stream.write_all(&frame)
+    }
+
+    fn spawn_mock_cdp_server<F>(handler: F) -> (u16, Arc<AtomicUsize>, Arc<AtomicBool>)
+    where
+        F: Fn(usize, &str, &Value) -> Option<Value> + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock CDP port");
+        let port = listener.local_addr().unwrap().port();
+        let _ = listener.set_nonblocking(true);
+        let handshakes = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let handshakes_bg = Arc::clone(&handshakes);
+        let stop_bg = Arc::clone(&stop);
+        let handler = Arc::new(handler);
+
+        std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let hs = Arc::clone(&handshakes_bg);
+                        let stop_conn = Arc::clone(&stop_bg);
+                        let handler = Arc::clone(&handler);
+                        std::thread::spawn(move || {
+                            let mut buf = Vec::with_capacity(1024);
+                            let mut tmp = [0u8; 512];
+                            let header_end = loop {
+                                match stream.read(&mut tmp) {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => {
+                                        buf.extend_from_slice(&tmp[..n]);
+                                        if let Some(pos) =
+                                            buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                        {
+                                            break pos + 4;
+                                        }
+                                    }
+                                }
+                            };
+                            let req_str = String::from_utf8_lossy(&buf[..header_end]);
+                            let first_line = req_str.lines().next().unwrap_or("");
+                            if first_line.starts_with("GET /json/version") {
+                                let body = format!(
+                                    r#"{{"Browser":"MockChrome","webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/browser/mock"}}"#
+                                );
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                                return;
+                            }
+                            let ws_key = req_str.lines().find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("Sec-WebSocket-Key")
+                                    .then(|| v.trim().to_string())
+                            });
+                            let Some(key) = ws_key else {
+                                return;
+                            };
+                            let conn_num = hs.fetch_add(1, Ordering::SeqCst) + 1;
+                            let accept = websocket_accept_key(&key);
+                            let upgrade = format!(
+                                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                            );
+                            if stream.write_all(upgrade.as_bytes()).is_err() {
+                                return;
+                            }
+                            while !stop_conn.load(Ordering::Relaxed) {
+                                let Some((opcode, payload)) = read_ws_client_frame(&mut stream)
+                                else {
+                                    break;
+                                };
+                                if opcode == 0x8 {
+                                    break;
+                                }
+                                if opcode != 0x1 {
+                                    continue;
+                                }
+                                let Ok(req) = serde_json::from_slice::<Value>(&payload) else {
+                                    break;
+                                };
+                                let id = req["id"].as_u64().unwrap_or(0);
+                                let method = req["method"].as_str().unwrap_or("").to_string();
+                                match handler(conn_num, &method, &req) {
+                                    Some(mut resp) => {
+                                        if resp.get("id").is_none() {
+                                            resp["id"] = json!(id);
+                                        }
+                                        if write_ws_server_text(&mut stream, &resp.to_string())
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    None => break,
+                                }
+                            }
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (port, handshakes, stop)
+    }
+
+    #[test]
+    fn pooled_browser_ws_reuses_single_handshake_and_reconnects_when_dropped() {
+        let tabs = Arc::new(Mutex::new(vec![json!({
+            "targetId": "T1",
+            "type": "page",
+            "title": "Home",
+            "url": "https://example.com",
+            "browserContextId": "BC1"
+        })]));
+        let drop_once = Arc::new(AtomicBool::new(false));
+        let tabs_h = Arc::clone(&tabs);
+        let drop_h = Arc::clone(&drop_once);
+
+        let (port, handshakes, stop) = spawn_mock_cdp_server(move |conn_num, method, req| {
+            if method == "Target.getTargets" {
+                let list = tabs_h.lock().unwrap().clone();
+                return Some(json!({ "result": { "targetInfos": list } }));
+            }
+            if method == "Target.attachToTarget" {
+                return Some(json!({ "result": { "sessionId": format!("S-{conn_num}") } }));
+            }
+            if method == "Target.createTarget" {
+                let url = req["params"]["url"].as_str().unwrap_or("about:blank");
+                tabs_h.lock().unwrap().push(json!({
+                    "targetId": "T2",
+                    "type": "page",
+                    "title": "Tab Two",
+                    "url": url,
+                    "browserContextId": "BC1"
+                }));
+                return Some(json!({ "result": { "targetId": "T2" } }));
+            }
+            if method == "Target.closeTarget" {
+                let tid = req["params"]["targetId"].as_str().unwrap_or("");
+                tabs_h
+                    .lock()
+                    .unwrap()
+                    .retain(|t| t["targetId"].as_str() != Some(tid));
+                return Some(json!({ "result": {} }));
+            }
+            if method == "Runtime.evaluate" {
+                if drop_h.swap(false, Ordering::SeqCst) {
+                    return None;
+                }
+                let expr = req["params"]["expression"].as_str().unwrap_or("");
+                if expr.contains("data-rune-idx") {
+                    return Some(json!({
+                        "result": {
+                            "result": {
+                                "value": {
+                                    "url": "https://example.com",
+                                    "title": "Home",
+                                    "vw": 1280,
+                                    "vh": 800,
+                                    "sx": 0,
+                                    "sy": 0,
+                                    "sh": 800,
+                                    "elements": [],
+                                    "text_excerpt": format!("conn-{conn_num}")
+                                }
+                            }
+                        }
+                    }));
+                }
+                return Some(json!({
+                    "result": {
+                        "result": {
+                            "value": { "url": "https://example.com", "title": "Home" }
+                        }
+                    }
+                }));
+            }
+            Some(json!({ "result": {} }))
+        });
+
+        set_attached_browser_ws(
+            port,
+            format!("ws://127.0.0.1:{port}/devtools/browser/mock"),
+            None,
+            true,
+            None,
+            Some("Mock Chrome".into()),
+        );
+
+        let listed = browser_tabs_for_profile(Some(port), None).unwrap();
+        assert_eq!(listed.len(), 1);
+        let snap1 = browser_snapshot_for_profile(Some(port), Some("T1"), None).unwrap();
+        assert_eq!(snap1.text_excerpt, "conn-1");
+        let eval_rep = browser_action_for_profile(
+            Some(port),
+            Some("T1"),
+            None,
+            "eval",
+            None,
+            None,
+            Some("1 + 1"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(eval_rep.verified);
+        let nt = browser_action_for_profile(
+            Some(port),
+            None,
+            None,
+            "new_tab",
+            None,
+            None,
+            Some("about:blank"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(nt.tab_id, "T2");
+        let ct = browser_action_for_profile(
+            Some(port),
+            Some("T2"),
+            None,
+            "close_tab",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(ct.verified);
+        assert_eq!(
+            handshakes.load(Ordering::SeqCst),
+            1,
+            "pooled browser WS must reuse a single handshake across multiple tab/session operations"
+        );
+
+        // Simulate abrupt WS disconnect on next Runtime.evaluate: must auto-evict, reconnect, and succeed!
+        drop_once.store(true, Ordering::SeqCst);
+        let snap2 = browser_snapshot_for_profile(Some(port), Some("T1"), None).unwrap();
+        assert_eq!(snap2.text_excerpt, "conn-2");
+        assert_eq!(
+            handshakes.load(Ordering::SeqCst),
+            2,
+            "broken pooled WS must automatically reconnect once"
+        );
+
+        let _ = take_owned_cdp_for_port(port);
+        stop.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn ws_client_honors_caller_timeout_after_http_101_without_12s_reset() {
+        let (port, _hs, stop) = spawn_mock_cdp_server(|_conn, _method, _req| {
+            std::thread::sleep(Duration::from_millis(320));
+            Some(json!({ "result": {} }))
+        });
+        let url = format!("ws://127.0.0.1:{port}/devtools/browser/mock");
+
+        let caller = Duration::from_millis(90);
+        let mut ws_fast = WsClient::connect_with_timeout(&url, caller).unwrap();
+        // Linux rounds SO_RCVTIMEO up to the timer quantum, so the observed
+        // value can sit a few ms above the requested caller timeout.
+        let read = ws_fast.stream.read_timeout().unwrap();
+        assert!(
+            read.is_some(),
+            "read timeout must NOT be overwritten to 12s after HTTP 101"
+        );
+        assert_ne!(
+            read,
+            Some(Duration::from_secs(12)),
+            "read timeout must NOT be overwritten to 12s after HTTP 101"
+        );
+        assert!(
+            read >= Some(caller) && read <= Some(caller + Duration::from_millis(10)),
+            "read timeout {read:?} must stay within {caller:?}..+10ms after HTTP 101"
+        );
+        let started = Instant::now();
+        let err = ws_fast
+            .call_on(None, "Browser.getVersion", json!({}))
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "caller 90ms timeout must fire promptly instead of waiting 12s (took {elapsed:?}): {err}"
+        );
+        assert!(
+            ws_fast.poisoned,
+            "timed-out WS client must be marked poisoned"
+        );
+
+        let ws_default = WsClient::connect(&url).unwrap();
+        assert_eq!(
+            ws_default.stream.read_timeout().unwrap(),
+            Some(CDP_WS_IO_TIMEOUT),
+            "default WsClient timeout must respect 30s CDP_WS_IO_TIMEOUT"
+        );
+        drop(ws_default);
+        stop.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn snapshot_and_navigate_do_not_swallow_errors_into_empty_or_stale_output() {
+        let (port, _hs, stop) = spawn_mock_cdp_server(|_conn, method, req| match method {
+            "Target.getTargets" => Some(json!({
+                "result": {
+                    "targetInfos": [{
+                        "targetId": "T1",
+                        "type": "page",
+                        "title": "Stale Title",
+                        "url": "https://stale.example",
+                        "browserContextId": "BC1"
+                    }]
+                }
+            })),
+            "Target.attachToTarget" => Some(json!({ "result": { "sessionId": "S1" } })),
+            "Page.enable" | "Page.navigate" => Some(json!({ "result": {} })),
+            "Runtime.evaluate" => {
+                let expr = req["params"]["expression"].as_str().unwrap_or("");
+                if expr.contains("data-rune-idx") {
+                    Some(json!({
+                        "result": {
+                            "exceptionDetails": { "text": "ReferenceError: dom_boom" }
+                        }
+                    }))
+                } else if expr.contains("document.readyState") {
+                    None
+                } else {
+                    Some(json!({ "result": { "result": { "value": true } } }))
+                }
+            }
+            _ => Some(json!({ "result": {} })),
+        });
+
+        set_attached_browser_ws(
+            port,
+            format!("ws://127.0.0.1:{port}/devtools/browser/mock"),
+            None,
+            true,
+            None,
+            None,
+        );
+
+        let snap_err = browser_snapshot_for_profile(Some(port), Some("T1"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            snap_err.contains("dom_boom"),
+            "snapshot must propagate JS error instead of returning empty elements: {snap_err}"
+        );
+
+        let nav_err =
+            browser_navigate_for_profile(Some(port), Some("T1"), None, "https://next.example")
+                .unwrap_err();
+        assert!(
+            !nav_err.to_string().is_empty(),
+            "navigate must propagate ready-state connection failure instead of returning stale tab URL/title"
+        );
+
+        let _ = take_owned_cdp_for_port(port);
+        stop.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn multi_profile_routing_isolates_accounts_and_scoped_tabs() {
+        // 1. Separate browser ports for Account A and Account B: opening B must not overwrite A.
+        let (port_a, _hs_a, stop_a) = spawn_mock_cdp_server(|_conn, method, _req| match method {
+            "Target.getTargets" => Some(json!({
+                "result": {
+                    "targetInfos": [{
+                        "targetId": "TA1",
+                        "type": "page",
+                        "title": "Account A",
+                        "url": "https://a.example",
+                        "browserContextId": "BC_A"
+                    }]
+                }
+            })),
+            _ => Some(json!({ "result": {} })),
+        });
+        let (port_b, _hs_b, stop_b) = spawn_mock_cdp_server(|_conn, method, _req| match method {
+            "Target.getTargets" => Some(json!({
+                "result": {
+                    "targetInfos": [{
+                        "targetId": "TB1",
+                        "type": "page",
+                        "title": "Account B",
+                        "url": "https://b.example",
+                        "browserContextId": "BC_B"
+                    }]
+                }
+            })),
+            _ => Some(json!({ "result": {} })),
+        });
+
+        set_attached_browser_ws(
+            port_a,
+            format!("ws://127.0.0.1:{port_a}/devtools/browser/a"),
+            Some("TA1".into()),
+            false,
+            None,
+            None,
+        );
+        record_profile_route(
+            "rune-acct-a",
+            port_a,
+            None,
+            None,
+            Some("BC_A".into()),
+            Some("TA1".into()),
+        );
+        set_attached_browser_ws(
+            port_b,
+            format!("ws://127.0.0.1:{port_b}/devtools/browser/b"),
+            Some("TB1".into()),
+            false,
+            None,
+            None,
+        );
+        record_profile_route(
+            "rune-acct-b",
+            port_b,
+            None,
+            None,
+            Some("BC_B".into()),
+            Some("TB1".into()),
+        );
+
+        assert_eq!(
+            active_cdp_port_for_profile(Some("rune-acct-a")),
+            Some(port_a)
+        );
+        assert_eq!(
+            active_cdp_port_for_profile(Some("rune-acct-b")),
+            Some(port_b)
+        );
+        let tabs_a = browser_tabs_for_profile(None, Some("rune-acct-a")).unwrap();
+        let tabs_b = browser_tabs_for_profile(None, Some("rune-acct-b")).unwrap();
+        assert_eq!(
+            tabs_a.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["TA1"]
+        );
+        assert_eq!(
+            tabs_b.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["TB1"]
+        );
+
+        let _ = take_owned_cdp_for_port(port_a);
+        let _ = take_owned_cdp_for_port(port_b);
+        stop_a.store(true, Ordering::Relaxed);
+        stop_b.store(true, Ordering::Relaxed);
+
+        // 2. Shared browser port with two profiles scoped by browserContextId + owned_tab_ids.
+        let seen_create_bcid = Arc::new(Mutex::new(None::<String>));
+        let seen_bcid_h = Arc::clone(&seen_create_bcid);
+        let shared_tabs = Arc::new(Mutex::new(vec![
+            json!({
+                "targetId": "SH_A1",
+                "type": "page",
+                "title": "Prof A Tab",
+                "url": "https://a.example",
+                "browserContextId": "CTX_A"
+            }),
+            json!({
+                "targetId": "SH_B1",
+                "type": "page",
+                "title": "Prof B Tab",
+                "url": "https://b.example",
+                "browserContextId": "CTX_B"
+            }),
+        ]));
+        let shared_tabs_h = Arc::clone(&shared_tabs);
+        let (port_s, _hs_s, stop_s) =
+            spawn_mock_cdp_server(move |_conn, method, req| match method {
+                "Target.getTargets" => {
+                    let list = shared_tabs_h.lock().unwrap().clone();
+                    Some(json!({ "result": { "targetInfos": list } }))
+                }
+                "Target.createTarget" => {
+                    let bcid = req["params"]["browserContextId"]
+                        .as_str()
+                        .map(str::to_string);
+                    *seen_bcid_h.lock().unwrap() = bcid.clone();
+                    shared_tabs_h.lock().unwrap().push(json!({
+                        "targetId": "SH_B2",
+                        "type": "page",
+                        "title": "Prof B New",
+                        "url": "about:blank",
+                        "browserContextId": bcid.unwrap_or_else(|| "CTX_B".into())
+                    }));
+                    Some(json!({ "result": { "targetId": "SH_B2" } }))
+                }
+                "Target.closeTarget" => {
+                    let tid = req["params"]["targetId"].as_str().unwrap_or("");
+                    shared_tabs_h
+                        .lock()
+                        .unwrap()
+                        .retain(|t| t["targetId"].as_str() != Some(tid));
+                    Some(json!({ "result": {} }))
+                }
+                _ => Some(json!({ "result": {} })),
+            });
+
+        set_attached_browser_ws(
+            port_s,
+            format!("ws://127.0.0.1:{port_s}/devtools/browser/shared"),
+            None,
+            true,
+            None,
+            None,
+        );
+        record_profile_route(
+            "Profile A",
+            port_s,
+            None,
+            Some("Default".into()),
+            Some("CTX_A".into()),
+            Some("SH_A1".into()),
+        );
+        record_profile_route(
+            "Profile B",
+            port_s,
+            None,
+            Some("Profile 1".into()),
+            Some("CTX_B".into()),
+            Some("SH_B1".into()),
+        );
+
+        let a_tabs = browser_tabs_for_profile(Some(port_s), Some("Profile A")).unwrap();
+        let b_tabs = browser_tabs_for_profile(Some(port_s), Some("Profile B")).unwrap();
+        assert_eq!(
+            a_tabs.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["SH_A1"]
+        );
+        assert_eq!(
+            b_tabs.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["SH_B1"]
+        );
+
+        let new_b = browser_action_for_profile(
+            Some(port_s),
+            None,
+            Some("Profile B"),
+            "new_tab",
+            None,
+            None,
+            Some("about:blank"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(new_b.tab_id, "SH_B2");
+        assert_eq!(seen_create_bcid.lock().unwrap().as_deref(), Some("CTX_B"));
+
+        let a_after = browser_tabs_for_profile(Some(port_s), Some("Profile A")).unwrap();
+        let b_after = browser_tabs_for_profile(Some(port_s), Some("Profile B")).unwrap();
+        assert_eq!(
+            a_after.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["SH_A1"]
+        );
+        assert_eq!(
+            b_after.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["SH_B1", "SH_B2"]
+        );
+
+        let closed_b2 = browser_action_for_profile(
+            Some(port_s),
+            Some("SH_B2"),
+            Some("Profile B"),
+            "close_tab",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(closed_b2.verified);
+        let b_final = browser_tabs_for_profile(Some(port_s), Some("Profile B")).unwrap();
+        assert_eq!(
+            b_final.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["SH_B1"]
+        );
+
+        let _ = take_owned_cdp_for_port(port_s);
+        stop_s.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn rune_profile_reattaches_live_port_from_devtools_active_port() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind live port");
+        let port = listener.local_addr().unwrap().port();
+        let dir =
+            std::env::temp_dir().join(format!("rune-cdp-reattach-{}-{}", std::process::id(), port));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("DevToolsActivePort"),
+            format!("{port}\n/devtools/browser/reattach-uuid\n"),
+        )
+        .unwrap();
+
+        let found = find_live_session_for_rune_dir("rune:acct-reattach", &dir);
+        assert_eq!(found, Some(port));
+        assert_eq!(
+            browser_ws_for_port(port).map(|(u, _)| u),
+            Some(format!(
+                "ws://127.0.0.1:{port}/devtools/browser/reattach-uuid"
+            ))
+        );
+
+        let _ = take_owned_cdp_for_port(port);
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

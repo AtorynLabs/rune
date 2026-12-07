@@ -361,23 +361,28 @@ fn start(
     // by: a steer or a wake can no longer land between the last look at the
     // queue and the release, stored with nobody left to answer it.
     let (stop, _) = 'run: loop {
+        let mut awaiting_manual = false;
         let (stop, last) = loop {
             // Undo history is never trimmed (owner, 2026-10-11): every turn's
             // snapshots stay for the session's life, and what a session that
             // is deleted held is collected then (`Checkpoints::collect`).
+            let ran_manual_start = manual.is_some();
             if let Some(text) = manual.take() {
                 if let Err(error) = super::manual_shell::execute(rt, st, turn, &text) {
                     report_turn_error(rt, st, turn, &error);
                     break (StopReason::Failed, turn);
                 }
             }
-            let (stop, last) = settle_turn(rt, st, turn);
+            let (stop, last) = settle_turn(rt, st, turn, ran_manual_start || awaiting_manual);
             if !matches!(stop, StopReason::End | StopReason::Refused) {
                 break (stop, last);
             }
-            match take_steer_turn(rt, st, turn) {
-                Ok(Some(next)) => turn = next,
-                Ok(None) => break (stop, last),
+            match take_steer_turn_ex(rt, st, turn) {
+                Ok((Some(next), ran_manual)) => {
+                    turn = next;
+                    awaiting_manual = ran_manual;
+                }
+                Ok((None, _)) => break (stop, last),
                 Err(e) => {
                     report_turn_error(rt, st, turn, &e);
                     break (StopReason::Failed, turn);
@@ -393,6 +398,10 @@ fn start(
                 // is let go, so a request racing `done` either belongs to this
                 // run or starts an idle job.
                 super::Settle::Compact => {
+                    if st.cancel.load(Ordering::Relaxed) {
+                        st.cancel_and_join_parallel_compact();
+                        continue;
+                    }
                     if let Err(e) = compact::maybe_compact(rt, st, &st.settings(), "", true) {
                         let raw = e.raw_log_payload();
                         super::log::record(
@@ -444,6 +453,7 @@ fn start(
                 // so none is lost when the user continues — and history reads
                 // back the way it was written.
                 super::Settle::Released(queued) => {
+                    st.cancel_and_join_parallel_compact();
                     store_unanswered(rt, st, queued);
                     break 'run (stop, last);
                 }
@@ -499,8 +509,15 @@ fn finish_run(
 /// Drives one turn and settles every way it can end: a panic becomes a `done`
 /// with a `Cancelled` stop, an error is reported and stored, and the stop the
 /// frontend sees is decided here exactly once.
-fn settle_turn(rt: &Runtime, st: &SessionState, turn: i64) -> (StopReason, i64) {
-    match panic::catch("the turn", || drive(rt, st, turn)).unwrap_or_else(Err) {
+fn settle_turn(
+    rt: &Runtime,
+    st: &SessionState,
+    turn: i64,
+    awaiting_manual_reply: bool,
+) -> (StopReason, i64) {
+    match panic::catch("the turn", || drive(rt, st, turn, awaiting_manual_reply))
+        .unwrap_or_else(Err)
+    {
         Ok((stop, t)) => (stop, t),
         Err(Error::Cancelled) => (StopReason::Cancelled, turn),
         Err(e) => {
@@ -830,10 +847,17 @@ fn persist_queued(rt: &Runtime, st: &SessionState, queued: &super::Queued) -> Re
 /// Drain queued messages up through the first `!` manual shell (if any),
 /// persisting each user message as a new turn in FIFO order while keeping
 /// mid-turn Rune notifications attached to `active_turn` so they never split
-/// the active turn or truncate it on `/rewind`.
-fn take_steer_turn(rt: &Runtime, st: &SessionState, active_turn: i64) -> Result<Option<i64>> {
+/// the active turn or truncate it on `/rewind`. Also returns whether a manual
+/// shell executed in this batch (so callers keep anything queued behind it
+/// until the model has responded to the manual result).
+fn take_steer_turn_ex(
+    rt: &Runtime,
+    st: &SessionState,
+    active_turn: i64,
+) -> Result<(Option<i64>, bool)> {
     let mut current = active_turn;
     let mut took_any = false;
+    let mut ran_manual = false;
     for queued in speakable(st, st.take_queued_through_manual()) {
         took_any = true;
         match queued.origin {
@@ -841,6 +865,7 @@ fn take_steer_turn(rt: &Runtime, st: &SessionState, active_turn: i64) -> Result<
                 let turn = persist_queued(rt, st, &queued)?;
                 if queued.manual_shell {
                     super::manual_shell::execute(rt, st, turn, &queued.text)?;
+                    ran_manual = true;
                 }
                 current = turn;
             }
@@ -849,7 +874,7 @@ fn take_steer_turn(rt: &Runtime, st: &SessionState, active_turn: i64) -> Result<
             }
         }
     }
-    Ok(took_any.then_some(current))
+    Ok((took_any.then_some(current), ran_manual))
 }
 
 /// Cadence B for loop warnings:
@@ -898,7 +923,12 @@ fn same_call(name: &str, args: &serde_json::Value) -> (String, String) {
     (name.to_string(), args.to_string())
 }
 
-fn drive(rt: &Runtime, st: &SessionState, mut turn: i64) -> Result<(StopReason, i64)> {
+fn drive(
+    rt: &Runtime,
+    st: &SessionState,
+    mut turn: i64,
+    mut awaiting_manual_reply: bool,
+) -> Result<(StopReason, i64)> {
     panic::lock(&rt.settings).reload_providers();
     panic::lock(&rt.settings).reload_secrets();
     st.capabilities.refresh()?;
@@ -932,6 +962,14 @@ fn drive(rt: &Runtime, st: &SessionState, mut turn: i64) -> Result<(StopReason, 
     // was longer than the model's context.
     let mut overflow_compacted = false;
     let mut overflow_rejection = None;
+    // Retry progress preserved across steer-only restarts on the same model so
+    // backoff curves and global attempt limits are never reset to attempt 1.
+    let mut retry_carry: Option<crate::retry::Progress> = None;
+    let mut logged_retry_attempt: Option<u32> = None;
+    // Only drain steers at the top of `drive()` when repeating after a
+    // retry restart, ContextOverflow, Continuation, or completed tool batch —
+    // never on iteration 0 before the first API request is sent.
+    let mut drain_steer_before_request = false;
     // How often each exact call (`same_call`) has been made in this turn,
     // whether it worked or not.
     let mut made: std::collections::HashMap<(String, String), usize> =
@@ -981,6 +1019,24 @@ fn drive(rt: &Runtime, st: &SessionState, mut turn: i64) -> Result<(StopReason, 
         // After both: a refresh above may have changed the skill roots, and a
         // tool in the last round may have created the MCP media root.
         st.sync_sandbox();
+
+        // Drain any steer / notification / `!` manual shell that arrived before
+        // building this request (only after tools, retry restart,
+        // ContextOverflow, or Continuation — never before the first API call
+        // on iteration 0). Skip when a manual shell just ran and the model has
+        // not yet responded to its result.
+        if drain_steer_before_request && !awaiting_manual_reply {
+            let (next, ran_manual) = take_steer_turn_ex(rt, st, turn)?;
+            if let Some(next) = next {
+                turn = next;
+            }
+            if ran_manual {
+                awaiting_manual_reply = true;
+            }
+            if st.cancel.load(Ordering::Relaxed) {
+                return Ok((StopReason::Cancelled, turn));
+            }
+        }
 
         // Model/parameter switch: if settings were updated in SQLite by another
         // process or concurrent command, sync into the session state so the NEXT
@@ -1116,14 +1172,15 @@ fn drive(rt: &Runtime, st: &SessionState, mut turn: i64) -> Result<(StopReason, 
         let mut completion = None;
         let mut accounting_error = None;
         let mut restart_request = false;
+        let mut restart_for_steer = false;
         let mut checked_at = None;
-        let mut logged_attempt: Option<u32> = None;
         // The model repeating itself: something no legitimate output does, and
         // the one thing a runaway response costs before it can be stopped.
         let mut repetition = Watch::new();
         let cancel = st.cancel.clone();
 
-        let stream_res =
+        let stream_res = {
+            let _retry_scope = crate::retry::CarryScope::enter(&mut retry_carry);
             rt.provider.stream(&request, &mut |chunk| {
                 if cancel.load(Ordering::Relaxed) && !matches!(&chunk, Chunk::Usage { .. }) {
                     return Flow::Stop;
@@ -1326,8 +1383,8 @@ fn drive(rt: &Runtime, st: &SessionState, mut turn: i64) -> Result<(StopReason, 
                         // Once per overall attempt: the countdown repeats this
                         // chunk ten times a second, and `attempt` resets to 1
                         // on key rotation while `total` is strictly monotonic.
-                        if logged_attempt != Some(total) {
-                            logged_attempt = Some(total);
+                        if logged_retry_attempt != Some(total) {
+                            logged_retry_attempt = Some(total);
                             // The message is the failure itself; the raw upstream
                             // payload is kept in `detail.raw` so `/logs` Enter
                             // shows the real response instead of a synthetic object.
@@ -1359,10 +1416,15 @@ fn drive(rt: &Runtime, st: &SessionState, mut turn: i64) -> Result<(StopReason, 
                         }
                         // A countdown sends this ten times a second; the selection —
                         // which the user may change while waiting — is read at most
-                        // twice a second, not on every tick (audit RT9).
-                        let due = checked_at.is_none_or(|at: std::time::Instant| {
-                            at.elapsed() >= std::time::Duration::from_millis(500)
-                        });
+                        // twice a second, not on every tick (audit RT9). When new
+                        // input is already waiting, also check settings at once so a
+                        // concurrent model switch resets cleanly instead of carrying
+                        // over the previous model's retry progress.
+                        let pending_input = !awaiting_manual_reply && st.has_pending_input();
+                        let due = pending_input
+                            || checked_at.is_none_or(|at: std::time::Instant| {
+                                at.elapsed() >= std::time::Duration::from_millis(500)
+                            });
                         let latest = due
                             .then(|| {
                                 checked_at = Some(std::time::Instant::now());
@@ -1385,6 +1447,7 @@ fn drive(rt: &Runtime, st: &SessionState, mut turn: i64) -> Result<(StopReason, 
                                 continuation = None;
                                 completion = None;
                                 restart_request = true;
+                                restart_for_steer = false;
                                 super::log::info(
                                     rt,
                                     st.id,
@@ -1414,6 +1477,36 @@ fn drive(rt: &Runtime, st: &SessionState, mut turn: i64) -> Result<(StopReason, 
                                 return Flow::Stop;
                             }
                         }
+                        if pending_input {
+                            if !(text.is_empty() && thinking.is_empty() && calls.is_empty()) {
+                                text.clear();
+                                thinking.clear();
+                                calls.clear();
+                                invalid_calls.clear();
+                                emit(rt, Event::StreamReset { session: st.id });
+                            }
+                            continuation = None;
+                            completion = None;
+                            restart_request = true;
+                            restart_for_steer = true;
+                            emit(
+                                rt,
+                                Event::Retrying {
+                                    session: st.id,
+                                    attempt,
+                                    of,
+                                    wait_ms,
+                                    rotated,
+                                    reason,
+                                    per_key,
+                                    key,
+                                    keys,
+                                    label,
+                                    total,
+                                },
+                            );
+                            return Flow::Stop;
+                        }
                         emit(
                             rt,
                             Event::Retrying {
@@ -1433,7 +1526,8 @@ fn drive(rt: &Runtime, st: &SessionState, mut turn: i64) -> Result<(StopReason, 
                     }
                 }
                 Flow::Continue
-            });
+            })
+        };
 
         // Token accounting records what a turn cost; it is not the turn. A database
         // that refused the write has already refused the work, so taking the turn
@@ -1448,17 +1542,24 @@ fn drive(rt: &Runtime, st: &SessionState, mut turn: i64) -> Result<(StopReason, 
                 format!("could not record token usage: {error}"),
             );
         }
+        if restart_request && !st.cancel.load(Ordering::Relaxed) {
+            if !restart_for_steer {
+                retry_carry = None;
+                logged_retry_attempt = None;
+            }
+            drain_steer_before_request = true;
+            // Retry has produced no committed response. Preserve the turn/tool
+            // results, then rebuild route, generation settings, history, steers,
+            // and compaction admission together rather than resending the stale body.
+            continue;
+        }
+        retry_carry = None;
+        logged_retry_attempt = None;
         warm_route = Some((
             settings.provider.clone(),
             settings.model.clone(),
             request.tools.len(),
         ));
-        if restart_request && !st.cancel.load(Ordering::Relaxed) {
-            // Retry has produced no committed response. Preserve the turn/tool
-            // results, then rebuild route, generation settings, history and
-            // compaction admission together rather than resending the stale body.
-            continue;
-        }
         // The model repeated itself: the stream is already stopped, and the run
         // of repeated bytes is not an answer. What it wrote before the repeat is
         // the person's to keep or discard, so the turn settles on their answer
@@ -1484,6 +1585,7 @@ fn drive(rt: &Runtime, st: &SessionState, mut turn: i64) -> Result<(StopReason, 
                 );
                 overflow_compacted = true;
                 overflow_rejection = Some(error);
+                drain_steer_before_request = true;
                 continue;
             }
             // Cut off at the output limit: the owner's contract keeps what
@@ -1523,6 +1625,7 @@ fn drive(rt: &Runtime, st: &SessionState, mut turn: i64) -> Result<(StopReason, 
             }
             return Ok((StopReason::Cancelled, turn));
         }
+        awaiting_manual_reply = false;
 
         let mut seen = std::collections::HashSet::new();
         if calls
@@ -1697,10 +1800,17 @@ fn drive(rt: &Runtime, st: &SessionState, mut turn: i64) -> Result<(StopReason, 
                 .as_ref()
                 .is_some_and(|c| c.category == crate::provider::FinishCategory::Continuation)
             {
+                drain_steer_before_request = true;
                 continue;
             }
-            turn = match take_steer_turn(rt, st, turn)? {
-                Some(next) => next,
+            let (next, ran_manual) = take_steer_turn_ex(rt, st, turn)?;
+            match next {
+                Some(next) => {
+                    turn = next;
+                    awaiting_manual_reply = ran_manual;
+                    drain_steer_before_request = false;
+                    continue;
+                }
                 None => {
                     return Ok((
                         if completion
@@ -1714,8 +1824,7 @@ fn drive(rt: &Runtime, st: &SessionState, mut turn: i64) -> Result<(StopReason, 
                         turn,
                     ));
                 }
-            };
-            continue;
+            }
         }
 
         // Consecutive calls that merely read run together (owner, 2026-10-06,
@@ -1864,13 +1973,7 @@ fn drive(rt: &Runtime, st: &SessionState, mut turn: i64) -> Result<(StopReason, 
         if let Some(plan) = pending_plan_reminder {
             super::context::plan_reminder(rt, st, turn, &plan)?;
         }
-
-        // A steer queued while the tools were running joins the conversation
-        // here: it becomes the next user turn, and the next call sees the tool
-        // results and the steer together.
-        if let Some(next) = take_steer_turn(rt, st, turn)? {
-            turn = next;
-        }
+        drain_steer_before_request = true;
     }
 }
 
@@ -2089,19 +2192,37 @@ fn history(
             .cloned()
             .collect(),
     );
+    let executed_manual_turns: std::collections::HashSet<i64> = transcript
+        .iter()
+        .filter(|row| {
+            row.role == Role::Context
+                && row.context.as_ref().is_some_and(|meta| {
+                    meta.kind == crate::store::sessions::ContextKind::ManualShell
+                })
+        })
+        .map(|row| row.turn)
+        .collect();
     let first_row = out.len();
     let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
     out.extend(rows.into_iter().map(|m| {
         Message {
             role: m.role,
             content: if m.manual_shell {
+                let body = if executed_manual_turns.contains(&m.turn) {
+                    format!(
+                        "User-submitted `!` shell script (initiated by the person, not a `terminal_use` call made by you); its execution result follows separately.\nscript: {}",
+                        serde_json::to_string(&m.content).unwrap_or_default()
+                    )
+                } else {
+                    format!(
+                        "User-submitted `!` shell script (initiated by the person, not a `terminal_use` call made by you) was cancelled or not executed; no execution occurred and no output exists.\nscript: {}",
+                        serde_json::to_string(&m.content).unwrap_or_default()
+                    )
+                };
                 crate::frame::block(
                     "manual_shell",
                     &[("origin", "user"), ("kind", "user_submission")],
-                    &format!(
-                        "User-submitted `!` shell script (initiated by the person, not a `terminal_use` call made by you); its execution result follows separately.\nscript: {}",
-                        serde_json::to_string(&m.content).unwrap_or_default()
-                    ),
+                    &body,
                 )
             } else {
                 m.content
@@ -2712,5 +2833,164 @@ mod tests {
                 "{num} should NOT be in Cadence B"
             );
         }
+    }
+
+    #[test]
+    fn history_marks_cancelled_manual_shell_without_context_as_not_executed() {
+        use crate::checkpoint::Checkpoints;
+        use crate::jail::Jail;
+        use crate::memory::Memory;
+        use crate::perm::{broker::Broker, Gate, Mode};
+        use crate::settings::{providers::preset, ModelSettings, Settings};
+        use crate::store::sessions::{ContextKind, ContextMeta, Message as Row};
+        use crate::store::Db;
+        use std::sync::{Arc, Mutex};
+
+        let base =
+            std::env::temp_dir().join(format!("rune-turn-manual-history-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let project = base.join("project");
+        let home = base.join("home");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let db_path = home.join("rune.db");
+
+        let mut cfg = preset("openai").unwrap().build("");
+        cfg.secret = None;
+        let mut settings_val = Settings::load(&home, &db_path).unwrap();
+        settings_val.providers.list = vec![cfg.clone()];
+        let model_settings = ModelSettings::for_provider(&cfg);
+        let settings = Arc::new(Mutex::new(settings_val));
+
+        let config = panic::lock(&settings).config.clone();
+        let limits = Arc::new(crate::limits::Limits::over(config.clone()));
+        let db = Arc::new(Mutex::new(
+            Db::open(&db_path, std::time::Duration::from_secs(10)).unwrap(),
+        ));
+        let registry = Arc::new(crate::tools::Registry::read_only(
+            limits.clone(),
+            settings.clone(),
+        ));
+        let provider = Arc::new(crate::provider::scripted::Scripted::new(Vec::new()));
+        let rt = Runtime {
+            mcp: crate::capabilities::mcp::Runtime::new().unwrap(),
+            db: Arc::clone(&db),
+            registry: Arc::clone(&registry),
+            limits,
+            provider,
+            settings,
+            events: super::super::live::Bus::detached(),
+        };
+
+        let canon = crate::platform::canonical(&project).unwrap();
+        let canonical = canon.to_string_lossy().to_string();
+        let id = panic::lock(&db).create_session(&canonical).unwrap().id;
+        let folder = crate::project::open(&home, &canon).unwrap();
+        let (session_dir, results) = {
+            let d = panic::lock(&db);
+            (
+                d.jsonl.register(id, &canonical).unwrap(),
+                d.jsonl.tools_result_dir(id),
+            )
+        };
+        let scratch = folder.join("scratch").join(id.to_string());
+        let checkpoints = Arc::new(Checkpoints::new(
+            Arc::clone(&db),
+            folder.join("objects"),
+            &rt.limits.config,
+        ));
+        let memory = Memory::new(folder.join("memory"));
+        let jail = Jail::new(&canonical)
+            .unwrap()
+            .with_annex(memory.ensure().unwrap());
+        let gate = Arc::new(Gate::new(
+            Arc::clone(&db),
+            canonical.clone(),
+            Arc::new(Broker::new()),
+        ));
+        let capabilities = crate::capabilities::Capabilities::open(
+            &config.snapshot(),
+            &canon,
+            id,
+            session_dir.join("capabilities.json"),
+            rt.mcp.clone(),
+            None,
+        )
+        .unwrap();
+        let st = SessionState::new(super::super::NewSession {
+            registry: Arc::new(registry.fork()),
+            capabilities,
+            config,
+            id,
+            project: canonical,
+            jail,
+            checkpoints,
+            gate,
+            memory,
+            scratch,
+            results,
+            mode: Mode::Ask,
+            settings: model_settings.clone(),
+            reach: Vec::new(),
+            local_services: false,
+            db,
+        });
+
+        let row = |id, turn, role, manual_shell, content: &str, context| Row {
+            manual_shell,
+            work: None,
+            continuation: None,
+            id,
+            turn,
+            role,
+            content: content.to_string(),
+            tool_call_id: None,
+            tool_name: None,
+            tool_calls: None,
+            reasoning: None,
+            thinking_tokens: None,
+            media: Vec::new(),
+            created_at: 0,
+            context,
+        };
+
+        let transcript = vec![
+            // Turn 1: executed manual shell (has ContextKind::ManualShell)
+            row(1, 1, Role::User, true, "!echo ran", None),
+            row(
+                2,
+                1,
+                Role::Context,
+                false,
+                "<manual_shell>ran</manual_shell>",
+                Some(ContextMeta::named(ContextKind::ManualShell, "manual-1-1")),
+            ),
+            // Turn 2: cancelled/recovered manual shell (NO ContextKind::ManualShell)
+            row(3, 2, Role::User, true, "!echo cancelled", None),
+        ];
+
+        let out = history(&rt, &st, &model_settings, None, &transcript).unwrap();
+        assert_eq!(out.len(), 3);
+        assert!(
+            out[0]
+                .content
+                .contains("its execution result follows separately"),
+            "{}",
+            out[0].content
+        );
+        assert!(
+            out[2].content.contains("cancelled or not executed"),
+            "{}",
+            out[2].content
+        );
+        assert!(
+            !out[2]
+                .content
+                .contains("its execution result follows separately"),
+            "{}",
+            out[2].content
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

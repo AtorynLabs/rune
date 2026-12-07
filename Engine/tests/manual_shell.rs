@@ -721,3 +721,188 @@ fn a_manual_submission_waits_behind_an_active_turn_and_preserves_later_prompt_or
         "later prompt follows after `!` turn settles"
     );
 }
+
+#[test]
+fn recovered_unexecuted_manual_submission_tells_model_it_was_not_executed() {
+    let mut h = harness("recover-prompt-wording", false);
+    let marker = h.project.join("must-not-run-after-recover.txt");
+    let database =
+        runeengine::store::Db::open(&h.root.join("rune.db"), Duration::from_secs(30)).unwrap();
+    let composer = runeengine::store::composer::Composer {
+        pending: vec![runeengine::store::composer::PendingPrompt {
+            manual_shell: true,
+            id: 778,
+            message_id: None,
+            text: format!("! echo no > '{}'", marker.display()),
+            media: Vec::new(),
+        }],
+        ..Default::default()
+    };
+    database.jsonl.write_composer(h.session, &composer).unwrap();
+    drop(database);
+    h.engine.recover_session(h.session).unwrap();
+    assert!(!marker.exists());
+
+    h.engine.handle(Command::Prompt {
+        id: 779,
+        session: h.session,
+        text: "continue after recovery".into(),
+        attach: Vec::new(),
+    });
+    let events = until_done(&mut h);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::Done {
+            stop: StopReason::End,
+            ..
+        }
+    )));
+    assert!(!marker.exists());
+
+    let seen = h.probe.seen.lock().unwrap();
+    let manual_msg = seen[0]
+        .messages
+        .iter()
+        .find(|m| m.content.contains("<manual_shell"))
+        .expect("recovered manual_shell message must be in request");
+    assert!(
+        manual_msg.content.contains("cancelled or not executed"),
+        "{}",
+        manual_msg.content
+    );
+    assert!(
+        !manual_msg
+            .content
+            .contains("its execution result follows separately"),
+        "{}",
+        manual_msg.content
+    );
+}
+
+#[test]
+fn cancelled_queued_manual_submission_tells_model_it_was_cancelled_on_next_prompt() {
+    struct CancelProbe {
+        seen: Mutex<Vec<Request>>,
+    }
+    impl Provider for CancelProbe {
+        fn name(&self) -> &str {
+            "manual-cancel-probe"
+        }
+        fn stream(
+            &self,
+            request: &Request,
+            sink: &mut dyn FnMut(Chunk) -> Flow,
+        ) -> runeengine::Result<()> {
+            let mut seen = self.seen.lock().unwrap();
+            let index = seen.len();
+            seen.push(request.clone());
+            drop(seen);
+            if index == 0 {
+                sink(Chunk::ToolCall {
+                    id: "sleep-tool".into(),
+                    name: "terminal_use".into(),
+                    args: json!({"action":"sleep while queued manual arrives","command":"sleep 30"}),
+                });
+            } else {
+                sink(Chunk::Text("noted cancelled manual shell".into()));
+            }
+            Ok(())
+        }
+    }
+
+    let mut h = harness("cancel-queued-manual", false);
+    h.engine.shutdown();
+    let probe = Arc::new(CancelProbe {
+        seen: Mutex::new(Vec::new()),
+    });
+    let config = Config::at(
+        h.root.join("cancel-manual.db"),
+        h.root.join("home"),
+        probe.clone(),
+    )
+    .unwrap();
+    let (engine, events) = Engine::start(config).unwrap();
+    h.engine = engine;
+    h.events = events;
+    h.session = h.engine.open(h.project.to_str().unwrap()).unwrap().id();
+
+    h.engine.handle(Command::Prompt {
+        id: 801,
+        session: h.session,
+        text: "start slow tool".into(),
+        attach: Vec::new(),
+    });
+
+    let marker = h.project.join("cancelled-manual.txt");
+    let mut queued = false;
+    loop {
+        match h.events.recv_timeout(Duration::from_secs(30)).unwrap() {
+            Event::PermissionRequest { req, .. } => {
+                h.engine.handle(Command::PermissionReply {
+                    id: 802,
+                    req,
+                    decision: Decision::AllowOnce,
+                });
+            }
+            Event::ToolShell { .. } if !queued => {
+                h.engine.handle(Command::ShellSubmit {
+                    id: 803,
+                    session: h.session,
+                    text: format!("! echo never > '{}'", marker.display()),
+                    submission: "fixture-manual-token-803".into(),
+                    branch: None,
+                });
+                let _ = ack(&mut h, 803);
+                h.engine.handle(Command::Cancel {
+                    id: 804,
+                    session: h.session,
+                    call: None,
+                });
+                queued = true;
+            }
+            Event::Done { stop, .. } => {
+                assert_eq!(stop, StopReason::Cancelled);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(queued);
+    assert!(!marker.exists(), "cancelled manual shell must never run");
+
+    h.engine.handle(Command::Prompt {
+        id: 805,
+        session: h.session,
+        text: "continue".into(),
+        attach: Vec::new(),
+    });
+    let events = until_done(&mut h);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::Done {
+            stop: StopReason::End,
+            ..
+        }
+    )));
+    assert!(!marker.exists());
+
+    let seen = probe.seen.lock().unwrap();
+    let last_req = seen.last().unwrap();
+    let manual_msg = last_req
+        .messages
+        .iter()
+        .find(|m| m.content.contains("<manual_shell"))
+        .expect("cancelled manual_shell message must be in next request");
+    assert!(
+        manual_msg.content.contains("cancelled or not executed"),
+        "{}",
+        manual_msg.content
+    );
+    assert!(
+        !manual_msg
+            .content
+            .contains("its execution result follows separately"),
+        "{}",
+        manual_msg.content
+    );
+}

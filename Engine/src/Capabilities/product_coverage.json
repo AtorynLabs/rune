@@ -607,6 +607,11 @@
    "default": true,
    "kind": "Bool"
   },
+  "ui.auto_scroll": {
+   "document": "appearance/layout.md",
+   "default": true,
+   "kind": "Bool"
+  },
   "ui.frame_interval": {
    "document": "appearance/rendering.md",
    "default": "16ms",
@@ -933,7 +938,9 @@
    "ResetShortcuts",
    "ConnectModel",
    "SubAgentToggle",
-   "SubAgentAdd"
+   "SubAgentAdd",
+   "UiBool",
+   "UiScrollLines"
   ]
  },
  "knobs": [

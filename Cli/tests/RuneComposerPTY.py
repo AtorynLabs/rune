@@ -50,7 +50,13 @@ try:
  until(lambda:(session_dir(1)/'session.jsonl').exists(),'per-session transcript')
  until(lambda:'Fixture completed.' in (session_dir(1)/'session.jsonl').read_text(),'first model turn completed')
  until(lambda:not entries(),'project draft history consumed')
- a.send(b'c');until(lambda:len(entries())==1 and entries()[0]['composer']['text']=='c','peer consumed old a before next c')
+ # Poin 6: `a` opened before the promotion, so it holds the old generation —
+ # its DraftCheck follows the promotion and attaches it to session 1.
+ until(lambda:b'Fixture completed.' in a.output,'draft window auto-follows the promoted session')
+ # A window opened AFTER the promotion reads the current generation and must
+ # stay a project-draft window instead of following.
+ a2=Window();until(lambda:b'test' in a2.output or b'Select Models' in a2.output,'fresh draft window paint')
+ a2.send(b'c');until(lambda:len(entries())==1 and entries()[0]['composer']['text']=='c','peer consumed old a before next c')
  text=(session_dir(1)/'session.jsonl').read_text();assert sum(json.loads(line)['role']=='user' for line in text.splitlines())==1
  c=Window(1);until(lambda:b'Fixture completed.' in c.output,'explicit resume paint')
  b.send(b'hello');until(lambda:composer(1)['text']=='hello','shared typing persists')
@@ -94,7 +100,7 @@ try:
  other=Window(project=other_project);until(lambda:b'test' in other.output or b'other' in other.output,'other project paint')
  other.send(b'project-b');until(lambda:any(v['project']==str(other_project) and any(e['composer']['text']=='project-b' for e in v['entries']) for v in registry()['projects'].values()),'project B composer isolated')
  assert session_count()==1
- a.send(b'\x05\x15project-a');until(lambda:any(v['project']==str(PROJECT) and any(e['composer']['text']=='project-a' for e in v['entries']) for v in registry()['projects'].values()),'project A draft preserved separately')
+ a2.send(b'\x05\x15project-a');until(lambda:any(v['project']==str(PROJECT) and any(e['composer']['text']=='project-a' for e in v['entries']) for v in registry()['projects'].values()),'project A draft preserved separately')
  print('PASS draft/history/promotion/generation/shared text/attachments/concurrency/settings/submit/resume/exit/isolation',ROOT)
  PASSED=True
  for w in WINDOWS:w.close()

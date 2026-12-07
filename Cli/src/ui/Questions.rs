@@ -427,6 +427,10 @@ impl State {
                 }
             }
             Key::Left => match self.focus {
+                Target::Title(_) => {
+                    self.navigate(false);
+                    self.focus = Target::Title(self.current);
+                }
                 Target::Submit => {
                     if self.current + 1 < self.questions.len() {
                         self.focus = Target::Next;
@@ -443,6 +447,10 @@ impl State {
                 _ => {}
             },
             Key::Right => match self.focus {
+                Target::Title(_) => {
+                    self.navigate(true);
+                    self.focus = Target::Title(self.current);
+                }
                 Target::Previous => {
                     if self.current + 1 < self.questions.len() {
                         self.focus = Target::Next;
@@ -967,7 +975,7 @@ pub fn render(state: &mut State, cols: usize, height: usize) -> (Sink, Option<(u
     } else if matches!(state.focus, Target::Previous | Target::Next) {
         format!("{FAINT}←→ buttons · Enter navigate question · ↑ back to options · Alt+H hide · Esc 2x cancel{RESET}")
     } else if matches!(state.focus, Target::Title(_)) {
-        format!("{FAINT}Alt+←/→ questions · Enter / ↓ options · Alt+H hide · Esc 2x cancel{RESET}")
+        format!("{FAINT}←/→ or Alt+←/→ questions · Enter / ↓ options · Alt+H hide · Esc 2x cancel{RESET}")
     } else {
         format!("{FAINT}Alt+←/→ questions · ↑↓ options · Space / Enter toggle · Tab buttons · Alt+H hide · Esc 2x cancel{RESET}")
     };
@@ -2030,5 +2038,57 @@ mod tests {
         assert!(!state.collapsed);
         let (sink_restored, _) = render(&mut state, 80, 24);
         assert!(sink_restored.lines.len() >= 10);
+    }
+
+    #[test]
+    fn title_focus_switches_questions_on_left_and_right_while_custom_answer_moves_caret() {
+        let form: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/Questions.json")).unwrap();
+        let mut questions: Vec<Question> =
+            serde_json::from_value(form["questions"].clone()).unwrap();
+        runeengine::tools::questions::prepare(&mut questions);
+        let mut state = State::new("title-nav".into(), questions);
+
+        state.key(&Key::Up);
+        assert_eq!(state.focus, Target::Title(0));
+        assert_eq!(state.current, 0);
+
+        let (sink, _) = render(&mut state, 120, 30);
+        let plain = ansi::plain(&sink.lines.join("\n"));
+        assert!(plain.contains("←/→") && plain.contains("Alt+←/→"));
+
+        // At the first question title, Left stays on question 0 with Title(0) focused.
+        state.key(&Key::Left);
+        assert_eq!(state.current, 0);
+        assert_eq!(state.focus, Target::Title(0));
+
+        // Right switches to question 1 while preserving Title focus.
+        state.key(&Key::Right);
+        assert_eq!(state.current, 1);
+        assert_eq!(state.focus, Target::Title(1));
+
+        // At the last question title, Right stays on question 1 with Title(1) focused.
+        state.key(&Key::Right);
+        assert_eq!(state.current, 1);
+        assert_eq!(state.focus, Target::Title(1));
+
+        // Left returns to question 0 while preserving Title(0) focus.
+        state.key(&Key::Left);
+        assert_eq!(state.current, 0);
+        assert_eq!(state.focus, Target::Title(0));
+
+        // On the custom answer field, plain Left/Right moves the caret rather than switching questions.
+        let custom = state.questions[0].options.len();
+        state.activate(Target::Option(custom));
+        state.key(&Key::Paste("abc".into()));
+        assert_eq!(state.drafts[0].cursor, 3);
+        state.key(&Key::Left);
+        assert_eq!(state.current, 0);
+        assert_eq!(state.focus, Target::Option(custom));
+        assert_eq!(state.drafts[0].cursor, 2);
+        state.key(&Key::Right);
+        assert_eq!(state.current, 0);
+        assert_eq!(state.focus, Target::Option(custom));
+        assert_eq!(state.drafts[0].cursor, 3);
     }
 }

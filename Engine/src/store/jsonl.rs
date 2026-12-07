@@ -779,33 +779,35 @@ impl JsonlStore {
         let mut branches = Vec::new();
         let branches_root = self.branches_dir(session_id);
         let main_saved = branches_root.join("main").join("branch.json");
-        if active_id == "main" {
-            branches.push(BranchInfo {
-                branch_id: "main".into(),
-                label: "primary session".into(),
-                parent_turn: None,
-                turns: current_turns,
-                created_at: current_created,
-                active: true,
-            });
-        } else if let Ok(bytes) = fs::read(&main_saved) {
-            if let Ok(mut info) = serde_json::from_slice::<BranchInfo>(&bytes) {
-                info.active = false;
-                branches.push(info);
+        let saved_main = fs::read(&main_saved)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<BranchInfo>(&bytes).ok());
+        let main_info = if let Some(mut info) = saved_main {
+            info.branch_id = "main".into();
+            if info.label.trim().is_empty() || info.label == "primary session" {
+                info.label = "current".into();
             }
+            info.active = active_id == "main";
+            if info.active {
+                info.turns = current_turns;
+            }
+            if info.created_at == 0 {
+                info.created_at = current_created;
+            }
+            info
         } else {
-            branches.push(BranchInfo {
+            BranchInfo {
                 branch_id: "main".into(),
-                label: "primary session".into(),
+                label: "current".into(),
                 parent_turn: None,
                 turns: current_turns,
                 created_at: current_created,
-                active: false,
-            });
-        }
+                active: active_id == "main",
+            }
+        };
+        branches.push(main_info);
 
         if let Ok(entries) = fs::read_dir(&branches_root) {
-            let mut others = Vec::new();
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if name == "main" {
@@ -817,14 +819,74 @@ impl JsonlStore {
                         if info.active {
                             info.turns = current_turns;
                         }
-                        others.push(info);
+                        branches.push(info);
                     }
                 }
             }
-            others.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-            branches.extend(others);
         }
+        branches.sort_by(|a, b| {
+            b.active
+                .cmp(&a.active)
+                .then_with(|| b.created_at.cmp(&a.created_at))
+                .then_with(|| (b.branch_id != "main").cmp(&(a.branch_id != "main")))
+                .then_with(|| b.branch_id.cmp(&a.branch_id))
+        });
         Ok(branches)
+    }
+
+    pub fn rename_branch(&self, session_id: i64, branch_id: &str, label: &str) -> Result<()> {
+        if branch_id.is_empty()
+            || branch_id == "."
+            || branch_id == ".."
+            || branch_id.contains(['/', '\\', '\0'])
+            || !branch_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(crate::error::Error::invalid("invalid branch id"));
+        }
+        let clean = super::sessions::title_of(label);
+        if clean.is_empty() {
+            return Err(crate::error::Error::invalid(
+                "a branch label cannot be empty",
+            ));
+        }
+        let dir = self.ensure_session_dir(session_id)?;
+        let meta = self.read_meta(session_id)?.ok_or_else(|| {
+            crate::error::Error::NotFound(format!("session {session_id} metadata"))
+        })?;
+        let branch_json = dir.join("branches").join(branch_id).join("branch.json");
+        if branch_json.exists() {
+            let bytes = fs::read(&branch_json)?;
+            let mut info: BranchInfo = serde_json::from_slice(&bytes)?;
+            info.branch_id = branch_id.to_string();
+            info.label = clean;
+            return crate::settings::secrets::atomic_write(&branch_json, &pretty(&info)?);
+        }
+        if branch_id == "main" {
+            let active_id = meta.active_branch.as_deref().unwrap_or("main");
+            let turns = if active_id == "main" {
+                self.read_messages_shared(session_id)?
+                    .iter()
+                    .map(|m| m.turn)
+                    .max()
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let info = BranchInfo {
+                branch_id: "main".into(),
+                label: clean,
+                parent_turn: None,
+                turns,
+                created_at: meta.created_at,
+                active: active_id == "main",
+            };
+            return self.write_branch_json(session_id, "main", "branch.json", &info);
+        }
+        Err(crate::error::Error::NotFound(format!(
+            "branch `{branch_id}` on session #{session_id}"
+        )))
     }
 
     pub fn activate_branch(
@@ -865,9 +927,10 @@ impl JsonlStore {
             label: existing_current
                 .as_ref()
                 .map(|b| b.label.clone())
+                .filter(|l| !l.trim().is_empty() && !(current == "main" && l == "primary session"))
                 .unwrap_or_else(|| {
                     if current == "main" {
-                        "primary session".into()
+                        "current".into()
                     } else {
                         current.clone()
                     }
@@ -1317,5 +1380,97 @@ mod tests {
         crate::platform::fixture::symlink(&dir, dir.join("tools_result/loop")).unwrap();
         assert_eq!(store.session_size_bytes(1), 14);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn list_branches_orders_active_branch_first_and_rename_branch_persists_for_main_and_others() {
+        let (store, root) = store("branch-order-rename");
+        store.write_meta(&meta(1, "/p", 100)).unwrap();
+        store.append_message(1, &message(1, "turn one")).unwrap();
+        store
+            .save_branch_snapshot(
+                1,
+                "b1",
+                &BranchInfo {
+                    branch_id: "b1".into(),
+                    label: "before rewind".into(),
+                    parent_turn: Some(1),
+                    turns: 2,
+                    created_at: 200,
+                    active: false,
+                },
+            )
+            .unwrap();
+        store
+            .save_branch_snapshot(
+                1,
+                "b2",
+                &BranchInfo {
+                    branch_id: "b2".into(),
+                    label: "later rewind".into(),
+                    parent_turn: Some(1),
+                    turns: 3,
+                    created_at: 300,
+                    active: false,
+                },
+            )
+            .unwrap();
+
+        // Initially `main` is active, labeled `"current"`, and appears first;
+        // remaining branches are sorted newest first (`b2`, then `b1`).
+        let initial = store.list_branches(1).unwrap();
+        assert_eq!(
+            initial
+                .iter()
+                .map(|b| (b.branch_id.as_str(), b.label.as_str(), b.active))
+                .collect::<Vec<_>>(),
+            vec![
+                ("main", "current", true),
+                ("b2", "later rewind", false),
+                ("b1", "before rewind", false),
+            ]
+        );
+
+        // Activating `b1` puts `b1` at index 0, with inactive branches newest-first (`b2`, then `main`).
+        store.activate_branch(1, "b1").unwrap();
+        let active_b1 = store.list_branches(1).unwrap();
+        assert_eq!(
+            active_b1
+                .iter()
+                .map(|b| (b.branch_id.as_str(), b.active))
+                .collect::<Vec<_>>(),
+            vec![("b1", true), ("b2", false), ("main", false)]
+        );
+
+        // Renaming both `main` (even when inactive/active) and `b1` sanitizes and persists.
+        store
+            .rename_branch(1, "main", "  baseline\nignored  ")
+            .unwrap();
+        store
+            .rename_branch(1, "b1", "\x1b[31mfix auth\u{200B} ")
+            .unwrap();
+        let renamed = store.list_branches(1).unwrap();
+        assert_eq!(renamed[0].branch_id, "b1");
+        assert_eq!(renamed[0].label, "[31mfix auth");
+        assert_eq!(
+            renamed
+                .iter()
+                .find(|b| b.branch_id == "main")
+                .unwrap()
+                .label,
+            "baseline"
+        );
+        assert!(store.rename_branch(1, "b1", "   \n\t").is_err());
+        assert!(store.rename_branch(1, "../escape", "bad").is_err());
+        assert!(store.rename_branch(1, "missing", "nope").is_err());
+
+        // Switching back to `main` preserves the renamed label for `main`.
+        store.activate_branch(1, "main").unwrap();
+        let back_main = store.list_branches(1).unwrap();
+        assert_eq!(back_main[0].branch_id, "main");
+        assert_eq!(back_main[0].label, "baseline");
+        assert!(back_main[0].active);
+
+        let _ = fs::remove_dir_all(root);
     }
 }

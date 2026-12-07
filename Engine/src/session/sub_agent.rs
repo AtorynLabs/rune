@@ -1355,12 +1355,25 @@ impl SubAgentManager {
         let name = target_name.as_str();
         let args = &target_args;
 
+        let pinned_shell: Option<PathBuf> = tool.runs_commands().then(|| {
+            let cfg_shell = rt.limits.config.text("terminal.shell");
+            crate::tools::terminal::shell(&cfg_shell)
+        });
+        let pinned_tool: Option<Arc<dyn crate::tools::Tool>> = pinned_shell
+            .as_ref()
+            .filter(|_| tool.name() == "terminal_use")
+            .map(|program| {
+                Arc::new(crate::tools::terminal::TerminalUse::pinned(
+                    rt.limits.clone(),
+                    program.clone(),
+                )) as Arc<dyn crate::tools::Tool>
+            });
+        let tool = pinned_tool.as_ref().unwrap_or(&tool);
+
         // Check hard denylist first for commands
-        if tool.runs_commands() {
+        if let Some(program) = &pinned_shell {
             let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
-            let shell_kind = crate::shell::ShellKind::of(&crate::tools::terminal::shell(
-                &rt.limits.config.text("terminal.shell"),
-            ));
+            let shell_kind = crate::shell::ShellKind::of(program);
             match denylist::classify_for(cmd, shell_kind) {
                 denylist::Risk::Severe { why } | denylist::Risk::AskEvery { why } => {
                     return super::call::Finished::of(Err(Error::Denied(format!(
@@ -1412,7 +1425,8 @@ impl SubAgentManager {
                 action: crate::tools::action_of(args),
                 preview: tool.preview(args),
                 grant_key: tool.grant_key(args),
-                mutates: tool.mutates(),
+                mutates: tool.mutates_call(args),
+                external: tool.external(args),
                 runs: tool.runs_commands(),
                 risk: risk.clone(),
                 reach: reach_candidates,
@@ -1508,7 +1522,7 @@ impl SubAgentManager {
         let log_fn = |_level, _code: &str, _msg: String, _detail: Option<Value>| {};
         let call_id = format!("sa_{sa_id}_{}", self.seq.fetch_add(1, Ordering::Relaxed));
         let mut ctx = ToolCtx {
-            shell: None,
+            shell: pinned_shell.as_deref(),
             capabilities: &parent_st.capabilities,
             registry: &parent_st.registry,
             questions: &parent_st.questions,
@@ -1672,5 +1686,190 @@ mod tests {
         assert!(SUB_AGENT_SYSTEM.contains("track_tasks"));
         assert!(SUB_AGENT_SYSTEM.contains("read_only"));
         assert!(SUB_AGENT_SYSTEM.contains("read_write"));
+    }
+
+    #[test]
+    fn read_write_sub_agent_pins_shell_for_terminal_use_and_enforces_denylist() {
+        use crate::checkpoint::Checkpoints;
+        use crate::jail::Jail;
+        use crate::memory::Memory;
+        use crate::perm::{broker::Broker, Gate};
+        use crate::provider::scripted::Scripted;
+        use crate::settings::{
+            providers::{preset, ModelInfo},
+            Settings,
+        };
+        use crate::store::Db;
+
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let base =
+            std::env::temp_dir().join(format!("rune-sub-agent-terminal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let _cleanup = RemoveOnDrop(base.clone());
+        let project = base.join("project");
+        let home = base.join("home");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let db_path = home.join("rune.db");
+
+        crate::testing::posix_shell_for_tests(&home);
+
+        let mut cfg = preset("openai").unwrap().build("");
+        cfg.secret = None;
+        cfg.models = vec![ModelInfo::named("worker", false)];
+        let mut settings_val = Settings::load(&home, &db_path).unwrap();
+        settings_val.providers.list = vec![cfg.clone()];
+        let mut model_settings = ModelSettings::for_provider(&cfg);
+        model_settings.model = "worker".into();
+        let settings = Arc::new(Mutex::new(settings_val));
+
+        let config = panic::lock(&settings).config.clone();
+        let limits = Arc::new(crate::limits::Limits::over(config.clone()));
+        let db = Arc::new(Mutex::new(
+            Db::open(&db_path, std::time::Duration::from_secs(10)).unwrap(),
+        ));
+        let registry = Arc::new(crate::tools::Registry::new(
+            limits.clone(),
+            settings.clone(),
+        ));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let rt = Runtime {
+            mcp: crate::capabilities::mcp::Runtime::new().unwrap(),
+            db: Arc::clone(&db),
+            registry: Arc::clone(&registry),
+            limits,
+            provider: Arc::new(Scripted::new(Vec::new())),
+            settings,
+            events: super::super::live::Bus::new(tx),
+        };
+
+        let canon = crate::platform::canonical(&project).unwrap();
+        let canonical = canon.to_string_lossy().to_string();
+        let id = panic::lock(&db).create_session(&canonical).unwrap().id;
+        let folder = crate::project::open(&home, &canon).unwrap();
+        let (session_dir, results) = {
+            let d = panic::lock(&db);
+            (
+                d.jsonl.register(id, &canonical).unwrap(),
+                d.jsonl.tools_result_dir(id),
+            )
+        };
+        let scratch = folder.join("scratch").join(id.to_string());
+        let checkpoints = Arc::new(Checkpoints::new(
+            Arc::clone(&db),
+            folder.join("objects"),
+            &rt.limits.config,
+        ));
+        let memory = Memory::new(folder.join("memory"));
+        let jail = Jail::new(&canonical)
+            .unwrap()
+            .with_annex(memory.ensure().unwrap());
+        let gate = Arc::new(Gate::new(
+            Arc::clone(&db),
+            canonical.clone(),
+            Arc::new(Broker::new()),
+        ));
+        let capabilities = crate::capabilities::Capabilities::open(
+            &config.snapshot(),
+            &canon,
+            id,
+            session_dir.join("capabilities.json"),
+            rt.mcp.clone(),
+            Some(rt.events.clone()),
+        )
+        .unwrap();
+        let st = Arc::new(SessionState::new(super::super::NewSession {
+            registry: Arc::new(registry.fork()),
+            capabilities,
+            config,
+            id,
+            project: canonical,
+            jail,
+            checkpoints,
+            gate,
+            memory,
+            scratch,
+            results,
+            mode: Mode::Auto,
+            settings: model_settings,
+            reach: Vec::new(),
+            local_services: false,
+            db,
+        }));
+
+        let sa_id = "sa_shell_test";
+        {
+            let mut entries = panic::lock(&st.sub_agents.entries);
+            entries.push(SubAgentEntry {
+                id: sa_id.into(),
+                name: "worker".into(),
+                model: "openai:worker".into(),
+                mode: SubAgentMode::ReadWrite,
+                path: None,
+                task: "verify terminal_use shell pinning".into(),
+                status: "running".into(),
+                step: 1,
+                step_warning: None,
+                warned_step: false,
+                tok_in: 0,
+                tok_out: 0,
+                cache_in: 0,
+                cost_usd: 0.0,
+                cost_known: false,
+                files_modified: Vec::new(),
+                started_at: crate::store::now_ms(),
+                finished_at: None,
+                error: None,
+                summary: None,
+                tasks: Vec::new(),
+                history: Vec::new(),
+                steers: Vec::new(),
+                cancel: Arc::new(AtomicBool::new(false)),
+                stopped_by_parent: false,
+                pending_perm: None,
+                log_path: base.join("sa_shell_test.log"),
+                logs: Vec::new(),
+            });
+        }
+
+        let ok_out = st.sub_agents.execute_sub_agent_tool(
+            &rt,
+            &st,
+            sa_id,
+            "terminal_use",
+            &json!({
+                "action": "print marker",
+                "command": "echo sub-agent-shell-ok"
+            }),
+        );
+        assert!(
+            !ok_out.contains("terminal call has no pinned shell"),
+            "sub-agent terminal_use must receive a pinned shell: {ok_out}"
+        );
+        assert!(
+            ok_out.contains("sub-agent-shell-ok"),
+            "expected command output in sub-agent terminal_use result: {ok_out}"
+        );
+
+        let denied_out = st.sub_agents.execute_sub_agent_tool(
+            &rt,
+            &st,
+            sa_id,
+            "terminal_use",
+            &json!({
+                "action": "test denylist",
+                "command": "sudo rm -rf /"
+            }),
+        );
+        assert!(
+            denied_out.contains("Command requires parent approval"),
+            "denylist must still block severe commands: {denied_out}"
+        );
     }
 }

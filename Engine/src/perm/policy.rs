@@ -79,6 +79,8 @@ pub struct Situation<'a> {
     pub mode: Mode,
     /// The tool changes something (files, processes, the machine).
     pub mutates: bool,
+    /// The call acts on external desktop/browser applications outside the workspace jail.
+    pub external: bool,
     /// What the deny-list made of the specific arguments.
     pub risk: &'a Risk,
     /// This project already has a standing grant for this exact key.
@@ -138,6 +140,7 @@ pub fn verdict(s: &Situation<'_>) -> Verdict {
     let Situation {
         mode,
         mutates,
+        external,
         risk,
         granted,
         reaches,
@@ -177,6 +180,22 @@ pub fn verdict(s: &Situation<'_>) -> Verdict {
                 // No "always": the thing that would be remembered is not the
                 // thing that will run next time.
                 Verdict::Ask { remember: false }
+            } else if external {
+                // External desktop/browser automation (`computer_use`) is outside
+                // the workspace jail: read-only inspection runs autonomously in
+                // Auto (and respects standing grants in Ask), while interactive
+                // mutations ask once until granted (with Allow Always offered).
+                if !mutates {
+                    if matches!(mode, Mode::Auto) || granted {
+                        Verdict::Allow
+                    } else {
+                        Verdict::Ask { remember: true }
+                    }
+                } else if granted {
+                    Verdict::Allow
+                } else {
+                    Verdict::Ask { remember: true }
+                }
             } else if !mutates {
                 // Reads are already confined by the jail; asking about them would
                 // train the user to click "allow" without reading.
@@ -207,6 +226,7 @@ mod tests {
         verdict(&Situation {
             mode,
             mutates,
+            external: false,
             risk,
             granted,
             reaches: false,
@@ -221,6 +241,7 @@ mod tests {
         verdict(&Situation {
             mode,
             mutates,
+            external: false,
             risk: &Risk::Normal,
             granted: true,
             reaches: true,
@@ -235,6 +256,7 @@ mod tests {
         verdict(&Situation {
             mode,
             mutates: true,
+            external: false,
             risk: &Risk::Normal,
             granted,
             reaches: false,
@@ -256,6 +278,7 @@ mod tests {
             verdict(&Situation {
                 mode,
                 mutates: true,
+                external: false,
                 risk: &Risk::Normal,
                 granted,
                 reaches: false,
@@ -377,6 +400,7 @@ mod tests {
             verdict(&Situation {
                 mode,
                 mutates: true,
+                external: false,
                 risk,
                 granted: true,
                 reaches: false,
@@ -419,6 +443,7 @@ mod tests {
         let v = verdict(&Situation {
             mode: Mode::Ask,
             mutates: true,
+            external: false,
             risk: &ask_every(),
             granted: false,
             reaches: true,
@@ -442,5 +467,100 @@ mod tests {
         assert_eq!(Mode::parse("yolo"), None);
         assert_eq!(Mode::default(), Mode::Ask);
         assert!(Mode::Ask.confines() && Mode::Auto.confines() && !Mode::Full.confines());
+    }
+
+    #[test]
+    fn external_read_and_action_policy_across_modes() {
+        let ext = |mode, mutates, granted| {
+            verdict(&Situation {
+                mode,
+                mutates,
+                external: true,
+                risk: &Risk::Normal,
+                granted,
+                reaches: false,
+                full_access: false,
+                services: false,
+                runs: false,
+                confined: true,
+            })
+        };
+        // Read-only external calls (`computer_use` status/inspect/snapshot/tabs/screenshot):
+        // Ask prompts until granted (rememberable), Auto & Full allow autonomously.
+        assert_eq!(
+            ext(Mode::Ask, false, false),
+            Verdict::Ask { remember: true }
+        );
+        assert_eq!(ext(Mode::Ask, false, true), Verdict::Allow);
+        assert_eq!(ext(Mode::Auto, false, false), Verdict::Allow);
+        assert_eq!(ext(Mode::Auto, false, true), Verdict::Allow);
+        assert_eq!(ext(Mode::Full, false, false), Verdict::Allow);
+
+        // Mutating external calls (`click`, `launch_chrome`, `browser_navigate`, `browser_action`):
+        // Ask & Auto prompt with `remember: true` until granted, then Allow; Full allows directly.
+        assert_eq!(ext(Mode::Ask, true, false), Verdict::Ask { remember: true });
+        assert_eq!(ext(Mode::Ask, true, true), Verdict::Allow);
+        assert_eq!(
+            ext(Mode::Auto, true, false),
+            Verdict::Ask { remember: true }
+        );
+        assert_eq!(ext(Mode::Auto, true, true), Verdict::Allow);
+        assert_eq!(ext(Mode::Full, true, false), Verdict::Allow);
+    }
+
+    #[test]
+    fn external_computer_use_respects_risk_reach_and_unconfinable_always_grant() {
+        let ext_case = |mode, mutates, granted, risk: &Risk, reaches, confined| {
+            verdict(&Situation {
+                mode,
+                mutates,
+                external: true,
+                risk,
+                granted,
+                reaches,
+                full_access: false,
+                services: false,
+                runs: false,
+                confined,
+            })
+        };
+
+        // Even though desktop/browser automation cannot be held by the kernel
+        // filesystem sandbox (`confined: false`, `runs: false`), mutating actions
+        // still offer `remember: true` ("Allow always") and honor standing grants.
+        assert_eq!(
+            ext_case(Mode::Auto, true, false, &Risk::Normal, false, false),
+            Verdict::Ask { remember: true }
+        );
+        assert_eq!(
+            ext_case(Mode::Ask, true, false, &Risk::Normal, false, false),
+            Verdict::Ask { remember: true }
+        );
+        assert_eq!(
+            ext_case(Mode::Auto, true, true, &Risk::Normal, false, false),
+            Verdict::Allow
+        );
+        assert_eq!(
+            ext_case(Mode::Ask, true, true, &Risk::Normal, false, false),
+            Verdict::Allow
+        );
+        assert_eq!(
+            ext_case(Mode::Auto, false, false, &Risk::Normal, false, false),
+            Verdict::Allow
+        );
+
+        // Dangerous risks and outside-path reaches still override external auto-allow.
+        assert_eq!(
+            ext_case(Mode::Auto, false, true, &ask_every(), false, true),
+            Verdict::Ask { remember: false }
+        );
+        assert_eq!(
+            ext_case(Mode::Auto, false, true, &severe(), false, true),
+            Verdict::Ask { remember: false }
+        );
+        assert_eq!(
+            ext_case(Mode::Auto, false, true, &Risk::Normal, true, true),
+            Verdict::Ask { remember: true }
+        );
     }
 }

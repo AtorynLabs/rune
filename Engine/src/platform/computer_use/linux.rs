@@ -2,7 +2,7 @@
 //! Hyprland, Sway/wlroots) and across distributions (Debian, Ubuntu, Arch,
 //! Garuda, Fedora, Alpine).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -2961,4 +2961,172 @@ pub fn key_name_to_evdev(name: &str) -> Option<u32> {
         "super" | "super_l" | "meta" | "win" => 125,
         _ => return None,
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningBrowserProcess {
+    pub pid: u32,
+    pub executable: String,
+    pub user_data_dir: Option<PathBuf>,
+    pub profile_directory: Option<String>,
+}
+
+/// Parse a Chromium-family command line (`argv[0..]` from `/proc/<pid>/cmdline`)
+/// into a [`RunningBrowserProcess`] if it is a main browser process (not a
+/// `--type=...` helper) carrying `--user-data-dir` or `--profile-directory`.
+pub fn parse_browser_cmdline_args(pid: u32, args: &[String]) -> Option<RunningBrowserProcess> {
+    let exe = args.first()?;
+    let bin_name = Path::new(exe)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(exe)
+        .to_ascii_lowercase();
+    let is_browser = bin_name.contains("chrome")
+        || bin_name.contains("chromium")
+        || bin_name.contains("brave")
+        || bin_name.contains("msedge")
+        || bin_name.contains("microsoft-edge")
+        || bin_name == "edge"
+        || bin_name.contains("vivaldi");
+    if !is_browser {
+        return None;
+    }
+    if args.iter().skip(1).any(|a| a.starts_with("--type=")) {
+        return None;
+    }
+    let mut user_data_dir: Option<PathBuf> = None;
+    let mut profile_directory: Option<String> = None;
+    let mut i = 1usize;
+    while i < args.len() {
+        let a = &args[i];
+        if let Some(val) = a.strip_prefix("--user-data-dir=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                user_data_dir = Some(PathBuf::from(trimmed));
+            }
+        } else if a == "--user-data-dir" {
+            if let Some(val) = args.get(i + 1) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    user_data_dir = Some(PathBuf::from(trimmed));
+                }
+                i += 1;
+            }
+        } else if let Some(val) = a.strip_prefix("--profile-directory=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                profile_directory = Some(trimmed.to_string());
+            }
+        } else if a == "--profile-directory" {
+            if let Some(val) = args.get(i + 1) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    profile_directory = Some(trimmed.to_string());
+                }
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    if user_data_dir.is_none() && profile_directory.is_none() {
+        return None;
+    }
+    Some(RunningBrowserProcess {
+        pid,
+        executable: exe.clone(),
+        user_data_dir,
+        profile_directory,
+    })
+}
+
+/// Scan running Chromium-family browser processes owned by the current user on
+/// Linux (`/proc/<pid>/cmdline`), returning `--user-data-dir` and
+/// `--profile-directory` arguments so separate multi-account instances can be
+/// discovered and routed independently. Returns empty on non-Linux targets.
+pub fn scan_running_browser_processes() -> Vec<RunningBrowserProcess> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let my_uid = unsafe { libc::geteuid() };
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let proc_dir = entry.path();
+            if let Ok(meta) = std::fs::metadata(&proc_dir) {
+                if meta.uid() != my_uid {
+                    continue;
+                }
+            }
+            let Ok(raw) = std::fs::read(proc_dir.join("cmdline")) else {
+                continue;
+            };
+            if raw.is_empty() {
+                continue;
+            }
+            let args: Vec<String> = raw
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .collect();
+            if let Some(proc_info) = parse_browser_cmdline_args(pid, &args) {
+                out.push(proc_info);
+            }
+        }
+        out
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_browser_cmdline_args_extracts_user_data_dir_and_profile_dir() {
+        let args = vec![
+            "/opt/google/chrome/chrome".to_string(),
+            "--user-data-dir=/tmp/chrome-acct-a".to_string(),
+            "--profile-directory=Profile 2".to_string(),
+        ];
+        let parsed = parse_browser_cmdline_args(1234, &args).expect("main browser process");
+        assert_eq!(parsed.pid, 1234);
+        assert_eq!(
+            parsed.user_data_dir,
+            Some(PathBuf::from("/tmp/chrome-acct-a"))
+        );
+        assert_eq!(parsed.profile_directory.as_deref(), Some("Profile 2"));
+
+        let split_args = vec![
+            "brave-browser".to_string(),
+            "--user-data-dir".to_string(),
+            "/tmp/brave-b".to_string(),
+            "--profile-directory".to_string(),
+            "Work".to_string(),
+        ];
+        let parsed_split = parse_browser_cmdline_args(5678, &split_args).expect("split flags");
+        assert_eq!(
+            parsed_split.user_data_dir,
+            Some(PathBuf::from("/tmp/brave-b"))
+        );
+        assert_eq!(parsed_split.profile_directory.as_deref(), Some("Work"));
+
+        let helper = vec![
+            "/opt/google/chrome/chrome".to_string(),
+            "--type=renderer".to_string(),
+            "--user-data-dir=/tmp/chrome-acct-a".to_string(),
+        ];
+        assert!(parse_browser_cmdline_args(999, &helper).is_none());
+    }
 }

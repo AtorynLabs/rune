@@ -57,6 +57,8 @@ pub struct Ask<'a> {
     /// What an "allow always" would remember, e.g. `cargo` or `patch_file`.
     pub grant_key: String,
     pub mutates: bool,
+    /// The call acts on live external desktop/browser surfaces outside the workspace jail.
+    pub external: bool,
     /// The call is a command line rather than a named path — see
     /// [`policy::Situation::runs`].
     pub runs: bool,
@@ -222,6 +224,7 @@ impl Gate {
         Ok(Situation {
             mode,
             mutates: ask.mutates,
+            external: ask.external,
             risk: &ask.risk,
             granted,
             reaches: !ask.reach.is_empty(),
@@ -370,6 +373,7 @@ mod tests {
             preview: "preview".into(),
             grant_key: "key".into(),
             mutates,
+            external: false,
             runs: false,
             risk,
             reach: Vec::new(),
@@ -782,5 +786,66 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn external_computer_use_reads_and_actions_respect_mode_and_grants() {
+        let (g, db) = gate();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cu_read = || Ask {
+            grant_key: "computer_use:read".into(),
+            external: true,
+            ..ask("computer_use", false, Risk::Normal)
+        };
+        let cu_action = || Ask {
+            grant_key: "computer_use:action".into(),
+            external: true,
+            ..ask("computer_use", true, Risk::Normal)
+        };
+
+        // In Auto mode, read-only external runs unasked; mutating asks with remember_as.
+        let mut events = Vec::new();
+        g.authorize(Mode::Auto, cu_read(), &mut |e| events.push(e), &cancel)
+            .unwrap();
+        assert!(
+            events.is_empty(),
+            "Auto allows external reads without prompting"
+        );
+
+        answer_with(&g, Decision::AllowAlways);
+        let mut events = Vec::new();
+        g.authorize(Mode::Auto, cu_action(), &mut |e| events.push(e), &cancel)
+            .unwrap();
+        assert!(matches!(
+            &events[0],
+            Event::PermissionRequest {
+                remember_as: Some(k),
+                ..
+            } if k == "computer_use:action"
+        ));
+        assert!(db
+            .lock()
+            .unwrap()
+            .is_granted("/p", "computer_use", "computer_use:action")
+            .unwrap());
+
+        // Subsequent mutating action in Auto/Ask runs without asking once granted.
+        let mut events = Vec::new();
+        g.authorize(Mode::Ask, cu_action(), &mut |e| events.push(e), &cancel)
+            .unwrap();
+        assert!(events.is_empty());
+
+        // In Ask mode, ungranted external read asks with remember_as = computer_use:read.
+        answer_with(&g, Decision::AllowAlways);
+        let mut events = Vec::new();
+        g.authorize(Mode::Ask, cu_read(), &mut |e| events.push(e), &cancel)
+            .unwrap();
+        assert!(matches!(
+            &events[0],
+            Event::PermissionRequest {
+                remember_as: Some(k),
+                ..
+            } if k == "computer_use:read"
+        ));
     }
 }
