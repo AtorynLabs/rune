@@ -1255,17 +1255,45 @@ fn e2e_exhaustive_real_chrome_cdp_stress_suite() {
             assert!(ok_tb);
             assert_eq!(det_tb["cdp_port"], json!(port_b));
 
-            let (ok_sa, _, _, snap_a) = h.invoke(json!({
-                "operation": "browser_snapshot",
-                "chrome_profile": "e2e-acct-a"
-            }));
-            assert!(ok_sa && snap_a["title"] == json!("Page Two"));
+            let mut ok_sa = false;
+            let mut snap_a = Value::Null;
+            for _ in 0..50 {
+                let (ok, _, _, snap) = h.invoke(json!({
+                    "operation": "browser_snapshot",
+                    "chrome_profile": "e2e-acct-a"
+                }));
+                ok_sa = ok;
+                snap_a = snap;
+                if ok && snap_a["title"] == json!("Page Two") {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert!(
+                ok_sa && snap_a["title"] == json!("Page Two"),
+                "acct-a snapshot title not ready: ok={ok_sa}, title={:?}",
+                snap_a["title"]
+            );
 
-            let (ok_sb, _, _, snap_b) = h.invoke(json!({
-                "operation": "browser_snapshot",
-                "chrome_profile": "e2e-acct-b"
-            }));
-            assert!(ok_sb && snap_b["title"] == json!("Page Three"));
+            let mut ok_sb = false;
+            let mut snap_b = Value::Null;
+            for _ in 0..50 {
+                let (ok, _, _, snap) = h.invoke(json!({
+                    "operation": "browser_snapshot",
+                    "chrome_profile": "e2e-acct-b"
+                }));
+                ok_sb = ok;
+                snap_b = snap;
+                if ok && snap_b["title"] == json!("Page Three") {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert!(
+                ok_sb && snap_b["title"] == json!("Page Three"),
+                "acct-b snapshot title not ready: ok={ok_sb}, title={:?}",
+                snap_b["title"]
+            );
 
             let _ = cu::browser_close(Some(port_a));
             let _ = cu::browser_close(Some(port_b));
