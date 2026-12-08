@@ -1625,15 +1625,15 @@ pub fn wheel(app: &mut App, up: bool, multiplier: usize, d: &mut Driver) {
     }
 }
 
-pub fn click_sub_agent(app: &mut App, index: usize) {
+pub fn click_sub_agent(app: &mut App, index: usize, d: &mut Driver) {
     if app.panel != Panel::SubAgents || app.sub_agents.is_empty() {
         return;
     }
     let idx = index.min(app.sub_agents.len().saturating_sub(1));
     if app.panel_row == idx {
         if let Some(sa) = app.sub_agents.get(idx) {
-            app.sub_agent_open = Some(sa.id.clone());
-            app.panel_view.reset();
+            let sa_id = sa.id.clone();
+            app.open_sub_agent_view(sa_id, d);
         }
     } else {
         app.panel_row = idx;
@@ -1729,8 +1729,8 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
             Key::End => Some(rows.saturating_sub(1)),
             Key::Enter => {
                 if let Some(sa) = app.sub_agents.get(at) {
-                    app.sub_agent_open = Some(sa.id.clone());
-                    app.panel_view.reset();
+                    let sa_id = sa.id.clone();
+                    app.open_sub_agent_view(sa_id, d);
                 }
                 return true;
             }

@@ -126,6 +126,11 @@ pub const COMMANDS: [(&str, &str, &str); 29] = [
     ("quit", "", "leave"),
 ];
 
+/// Read-only slash commands permitted while inspecting a sub-agent's live UI.
+pub const SUB_AGENT_ALLOWED_COMMANDS: &[&str] = &[
+    "logs", "shells", "context", "panel", "verbose", "theme", "help", "back", "quit",
+];
+
 type SlashEntry = &'static (&'static str, &'static str, &'static str);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2258,10 +2263,18 @@ impl App {
         // Global shortcuts are available from any screen, including modals and prompts.
         match global {
             Some("cycle_thinking") => {
+                if self.viewing_sub_agent.is_some() {
+                    self.sub_agent_readonly_note("thinking");
+                    return;
+                }
                 self.cycle_thinking(d);
                 return;
             }
             Some("open_settings") => {
+                if self.viewing_sub_agent.is_some() {
+                    self.sub_agent_readonly_note("settings / Ctrl+G");
+                    return;
+                }
                 if self.panel == Panel::Settings {
                     settings::flush_deferred(self, d, true);
                 }
@@ -2273,6 +2286,10 @@ impl App {
                 return;
             }
             Some("toggle_drafts") => {
+                if self.viewing_sub_agent.is_some() {
+                    self.sub_agent_readonly_note("drafts");
+                    return;
+                }
                 self.toggle_drafts(d);
                 return;
             }
@@ -2349,7 +2366,11 @@ impl App {
             self.clear_status();
             return;
         }
-        if key == Key::Esc && self.working() && self.questions.is_none() && self.mcp_input.is_none()
+        if key == Key::Esc
+            && self.viewing_sub_agent.is_none()
+            && self.working()
+            && self.questions.is_none()
+            && self.mcp_input.is_none()
         {
             let now = Instant::now();
             let armed = self.stop_armed
@@ -2460,6 +2481,8 @@ impl App {
                     self.transcript_dirty = true;
                 } else if self.panel != Panel::None {
                     self.show_panel(Panel::None);
+                } else if self.viewing_sub_agent.is_some() {
+                    self.exit_sub_agent_view(true, d);
                 } else {
                     self.clear_status();
                 }
@@ -2764,7 +2787,7 @@ impl App {
             super::draw::Hit::Settings(target) => settings::click(self, target, col, d),
             super::draw::Hit::Log(index) => panels::click_log(self, index),
             super::draw::Hit::Shell(index) => panels::click_shell(self, index, d),
-            super::draw::Hit::SubAgent(index) => panels::click_sub_agent(self, index),
+            super::draw::Hit::SubAgent(index) => panels::click_sub_agent(self, index, d),
             super::draw::Hit::Rewind(index) => super::rewind::click(self, index, d),
             // A thought or tool step opens and closes where it was pressed.
             super::draw::Hit::Block(at) => self.open_block(at),
@@ -3095,6 +3118,10 @@ impl App {
     }
 
     pub fn cycle_mode(&mut self, d: &mut Driver) {
+        if self.viewing_sub_agent.is_some() {
+            self.sub_agent_readonly_note("permission mode");
+            return;
+        }
         let next = match self.mode.as_str() {
             "ask" => "auto",
             "auto" => "full",
@@ -3531,7 +3558,39 @@ impl App {
         } else {
             Some(self.project.as_str())
         };
-        let eval = palette_eval_in(&self.input, self.cursor, base);
+        let mut eval = palette_eval_in(&self.input, self.cursor, base);
+        if self.viewing_sub_agent.is_some() {
+            match &mut eval.items {
+                PaletteList::Items(list) => {
+                    list.retain(|item| {
+                        !item.is_shell && SUB_AGENT_ALLOWED_COMMANDS.contains(&item.verb)
+                    });
+                    let trimmed = self.input.trim();
+                    if let Some(after) = trimmed.strip_prefix('/') {
+                        let q = after.trim().to_ascii_lowercase();
+                        if ("back".starts_with(&q) || q.is_empty())
+                            && !list.iter().any(|i| i.verb == "back")
+                        {
+                            list.push(PaletteItem {
+                                verb: "back",
+                                args_hint: "",
+                                description: "return to orchestrator session",
+                                subcommand: None,
+                                strong: "back".starts_with(&q),
+                                custom_label: None,
+                                custom_desc: None,
+                                custom_replacement: None,
+                                is_dir: false,
+                                is_shell: false,
+                            });
+                        }
+                    }
+                }
+                PaletteList::Paths(_) => {
+                    eval.items = PaletteList::empty();
+                }
+            }
+        }
         let items = std::sync::Arc::new(eval.items);
         if let Ok(mut guard) = self.palette_cache.lock() {
             *guard = Some(PaletteCache {
@@ -3692,6 +3751,17 @@ impl App {
             self.input.trim().to_string()
         };
         if text.is_empty() && self.attached.is_empty() {
+            return;
+        }
+        // Read-only sub-agent view: chat, a manual `!` shell, attachments and
+        // any command outside the whitelist belong to the orchestrator. The gate
+        // runs before the panel is dismissed, so an input this view refuses
+        // leaves the reader exactly where they were.
+        if let Some(action) = self.sub_agent_readonly_refusal(&text) {
+            self.input.clear();
+            self.input_editor.reset();
+            self.cursor = 0;
+            self.sub_agent_readonly_note(&action);
             return;
         }
         // Whatever was being read is done being read: the answer is about to
@@ -3979,6 +4049,16 @@ impl App {
         let mut words = command.split_whitespace();
         let verb = words.next().unwrap_or("");
         let rest: Vec<&str> = words.collect();
+        if self.viewing_sub_agent.is_some() {
+            if verb == "back" {
+                self.exit_sub_agent_view(false, d);
+                return;
+            }
+            if !SUB_AGENT_ALLOWED_COMMANDS.contains(&verb) && verb != "?" {
+                self.sub_agent_readonly_note(&format!("/{verb}"));
+                return;
+            }
+        }
         match verb {
             "skills" | "skill" | "mcp" => {
                 if self.busy {
@@ -9095,5 +9175,160 @@ mod tests {
 
         d.engine.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sub_agent_readonly_view_blocks_mutations_filters_palette_routes_events_and_esc_returns() {
+        let mut d = super::super::test_driver("sub-agent-readonly");
+        let mut app = App::for_test();
+        app.session = Some(7);
+        app.sub_agents.push(runeengine::proto::SubAgentSummary {
+            id: "sa_1".into(),
+            name: "auditor".into(),
+            model: "openai:worker".into(),
+            mode: "read_only".into(),
+            path: Some("Engine/src".into()),
+            task: "Audit".into(),
+            status: "running".into(),
+            step: 1,
+            step_warning: None,
+            tok_in: 100,
+            tok_out: 20,
+            cache_in: 0,
+            cost_micros: None,
+            files_modified: Vec::new(),
+            started_at: 1000,
+            finished_at: None,
+            error: None,
+            summary: None,
+            tasks: Vec::new(),
+            pending_permission: None,
+            log_path: String::new(),
+        });
+
+        app.open_sub_agent_view("sa_1".into(), &mut d);
+        app.awaiting_view = false;
+        assert_eq!(app.viewing_sub_agent.as_deref(), Some("sa_1"));
+
+        // Palette in sub-agent view must only expose read-only whitelist + /back
+        app.input = "/".into();
+        app.cursor = 1;
+        let items = app.current_palette_items();
+        let verbs: Vec<&str> = (0..items.len())
+            .filter_map(|i| items.get(i).map(|it| it.verb))
+            .collect();
+        assert!(verbs.contains(&"logs"));
+        assert!(verbs.contains(&"shells"));
+        assert!(verbs.contains(&"context"));
+        assert!(verbs.contains(&"back"));
+        assert!(!verbs.contains(&"compact"));
+        assert!(!verbs.contains(&"session"));
+        assert!(!verbs.contains(&"sub-agent"));
+
+        // Blocked slash command shows read-only notice below input
+        app.slash("compact", &mut d);
+        assert!(
+            app.status
+                .as_deref()
+                .unwrap_or("")
+                .contains("Sub-agent view is read-only"),
+            "expected read-only notice, got {:?}",
+            app.status
+        );
+
+        // Blocked free-text chat shows read-only notice
+        app.clear_status();
+        app.input = "hello worker".into();
+        app.cursor = app.input.len();
+        app.submit(&mut d);
+        assert!(app.input.is_empty());
+        assert!(app.status.as_deref().unwrap_or("").contains("chat input"));
+
+        // Blocked shortcut (cycle_mode / cycle_thinking) shows read-only notice
+        app.clear_status();
+        app.cycle_mode(&mut d);
+        assert!(app
+            .status
+            .as_deref()
+            .unwrap_or("")
+            .contains("permission mode"));
+
+        // SubAgentEvent routes live text for sa_1, ignores sa_2 and parent text
+        app.on_event(runeengine::proto::Event::SubAgentEvent {
+            session: 7,
+            sub_agent_id: "sa_1".into(),
+            event: Box::new(runeengine::proto::Event::Text {
+                session: 7,
+                delta: "live worker text".into(),
+            }),
+        });
+        app.on_event(runeengine::proto::Event::Text {
+            session: 7,
+            delta: "parent leak".into(),
+        });
+        let joined: String = app
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(joined.contains("live worker text"));
+        assert!(!joined.contains("parent leak"));
+
+        // Parent permission request raises alert banner without breaking sub-agent view
+        app.on_event(runeengine::proto::Event::PermissionRequest {
+            session: 7,
+            req: "p1".into(),
+            tool: "terminal_use".into(),
+            action: "run".into(),
+            preview: "ls".into(),
+            remember_as: None,
+            reach: Vec::new(),
+            local_services: false,
+            full_access: false,
+            reason: None,
+        });
+        assert!(app.parent_needs_input.is_some());
+
+        // Esc exits sub-agent view and flags reopening /sub-agent list
+        app.on_key(Key::Esc, &mut d);
+        assert!(app.viewing_sub_agent.is_none());
+        assert!(app.reopen_sub_agents_after_view);
+    }
+
+    #[test]
+    fn sub_agent_readonly_refusal_leaves_the_open_panel_and_whitelisted_commands_run() {
+        let mut d = super::super::test_driver("sub-agent-readonly-panel");
+        let mut app = App::for_test();
+        app.session = Some(7);
+        app.open_sub_agent_view("sa_1".into(), &mut d);
+        app.awaiting_view = false;
+        assert_eq!(app.viewing_sub_agent.as_deref(), Some("sa_1"));
+
+        // Chat is refused with the panel the reader was using still open.
+        app.show_panel(Panel::Logs);
+        app.input = "hello worker".into();
+        app.cursor = app.input.len();
+        app.submit(&mut d);
+        assert_eq!(app.panel, Panel::Logs, "refused chat closed the panel");
+        assert!(app.input.is_empty());
+        assert!(app.status.as_deref().unwrap_or("").contains("chat input"));
+
+        // So is a command outside the whitelist, naming itself in the notice.
+        app.clear_status();
+        app.input = "/compact".into();
+        app.cursor = app.input.len();
+        app.submit(&mut d);
+        assert_eq!(app.panel, Panel::Logs, "refused command closed the panel");
+        assert!(app.status.as_deref().unwrap_or("").contains("/compact"));
+
+        // A whitelisted command still runs: `/back` leaves the view.
+        app.clear_status();
+        app.input = "/back".into();
+        app.cursor = app.input.len();
+        app.submit(&mut d);
+        assert!(app.viewing_sub_agent.is_none());
     }
 }

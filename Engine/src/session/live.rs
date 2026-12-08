@@ -97,6 +97,7 @@ fn state_kind(event: &Event) -> Option<&'static str> {
 struct Inner {
     tx: Sender<Event>,
     accounts: Mutex<HashMap<i64, Account>>,
+    sub_accounts: Mutex<HashMap<(i64, String), Account>>,
 }
 
 /// The engine's end of the event stream. Cheap to clone.
@@ -111,6 +112,7 @@ impl Bus {
             inner: Arc::new(Inner {
                 tx,
                 accounts: Mutex::new(HashMap::new()),
+                sub_accounts: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -125,11 +127,57 @@ impl Bus {
     /// stream — one critical section, so the account and the stream cannot
     /// disagree about the order.
     pub fn send(&self, event: Event) -> std::result::Result<(), Box<SendError<Event>>> {
-        let mut accounts = crate::panic::lock(&self.inner.accounts);
-        if let Some(session) = event.session() {
-            fold(&mut accounts, session, &event);
+        match &event {
+            Event::SubAgentEvent {
+                session,
+                sub_agent_id,
+                event: inner,
+            } => {
+                let mut sub_accounts = crate::panic::lock(&self.inner.sub_accounts);
+                let account = sub_accounts
+                    .entry((*session, sub_agent_id.clone()))
+                    .or_default();
+                fold_account(account, inner);
+                self.inner.tx.send(event).map_err(Box::new)
+            }
+            _ => {
+                let mut accounts = crate::panic::lock(&self.inner.accounts);
+                if let Some(session) = event.session() {
+                    fold(&mut accounts, session, &event);
+                }
+                self.inner.tx.send(event).map_err(Box::new)
+            }
         }
-        self.inner.tx.send(event).map_err(Box::new)
+    }
+
+    /// Build a view of one sub-agent and answer request `id` on the same stream
+    /// lock as [`Bus::send`] for `Event::SubAgentEvent`.
+    pub fn answer_sub_agent(
+        &self,
+        id: u64,
+        session: i64,
+        sub_agent_id: &str,
+        build: impl FnOnce(&Account) -> Result<Value>,
+    ) {
+        let sub_accounts = crate::panic::lock(&self.inner.sub_accounts);
+        let empty = Account::default();
+        let key = (session, sub_agent_id.to_string());
+        let result = build(sub_accounts.get(&key).unwrap_or(&empty));
+        let event = match result {
+            Ok(data) => Event::Ack {
+                id,
+                ok: true,
+                error: None,
+                data: Some(data),
+            },
+            Err(e) => Event::Ack {
+                id,
+                ok: false,
+                error: Some(e.to_string()),
+                data: None,
+            },
+        };
+        let _ = self.inner.tx.send(event);
     }
 
     /// Build a view of `session` and answer request `id` with it, in one
@@ -187,6 +235,10 @@ impl Bus {
 /// Fold one event into the account it belongs to.
 fn fold(accounts: &mut HashMap<i64, Account>, session: i64, event: &Event) {
     let account = accounts.entry(session).or_default();
+    fold_account(account, event);
+}
+
+fn fold_account(account: &mut Account, event: &Event) {
     let classifier = match event {
         Event::Session { classifier, .. } => Some(classifier),
         Event::Settings { settings, .. } => settings.get("classifier_status"),

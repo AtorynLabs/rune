@@ -174,6 +174,10 @@ impl Tool for SubAgentStatus {
                         "minimum": 1,
                         "maximum": 100,
                         "description": "Number of recent worker log lines to include per sub-agent (default 20, max 100)."
+                    },
+                    "include_tool_details": {
+                        "type": "boolean",
+                        "description": "When true, include full tool call metadata (id, turn, status, code, summary, timestamps). Defaults to false (compact tool name + action only)."
                     }
                 }),
                 &[],
@@ -191,7 +195,10 @@ impl Tool for SubAgentStatus {
     fn run(&self, ctx: &mut ToolCtx<'_>, args: &Value) -> Result<Outcome> {
         let target = field_opt_str(args, "target");
         let log_lines = field_opt_u64(args, "log_lines").unwrap_or(20) as usize;
-        let data = ctx.sub_agents.status(target, log_lines)?;
+        let include_tool_details = field_bool(args, "include_tool_details", false);
+        let data = ctx
+            .sub_agents
+            .status(target, log_lines, include_tool_details)?;
         let content = format_status_markdown(&data);
         let count = data["sub_agents"].as_array().map_or(0, Vec::len);
         Ok(Outcome::new(format!("{count} sub-agent(s)"), content).with_detail(data))
@@ -264,6 +271,42 @@ fn format_status_markdown(data: &Value) -> String {
                 };
                 let text = t["text"].as_str().unwrap_or("");
                 lines.push(format!("  - {mark} {text}"));
+            }
+        }
+        if let Some(shells) = a["shells"].as_array().filter(|s| !s.is_empty()) {
+            let running = a["running_shells"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "- Background shells ({running} running / {} total):",
+                shells.len()
+            ));
+            for sh in shells {
+                let tid = sh["task_id"].as_str().unwrap_or("");
+                let st = sh["status"].as_str().unwrap_or("unknown");
+                let cmd = sh["command"].as_str().unwrap_or("");
+                lines.push(format!("  - `{tid}` [{st}] `{cmd}`"));
+            }
+        }
+        if let Some(calls) = a["tool_calls"].as_array().filter(|c| !c.is_empty()) {
+            lines.push(format!("- Tool calls ({}):", calls.len()));
+            for c in calls {
+                let tname = c["name"].as_str().unwrap_or("");
+                let act = c["action"].as_str().unwrap_or("");
+                let ok_tag = match c["ok"].as_bool() {
+                    Some(true) => "ok",
+                    Some(false) => "err",
+                    None => "running",
+                };
+                if let Some(sum) = c
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    lines.push(format!("  - `{tname}` [{ok_tag}] {act} — {sum}"));
+                } else if !act.is_empty() {
+                    lines.push(format!("  - `{tname}` [{ok_tag}] {act}"));
+                } else {
+                    lines.push(format!("  - `{tname}` [{ok_tag}]"));
+                }
             }
         }
         if let Some(sum) = a["summary"].as_str().filter(|s| !s.trim().is_empty()) {

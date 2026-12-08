@@ -87,6 +87,66 @@ pub fn compact_threshold(rt: &Runtime, settings: &ModelSettings) -> usize {
     )
 }
 
+/// Compact older rows of a sub-agent's own transcript, inheriting the main
+/// session's `compact.*` policy while inheriting the sub-agent's own model
+/// (`settings`) when `compact.model` is inherit/unset or overflows.
+#[allow(clippy::too_many_arguments)]
+pub fn compact_sub_agent_rows(
+    rt: &Runtime,
+    st: &SessionState,
+    settings: &ModelSettings,
+    rows: &[Row],
+    previous: Option<&crate::store::jsonl::CompactionRecord>,
+    last_tok_in: u64,
+    force: bool,
+    compaction_id: String,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<Option<crate::store::jsonl::CompactionRecord>> {
+    if !force && (last_tok_in as usize) < compact_threshold(rt, settings) {
+        return Ok(None);
+    }
+    let owned = apply(rows.iter().collect(), previous.map(|c| c.through_id));
+    let Some(cut) = cut_point(&owned, rt.limits.keep_recent_turns())
+        .or_else(|| cut_point(&owned, 1))
+        .or_else(|| cut_point(&owned, 0))
+    else {
+        return Ok(None);
+    };
+    if previous.is_some_and(|c| cut.through_id <= c.through_id) {
+        return Ok(None);
+    }
+    let older: Vec<&Row> = owned
+        .iter()
+        .copied()
+        .filter(|r| r.id <= cut.through_id)
+        .collect();
+    if older.is_empty() {
+        return Ok(None);
+    }
+    let at = crate::store::now_ms();
+    let trace = Trace {
+        id: &compaction_id,
+        at,
+        through: cut.through_turn,
+    };
+    let prev_summary = previous.map(|c| c.summary.as_str()).unwrap_or("");
+    let summary = write_summary(rt, st, settings, prev_summary, &older, trace, cancel)?;
+    let created_turn = rows.last().map(|r| r.turn).unwrap_or(cut.through_turn);
+    let after_message_id = rows.last().map(|r| r.id).unwrap_or(cut.through_id);
+    Ok(Some(crate::store::jsonl::CompactionRecord {
+        id: compaction_id,
+        through_id: cut.through_id,
+        through_turn: cut.through_turn,
+        created_turn,
+        after_message_id,
+        summary,
+        created_at: crate::store::now_ms(),
+        context: String::new(),
+        status: std::collections::BTreeMap::new(),
+        sources: std::collections::BTreeMap::new(),
+    }))
+}
+
 /// Summarise the older part of this session if it has grown past the limit.
 ///
 /// Returns whether anything was compacted. A failed summary keeps history

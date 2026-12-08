@@ -375,6 +375,15 @@ impl Engine {
             self.answer_view(id, *session);
             return true;
         }
+        if let Command::SessionSubAgentView {
+            session,
+            sub_agent_id,
+            ..
+        } = &cmd
+        {
+            self.answer_sub_agent_view(id, *session, sub_agent_id.clone());
+            return true;
+        }
         let result = self.dispatch_local(cmd);
         Self::ack(&self.rt.events, id, result);
         true
@@ -383,6 +392,26 @@ impl Engine {
     /// Answer `session.view`: what needs the file system or a lock an emitter
     /// holds is worked out first, then the database is taken and the answer is
     /// built and sent in the one critical section of the event stream.
+    fn answer_sub_agent_view(&mut self, id: u64, session: i64, sub_agent_id: String) {
+        let s = match self.resume(session) {
+            Ok(s) => s,
+            Err(e) => {
+                Self::ack(&self.rt.events, id, Err(e));
+                return;
+            }
+        };
+        let parent_settings =
+            crate::settings::manage::describe(&self.settings, &s.state.settings(), true);
+        let rt = self.rt.clone();
+        let st = Arc::clone(&s.state);
+        self.rt
+            .events
+            .answer_sub_agent(id, session, &sub_agent_id, |account| {
+                st.sub_agents
+                    .build_view(&rt, &st, &sub_agent_id, account, parent_settings)
+            });
+    }
+
     fn answer_view(&mut self, id: u64, session: i64) {
         let s = match self.resume(session) {
             Ok(s) => s,
@@ -1268,6 +1297,41 @@ impl Engine {
                 let s = self.resume(session)?;
                 let (active, agents) = s.state.sub_agents.snapshot();
                 Ok(Some(json!({ "active": active, "agents": agents })))
+            }
+
+            Command::SessionSubAgentLogs {
+                session,
+                sub_agent_id,
+                limit,
+                ..
+            } => {
+                let s = self.resume(session)?;
+                let entries = s.state.sub_agents.read_logs(&sub_agent_id, limit)?;
+                Ok(Some(json!({ "entries": entries })))
+            }
+
+            Command::SessionSubAgentShells {
+                session,
+                sub_agent_id,
+                ..
+            } => {
+                let s = self.resume(session)?;
+                let (running, shells) = s.state.sub_agents.shells_detail(&sub_agent_id)?;
+                Ok(Some(json!({ "running": running, "shells": shells })))
+            }
+
+            Command::SessionSubAgentContext {
+                session,
+                sub_agent_id,
+                ..
+            } => {
+                let s = self.resume(session)?;
+                let ctx = s.state.sub_agents.build_context(&s.state, &sub_agent_id)?;
+                Ok(Some(ctx))
+            }
+
+            Command::SessionSubAgentView { .. } => {
+                unreachable!("answered in the stream by `handle`")
             }
 
             Command::SessionRename { session, title, .. } => {

@@ -1,25 +1,35 @@
-//! Isolated sub-agent execution, worker plan tracking, bounded logs, and
-//! parent-AI approval escalation.
+//! Isolated persistent sub-agent execution, child-session storage, real-time
+//! streaming events, worker plan & shell tracking, structured logs, auto-compact,
+//! and parent-AI approval escalation.
 
-use std::io::Write;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::background::SessionWakeNotifier;
+use super::background::{
+    BackgroundJournal, BackgroundRecord, BackgroundTaskManager, SessionWakeNotifier,
+};
+use super::live::Account;
 use super::{Runtime, SessionState};
 use crate::error::{Error, Result};
 use crate::panic;
 use crate::perm::{denylist, Mode};
-use crate::proto::{Event, SubAgentPendingPerm, SubAgentSummary, SubAgentTask};
-use crate::provider::{Chunk, Flow, Message, Request, RequestControl};
+use crate::proto::{
+    Event, LogEntry, LogLevel, StopReason, SubAgentPendingPerm, SubAgentSummary, SubAgentTask,
+};
+use crate::provider::{CallRef, Chunk, Flow, Message, Request, RequestControl};
 use crate::settings::ModelSettings;
+use crate::store::jsonl::CompactionRecord;
+use crate::store::sessions::{
+    Message as StoredMessage, Role as StoredRole, ToolCall as StoredTool,
+};
 use crate::tools::{Reader, ToolCtx, ToolDecl};
 
-const MAX_LOG_BYTES: usize = 2 * 1024 * 1024;
 const MAX_STEP_ROUNDS: u64 = 128;
 
 /// Static system prompt for every sub-agent worker.
@@ -62,7 +72,7 @@ impl SubAgentMode {
         }
     }
 
-    fn allows_tool(self, name: &str) -> bool {
+    pub fn allows_tool(self, name: &str) -> bool {
         match self {
             Self::ReadOnly => matches!(
                 name,
@@ -105,6 +115,112 @@ pub struct SpawnSpec {
     pub step_warning: Option<u64>,
 }
 
+/// Durable metadata stored in `sub_agents/{sa_id}/meta.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SubAgentMeta {
+    id: String,
+    name: String,
+    model: String,
+    mode: SubAgentMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    task: String,
+    status: String,
+    step: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    step_warning: Option<u64>,
+    #[serde(default)]
+    warned_step: bool,
+    tok_in: u64,
+    tok_out: u64,
+    cache_in: u64,
+    #[serde(default)]
+    context_used: u64,
+    cost_usd: f64,
+    cost_known: bool,
+    #[serde(default)]
+    priced_calls: u64,
+    #[serde(default)]
+    unpriced_calls: u64,
+    #[serde(default)]
+    files_modified: Vec<String>,
+    started_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    finished_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_permission: Option<SubAgentPendingPerm>,
+    #[serde(default)]
+    turn_seq: i64,
+    #[serde(default)]
+    msg_seq: i64,
+    #[serde(default)]
+    compaction_seq: u64,
+}
+
+/// Append-only record stored in `sub_agents/{sa_id}/session.jsonl`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+enum SessionRecord {
+    Message(Box<StoredMessage>),
+    Toolcall(StoredTool),
+    Compaction(CompactionRecord),
+}
+
+struct SubAgentBgJournal {
+    path: PathBuf,
+    lock: Mutex<()>,
+}
+
+impl SubAgentBgJournal {
+    fn new(path: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            path,
+            lock: Mutex::new(()),
+        })
+    }
+}
+
+impl BackgroundJournal for SubAgentBgJournal {
+    fn append(&self, record: &BackgroundRecord) {
+        let _g = panic::lock(&self.lock);
+        if let Some(parent) = self.path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(line) = serde_json::to_string(record) {
+            if let Ok(mut f) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+            {
+                let _ = writeln!(f, "{line}");
+                let _ = f.flush();
+            }
+        }
+    }
+
+    fn read(&self) -> Vec<BackgroundRecord> {
+        let _g = panic::lock(&self.lock);
+        let Ok(f) = fs::File::open(&self.path) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for line in BufReader::new(f).lines().map_while(std::result::Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(rec) = serde_json::from_str::<BackgroundRecord>(trimmed) {
+                out.push(rec);
+            }
+        }
+        out
+    }
+}
+
 struct PendingApproval {
     info: SubAgentPendingPerm,
     decision: Option<(bool, String)>,
@@ -112,6 +228,8 @@ struct PendingApproval {
 
 struct SubAgentEntry {
     id: String,
+    dir: PathBuf,
+    results_dir: PathBuf,
     name: String,
     model: String,
     mode: SubAgentMode,
@@ -124,24 +242,142 @@ struct SubAgentEntry {
     tok_in: u64,
     tok_out: u64,
     cache_in: u64,
+    context_used: u64,
     cost_usd: f64,
     cost_known: bool,
+    priced_calls: u64,
+    unpriced_calls: u64,
     files_modified: Vec<String>,
     started_at: i64,
     finished_at: Option<i64>,
     error: Option<String>,
     summary: Option<String>,
     tasks: Vec<SubAgentTask>,
-    history: Vec<Message>,
+    rows: Vec<StoredMessage>,
+    toolcalls: Vec<StoredTool>,
+    compactions: Vec<CompactionRecord>,
+    turn_seq: i64,
+    msg_seq: i64,
+    compaction_seq: u64,
     steers: Vec<String>,
     cancel: Arc<AtomicBool>,
     stopped_by_parent: bool,
     pending_perm: Option<PendingApproval>,
-    log_path: PathBuf,
-    logs: Vec<String>,
+    background: Arc<BackgroundTaskManager>,
 }
 
 impl SubAgentEntry {
+    fn meta_path(&self) -> PathBuf {
+        self.dir.join("meta.json")
+    }
+
+    fn session_jsonl_path(&self) -> PathBuf {
+        self.dir.join("session.jsonl")
+    }
+
+    fn logs_jsonl_path(&self) -> PathBuf {
+        self.dir.join("logs.jsonl")
+    }
+
+    fn tasks_path(&self) -> PathBuf {
+        self.dir.join("tasks.json")
+    }
+
+    fn meta(&self) -> SubAgentMeta {
+        SubAgentMeta {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            model: self.model.clone(),
+            mode: self.mode,
+            path: self.path.clone(),
+            task: self.task.clone(),
+            status: self.status.clone(),
+            step: self.step,
+            step_warning: self.step_warning,
+            warned_step: self.warned_step,
+            tok_in: self.tok_in,
+            tok_out: self.tok_out,
+            cache_in: self.cache_in,
+            context_used: self.context_used,
+            cost_usd: self.cost_usd,
+            cost_known: self.cost_known,
+            priced_calls: self.priced_calls,
+            unpriced_calls: self.unpriced_calls,
+            files_modified: self.files_modified.clone(),
+            started_at: self.started_at,
+            finished_at: self.finished_at,
+            error: self.error.clone(),
+            summary: self.summary.clone(),
+            pending_permission: self.pending_perm.as_ref().map(|p| p.info.clone()),
+            turn_seq: self.turn_seq,
+            msg_seq: self.msg_seq,
+            compaction_seq: self.compaction_seq,
+        }
+    }
+
+    fn save_meta(&self) {
+        let _ = write_json_atomic(&self.meta_path(), &self.meta());
+    }
+
+    fn save_tasks(&self) {
+        let _ = write_json_atomic(&self.tasks_path(), &self.tasks);
+    }
+
+    fn append_session_record(&self, rec: &SessionRecord) {
+        let _ = append_jsonl_line(&self.session_jsonl_path(), rec);
+    }
+
+    fn append_message(&mut self, mut msg: StoredMessage) -> StoredMessage {
+        self.msg_seq += 1;
+        msg.id = self.msg_seq;
+        self.rows.push(msg.clone());
+        self.append_session_record(&SessionRecord::Message(Box::new(msg.clone())));
+        self.save_meta();
+        msg
+    }
+
+    fn append_toolcall(&mut self, call: StoredTool) {
+        if let Some(existing) = self.toolcalls.iter_mut().find(|t| t.id == call.id) {
+            *existing = call.clone();
+        } else {
+            self.toolcalls.push(call.clone());
+        }
+        self.append_session_record(&SessionRecord::Toolcall(call));
+    }
+
+    fn append_compaction(&mut self, rec: CompactionRecord) {
+        self.compactions.push(rec.clone());
+        self.append_session_record(&SessionRecord::Compaction(rec));
+        self.save_meta();
+    }
+
+    fn append_log_entry(
+        &self,
+        level: LogLevel,
+        source: &str,
+        code: &str,
+        message: impl Into<String>,
+        turn: Option<i64>,
+        detail: Option<Value>,
+    ) -> LogEntry {
+        let raw_msg = message.into();
+        let entry = LogEntry {
+            at: crate::store::now_ms(),
+            level,
+            source: source.into(),
+            code: code.into(),
+            message: crate::net::redact::scrub(&raw_msg).into_owned(),
+            turn,
+            detail,
+        };
+        let _ = append_jsonl_line(&self.logs_jsonl_path(), &entry);
+        entry
+    }
+
+    fn read_logs(&self, limit: usize) -> Vec<LogEntry> {
+        read_jsonl_logs(&self.logs_jsonl_path(), limit)
+    }
+
     fn summary(&self) -> SubAgentSummary {
         SubAgentSummary {
             id: self.id.clone(),
@@ -166,30 +402,40 @@ impl SubAgentEntry {
             summary: self.summary.clone(),
             tasks: self.tasks.clone(),
             pending_permission: self.pending_perm.as_ref().map(|p| p.info.clone()),
-            log_path: self.log_path.display().to_string(),
+            log_path: self.logs_jsonl_path().display().to_string(),
         }
     }
 
-    fn append_log(&mut self, line: &str) {
-        let entry = format!("[step {}] {line}", self.step);
-        self.logs.push(entry.clone());
-        if self.logs.len() > 200 {
-            let overflow = self.logs.len() - 200;
-            self.logs.drain(..overflow);
+    fn wire_messages(&self) -> Vec<Message> {
+        let latest_compaction = self.compactions.last();
+        let kept = super::compact::apply(
+            self.rows.iter().collect(),
+            latest_compaction.map(|c| c.through_id),
+        );
+        let mut out = Vec::with_capacity(kept.len() + usize::from(latest_compaction.is_some()));
+        if let Some(cmp) = latest_compaction {
+            out.push(Message::user(format!(
+                "<compaction_summary id=\"{}\" through_turn=\"{}\">\n{}\n</compaction_summary>",
+                cmp.id, cmp.through_turn, cmp.summary
+            )));
         }
-        if let Some(parent) = self.log_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        for row in kept {
+            out.push(stored_to_wire(row));
         }
-        let existing_len = std::fs::metadata(&self.log_path).map_or(0, |m| m.len() as usize);
-        if existing_len < MAX_LOG_BYTES {
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.log_path)
-            {
-                let _ = writeln!(f, "{entry}");
-            }
-        }
+        out
+    }
+
+    fn file_changes_list(&self) -> Vec<crate::checkpoint::FileChange> {
+        self.files_modified
+            .iter()
+            .map(|p| crate::checkpoint::FileChange {
+                path: p.clone(),
+                added: 0,
+                removed: 0,
+                change: crate::checkpoint::Change::Modified,
+                last_at: Some(self.finished_at.unwrap_or(self.started_at)),
+            })
+            .collect()
     }
 }
 
@@ -201,20 +447,21 @@ pub struct SubAgentManager {
     runtime: Mutex<Option<Runtime>>,
     parent_state: Mutex<Option<Weak<SessionState>>>,
     notifier: Mutex<Option<Arc<dyn SessionWakeNotifier>>>,
-    seq: std::sync::atomic::AtomicU64,
+    seq: AtomicU64,
 }
 
 impl SubAgentManager {
     pub fn new(session: i64, log_dir: PathBuf) -> Arc<Self> {
+        let (loaded, next_seq) = load_persisted_entries(&log_dir);
         Arc::new(Self {
             session,
             log_dir,
-            entries: Mutex::new(Vec::new()),
+            entries: Mutex::new(loaded),
             perm_cv: Condvar::new(),
             runtime: Mutex::new(None),
             parent_state: Mutex::new(None),
             notifier: Mutex::new(None),
-            seq: std::sync::atomic::AtomicU64::new(1),
+            seq: AtomicU64::new(next_seq),
         })
     }
 
@@ -224,9 +471,23 @@ impl SubAgentManager {
         state: Weak<SessionState>,
         notifier: Arc<dyn SessionWakeNotifier>,
     ) {
+        let cfg = state.upgrade().map(|s| s.config_shared());
+        if let Some(cfg) = cfg {
+            let entries = panic::lock(&self.entries);
+            for e in entries.iter() {
+                e.background.set_config(cfg.clone());
+                e.background.settle_unreported();
+            }
+        }
         *panic::lock(&self.runtime) = Some(rt);
         *panic::lock(&self.parent_state) = Some(state);
         *panic::lock(&self.notifier) = Some(notifier);
+    }
+
+    fn next_seq(&self) -> u64 {
+        let n = self.seq.fetch_add(1, Ordering::SeqCst);
+        let _ = write_json_atomic(&self.log_dir.join("seq.json"), &json!({ "next": n + 1 }));
+        n
     }
 
     pub fn active_models(&self) -> Vec<String> {
@@ -250,9 +511,12 @@ impl SubAgentManager {
             for e in entries.iter_mut() {
                 e.cancel.store(true, Ordering::SeqCst);
                 e.stopped_by_parent = true;
+                e.background.stop_all();
                 if matches!(e.status.as_str(), "running" | "waiting_permission") {
                     e.status = "stopped".into();
                     e.finished_at = Some(crate::store::now_ms());
+                    e.pending_perm = None;
+                    e.save_meta();
                 }
             }
         }
@@ -279,6 +543,45 @@ impl SubAgentManager {
                 active,
                 agents,
             });
+        }
+    }
+
+    fn emit_sub(&self, rt: &Runtime, sa_id: &str, event: Event) {
+        let _ = rt.events.send(Event::SubAgentEvent {
+            session: self.session,
+            sub_agent_id: sa_id.to_string(),
+            event: Box::new(event),
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_sub_log(
+        &self,
+        rt: &Runtime,
+        sa_id: &str,
+        level: LogLevel,
+        source: &str,
+        code: &str,
+        message: impl Into<String>,
+        turn: Option<i64>,
+        detail: Option<Value>,
+    ) {
+        let entry = {
+            let entries = panic::lock(&self.entries);
+            entries
+                .iter()
+                .find(|e| e.id == sa_id)
+                .map(|e| e.append_log_entry(level, source, code, message, turn, detail))
+        };
+        if let Some(entry) = entry {
+            self.emit_sub(
+                rt,
+                sa_id,
+                Event::Log {
+                    session: Some(self.session),
+                    entry,
+                },
+            );
         }
     }
 
@@ -362,6 +665,7 @@ impl SubAgentManager {
             .and_then(Weak::upgrade)
             .ok_or_else(|| Error::invalid("parent session is no longer active"))?;
         let parent_jail = parent_st.jail();
+        let shared_cfg = parent_st.config_shared();
 
         for spec in specs {
             let name = spec.name.trim().to_string();
@@ -388,13 +692,22 @@ impl SubAgentManager {
                 }
                 None => None,
             };
-            let n = self.seq.fetch_add(1, Ordering::Relaxed);
+            let n = self.next_seq();
             let id = format!("sa_{n}");
-            let log_path = self.log_dir.join(format!("{id}.log"));
+            let dir = self.log_dir.join(&id);
+            let results_dir = dir.join("tools_result");
+            let _ = fs::create_dir_all(&results_dir);
+            let background = Arc::new(BackgroundTaskManager::new());
+            background.set_config(shared_cfg.clone());
+            background.set_journal(SubAgentBgJournal::new(dir.join("background_tasks.jsonl")));
+
             let initial_prompt =
                 build_initial_prompt(&name, mode, scope_path.as_deref(), &spec.task);
-            let entry = SubAgentEntry {
+            let now_ms = crate::store::now_ms();
+            let mut entry = SubAgentEntry {
                 id: id.clone(),
+                dir,
+                results_dir,
                 name,
                 model: canonical_model,
                 mode,
@@ -407,22 +720,41 @@ impl SubAgentManager {
                 tok_in: 0,
                 tok_out: 0,
                 cache_in: 0,
+                context_used: 0,
                 cost_usd: 0.0,
                 cost_known: false,
+                priced_calls: 0,
+                unpriced_calls: 0,
                 files_modified: Vec::new(),
-                started_at: crate::store::now_ms(),
+                started_at: now_ms,
                 finished_at: None,
                 error: None,
                 summary: None,
                 tasks: Vec::new(),
-                history: vec![Message::user(initial_prompt)],
+                rows: Vec::new(),
+                toolcalls: Vec::new(),
+                compactions: Vec::new(),
+                turn_seq: 1,
+                msg_seq: 0,
+                compaction_seq: 0,
                 steers: Vec::new(),
                 cancel: Arc::new(AtomicBool::new(false)),
                 stopped_by_parent: false,
                 pending_perm: None,
-                log_path,
-                logs: Vec::new(),
+                background,
             };
+            entry.append_message(new_stored_message(
+                1,
+                StoredRole::User,
+                initial_prompt,
+                None,
+                None,
+                None,
+                None,
+                None,
+                now_ms,
+            ));
+            entry.save_tasks();
             prepared.push((entry, ms));
         }
 
@@ -441,7 +773,7 @@ impl SubAgentManager {
                     prepared.len()
                 )));
             }
-            for (mut entry, ms) in prepared {
+            for (entry, ms) in prepared {
                 let line = format!(
                     "spawned {} (model={}, mode={}, scope={})",
                     entry.name,
@@ -449,17 +781,22 @@ impl SubAgentManager {
                     entry.mode.as_str(),
                     entry.path.as_deref().unwrap_or("<workspace>")
                 );
-                entry.append_log(&line);
+                let _ = entry.append_log_entry(
+                    LogLevel::Info,
+                    "sub_agent",
+                    "spawned",
+                    &line,
+                    Some(1),
+                    None,
+                );
                 spawned_logs.push(format!("Sub-agent {} ({}): {line}", entry.name, entry.id));
                 spawned_summaries.push(entry.summary());
                 to_launch.push((entry.id.clone(), ms));
                 entries.push(entry);
             }
         }
-        if let Some(rt) = panic::lock(&self.runtime).as_ref() {
-            for msg in spawned_logs {
-                super::log::info(rt, self.session, "sub_agent", "spawned", msg);
-            }
+        for msg in spawned_logs {
+            super::log::info(&rt, self.session, "sub_agent", "spawned", msg);
         }
         self.emit_snapshot();
 
@@ -475,6 +812,7 @@ impl SubAgentManager {
                     e.status = "error".into();
                     e.error = Some(format!("failed to start worker thread: {err}"));
                     e.finished_at = Some(crate::store::now_ms());
+                    e.save_meta();
                 }
                 drop(entries);
                 self.emit_snapshot();
@@ -484,7 +822,12 @@ impl SubAgentManager {
         Ok(spawned_summaries)
     }
 
-    pub fn status(&self, target: Option<&str>, log_lines: usize) -> Result<Value> {
+    pub fn status(
+        &self,
+        target: Option<&str>,
+        log_lines: usize,
+        include_tool_details: bool,
+    ) -> Result<Value> {
         let entries = panic::lock(&self.entries);
         let matched: Vec<&SubAgentEntry> = match target.map(str::trim).filter(|s| !s.is_empty()) {
             Some(t) => entries
@@ -503,9 +846,43 @@ impl SubAgentManager {
         let items: Vec<Value> = matched
             .into_iter()
             .map(|e| {
-                let tail_start = e.logs.len().saturating_sub(log_lines.min(100));
+                let logs = e.read_logs(log_lines.min(100));
+                let formatted_logs: Vec<String> = logs
+                    .iter()
+                    .map(|l| format!("[{:?}/{}:{}] {}", l.level, l.source, l.code, l.message))
+                    .collect();
                 let duration_s =
                     ((e.finished_at.unwrap_or(now_ms) - e.started_at).max(0) / 1000) as u64;
+                let (running_shells, shells) = e.background.snapshot();
+                let tool_calls: Vec<Value> = e
+                    .toolcalls
+                    .iter()
+                    .rev()
+                    .take(50)
+                    .rev()
+                    .map(|tc| {
+                        if include_tool_details {
+                            json!({
+                                "id": tc.id,
+                                "turn": tc.turn,
+                                "name": tc.name,
+                                "action": tc.action,
+                                "ok": tc.ok,
+                                "status": tc.status,
+                                "code": tc.code,
+                                "summary": tc.summary,
+                                "started_at": tc.started_at,
+                                "ended_at": tc.ended_at,
+                            })
+                        } else {
+                            json!({
+                                "name": tc.name,
+                                "action": tc.action,
+                                "ok": tc.ok,
+                            })
+                        }
+                    })
+                    .collect();
                 json!({
                     "id": e.id,
                     "name": e.name,
@@ -518,6 +895,7 @@ impl SubAgentManager {
                     "tok_in": e.tok_in,
                     "tok_out": e.tok_out,
                     "cache_in": e.cache_in,
+                    "context_used": e.context_used,
                     "cost_usd": e.cost_known.then_some(e.cost_usd),
                     "duration_s": duration_s,
                     "files_modified": e.files_modified,
@@ -527,15 +905,182 @@ impl SubAgentManager {
                     "summary": e.summary,
                     "tasks": e.tasks,
                     "pending_permission": e.pending_perm.as_ref().map(|p| &p.info),
-                    "log_path": e.log_path.display().to_string(),
-                    "recent_logs": &e.logs[tail_start..],
+                    "running_shells": running_shells,
+                    "shells": shells,
+                    "tool_calls": tool_calls,
+                    "compactions": e.compactions.len(),
+                    "log_path": e.logs_jsonl_path().display().to_string(),
+                    "recent_logs": formatted_logs,
                 })
             })
             .collect();
         Ok(json!({ "sub_agents": items }))
     }
 
+    pub fn read_logs(&self, sa_id: &str, limit: usize) -> Result<Vec<LogEntry>> {
+        let entries = panic::lock(&self.entries);
+        let entry = entries
+            .iter()
+            .find(|e| e.id == sa_id)
+            .ok_or_else(|| Error::NotFound(format!("sub-agent `{sa_id}`")))?;
+        Ok(entry.read_logs(limit))
+    }
+
+    pub fn shells_detail(&self, sa_id: &str) -> Result<(usize, Vec<Value>)> {
+        let bg = {
+            let entries = panic::lock(&self.entries);
+            let entry = entries
+                .iter()
+                .find(|e| e.id == sa_id)
+                .ok_or_else(|| Error::NotFound(format!("sub-agent `{sa_id}`")))?;
+            Arc::clone(&entry.background)
+        };
+        bg.settle_unreported();
+        Ok(bg.shells_detail())
+    }
+
+    pub fn build_context(&self, parent_st: &SessionState, sa_id: &str) -> Result<Value> {
+        let entries = panic::lock(&self.entries);
+        let entry = entries
+            .iter()
+            .find(|e| e.id == sa_id)
+            .ok_or_else(|| Error::NotFound(format!("sub-agent `{sa_id}`")))?;
+        let tools: Vec<ToolDecl> = parent_st
+            .registry
+            .declarations()
+            .into_iter()
+            .filter(|d| entry.mode.allows_tool(&d.name))
+            .collect();
+        let latest_cmp = entry.compactions.last();
+        let status_rows = vec![
+            json!({"name": "sub_agent", "value": format!("{} ({})", entry.name, entry.id)}),
+            json!({"name": "model", "value": entry.model}),
+            json!({"name": "mode", "value": entry.mode.as_str()}),
+            json!({"name": "scope", "value": entry.path.as_deref().unwrap_or("<workspace>")}),
+            json!({"name": "status", "value": entry.status}),
+            json!({"name": "step", "value": entry.step.to_string()}),
+        ];
+        Ok(json!({
+            "system": SUB_AGENT_SYSTEM,
+            "tools": tools,
+            "context": [],
+            "summary": latest_cmp.map(|c| c.summary.clone()),
+            "summary_context": latest_cmp.map(|c| c.context.clone()),
+            "status": status_rows,
+        }))
+    }
+
+    pub fn build_view(
+        &self,
+        rt: &Runtime,
+        parent_st: &SessionState,
+        sa_id: &str,
+        account: &Account,
+        mut parent_settings_view: Value,
+    ) -> Result<Value> {
+        let first = account.run.as_ref().map(|run| run.first_turn);
+        let earlier = |turn: i64| first.is_none_or(|f| turn < f);
+        let view_base = {
+            let entries = panic::lock(&self.entries);
+            let entry = entries
+                .iter()
+                .find(|e| e.id == sa_id)
+                .ok_or_else(|| Error::NotFound(format!("sub-agent `{sa_id}`")))?;
+
+            // Patch model/provider in settings view so header, model badge, and context
+            // capacity reflect the sub-agent's own active model.
+            if let Some((prov, mdl)) = entry.model.split_once(':') {
+                parent_settings_view["provider"] = json!(prov);
+                parent_settings_view["model"] = json!(mdl);
+                let sg = panic::lock(&rt.settings);
+                if let Some(info) = sg.providers.get(prov).and_then(|p| p.model(mdl)) {
+                    if let Some(ctx) = info.context {
+                        parent_settings_view["context"] = json!(ctx);
+                    }
+                    if let Some(max_out) = info.max_output {
+                        parent_settings_view["max_output"] = json!(max_out);
+                    }
+                }
+            }
+
+            let history: Vec<&StoredMessage> =
+                entry.rows.iter().filter(|m| earlier(m.turn)).collect();
+            let toolcalls: Vec<&StoredTool> =
+                entry.toolcalls.iter().filter(|c| earlier(c.turn)).collect();
+            let compactions: Vec<&CompactionRecord> = entry
+                .compactions
+                .iter()
+                .filter(|c| earlier(c.created_turn))
+                .collect();
+            let tasks: Vec<crate::store::tasks::Task> = entry
+                .tasks
+                .iter()
+                .enumerate()
+                .map(|(i, t)| crate::store::tasks::Task {
+                    position: i as i64,
+                    text: t.text.clone(),
+                    status: match t.status.as_str() {
+                        "doing" => crate::store::tasks::Status::Doing,
+                        "done" => crate::store::tasks::Status::Done,
+                        _ => crate::store::tasks::Status::Todo,
+                    },
+                })
+                .collect();
+            let active_seconds =
+                (entry.finished_at.unwrap_or_else(crate::store::now_ms) - entry.started_at).max(0)
+                    / 1000;
+            let project_display = entry
+                .path
+                .clone()
+                .unwrap_or_else(|| parent_st.project.clone());
+            json!({
+                "session": self.session,
+                "sub_agent_id": entry.id,
+                "sub_agent": entry.summary(),
+                "branch": "main",
+                "version": crate::VERSION,
+                "protocol": crate::proto::PROTOCOL,
+                "project": project_display,
+                "mode": entry.mode.as_str(),
+                "classifier": Value::Null,
+                "title": format!("Sub-agent · {}", entry.name),
+                "created_at": entry.started_at,
+                "active_seconds": active_seconds,
+                "settings": parent_settings_view,
+                "usage": {
+                    "used": entry.context_used,
+                    "tok_in": entry.tok_in,
+                    "tok_out": entry.tok_out,
+                    "cache_in": entry.cache_in,
+                    "spend": entry.cost_usd,
+                    "priced_calls": entry.priced_calls,
+                    "unpriced_calls": entry.unpriced_calls,
+                    "unpriced_models": if entry.unpriced_calls > 0 { vec![entry.model.clone()] } else { Vec::new() },
+                    "unpriced_model_counts": if entry.unpriced_calls > 0 {
+                        vec![json!({ "model": entry.model, "requests": entry.unpriced_calls })]
+                    } else {
+                        Vec::new()
+                    },
+                },
+                "turn_usage": [],
+                "tasks": tasks,
+                "background_tasks": entry.background.snapshot().1,
+                "sub_agents": [],
+                "file_changes": entry.file_changes_list(),
+                "composer": { "draft": "", "attachments": [], "queue": [] },
+                "history": history,
+                "toolcalls": toolcalls,
+                "compactions": compactions,
+                "live": { "first_turn": null, "events": [] },
+            })
+        };
+        let mut view = view_base;
+        super::view::overlay(&mut view, account)?;
+        Ok(view)
+    }
+
     pub fn send_steer(&self, target: &str, message: &str) -> Result<Value> {
+        let rt = panic::lock(&self.runtime).clone();
         let target_id = {
             let mut entries = panic::lock(&self.entries);
             let entry = find_entry_mut(&mut entries, target)?;
@@ -546,12 +1091,31 @@ impl SubAgentManager {
                 )));
             }
             entry.steers.push(message.to_string());
-            entry.append_log(&format!(
-                "parent steer queued: {}",
-                truncate_one_line(message, 120)
-            ));
+            let _ = entry.append_log_entry(
+                LogLevel::Info,
+                "sub_agent",
+                "steer",
+                format!("parent steer queued: {}", truncate_one_line(message, 120)),
+                Some(entry.turn_seq),
+                None,
+            );
             (entry.id.clone(), entry.name.clone(), entry.model.clone())
         };
+        if let Some(rt) = rt {
+            self.emit_sub_log(
+                &rt,
+                &target_id.0,
+                LogLevel::Info,
+                "sub_agent",
+                "steer_queued",
+                format!(
+                    "Orchestrator steer queued: {}",
+                    truncate_one_line(message, 120)
+                ),
+                None,
+                None,
+            );
+        }
         self.emit_snapshot();
         Ok(json!({
             "sent": true,
@@ -598,7 +1162,14 @@ impl SubAgentManager {
             let req_id_done = pending.info.req_id.clone();
             let sa_id_done = entry.id.clone();
             let sa_name_done = entry.name.clone();
-            entry.append_log(&format!("permission {req_id_done} ({allow}): {note}"));
+            let _ = entry.append_log_entry(
+                LogLevel::Info,
+                "permission",
+                if allow { "approved" } else { "denied" },
+                format!("permission {req_id_done} ({allow}): {note}"),
+                Some(entry.turn_seq),
+                None,
+            );
             (sa_id_done, sa_name_done, req_id_done)
         };
         self.perm_cv.notify_all();
@@ -626,12 +1197,21 @@ impl SubAgentManager {
                     let entry = find_entry_mut(&mut entries, target)?;
                     entry.cancel.store(true, Ordering::SeqCst);
                     entry.stopped_by_parent = true;
+                    entry.background.stop_all();
                     if let Some(p) = entry.pending_perm.as_mut() {
                         p.decision = Some((false, "stopped by main agent".into()));
                     }
                     entry.status = "stopped".into();
                     entry.finished_at = Some(crate::store::now_ms());
-                    entry.append_log("stopped by main agent");
+                    entry.save_meta();
+                    let _ = entry.append_log_entry(
+                        LogLevel::Warn,
+                        "sub_agent",
+                        "stopped",
+                        "stopped by main agent",
+                        Some(entry.turn_seq),
+                        None,
+                    );
                     (entry.id.clone(), entry.name.clone(), entry.model.clone())
                 };
                 self.perm_cv.notify_all();
@@ -681,18 +1261,36 @@ impl SubAgentManager {
                     entry.summary = None;
                     entry.warned_step = false;
                     entry.pending_perm = None;
+                    entry.turn_seq += 1;
+                    let turn = entry.turn_seq;
                     let follow_up = prompt
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .unwrap_or("Continue your assigned task from where you left off.");
-                    entry.history.push(Message::user(format!(
-                        "<sub_agent_steer>\n{follow_up}\n</sub_agent_steer>"
-                    )));
-                    entry.append_log(&format!(
-                        "continued on model {} with follow-up: {}",
-                        entry.model,
-                        truncate_one_line(follow_up, 100)
+                    let now_ms = crate::store::now_ms();
+                    entry.append_message(new_stored_message(
+                        turn,
+                        StoredRole::User,
+                        format!("<sub_agent_steer>\n{follow_up}\n</sub_agent_steer>"),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        now_ms,
                     ));
+                    let _ = entry.append_log_entry(
+                        LogLevel::Info,
+                        "sub_agent",
+                        "continued",
+                        format!(
+                            "continued on model {} with follow-up: {}",
+                            entry.model,
+                            truncate_one_line(follow_up, 100)
+                        ),
+                        Some(turn),
+                        None,
+                    );
                     (entry.id.clone(), ms, entry.summary())
                 };
                 self.emit_snapshot();
@@ -707,6 +1305,7 @@ impl SubAgentManager {
                         e.status = "error".into();
                         e.error = Some(format!("failed to restart worker thread: {err}"));
                         e.finished_at = Some(crate::store::now_ms());
+                        e.save_meta();
                     }
                     drop(entries);
                     self.emit_snapshot();
@@ -722,6 +1321,131 @@ impl SubAgentManager {
         }
     }
 
+    fn maybe_compact_sub_agent(
+        &self,
+        rt: &Runtime,
+        parent_st: &Arc<SessionState>,
+        sa_id: &str,
+        settings: &ModelSettings,
+        cancel: &Arc<AtomicBool>,
+        force: bool,
+    ) -> Result<bool> {
+        let (rows, prev_cmp, last_tok_in, cmp_id, turn, name) = {
+            let mut entries = panic::lock(&self.entries);
+            let Some(entry) = entries.iter_mut().find(|e| e.id == sa_id) else {
+                return Ok(false);
+            };
+            let threshold = super::compact::compact_threshold(rt, settings);
+            if !force && (entry.context_used as usize) < threshold {
+                return Ok(false);
+            }
+            entry.compaction_seq += 1;
+            let cmp_id = format!("cmp_{}", entry.compaction_seq);
+            (
+                entry.rows.clone(),
+                entry.compactions.last().cloned(),
+                entry.context_used,
+                cmp_id,
+                entry.turn_seq,
+                entry.name.clone(),
+            )
+        };
+        let at = crate::store::now_ms();
+        self.emit_sub(
+            rt,
+            sa_id,
+            Event::Compacting {
+                session: self.session,
+                id: cmp_id.clone(),
+                active: true,
+                at,
+                batch: 0,
+                remaining: 0,
+            },
+        );
+        let res = super::compact::compact_sub_agent_rows(
+            rt,
+            parent_st,
+            settings,
+            &rows,
+            prev_cmp.as_ref(),
+            last_tok_in,
+            force,
+            cmp_id.clone(),
+            cancel,
+        );
+        self.emit_sub(
+            rt,
+            sa_id,
+            Event::Compacting {
+                session: self.session,
+                id: cmp_id.clone(),
+                active: false,
+                at: crate::store::now_ms(),
+                batch: 0,
+                remaining: 0,
+            },
+        );
+        match res {
+            Ok(Some(rec)) => {
+                let kept_turns = rt.limits.keep_recent_turns();
+                {
+                    let mut entries = panic::lock(&self.entries);
+                    if let Some(entry) = entries.iter_mut().find(|e| e.id == sa_id) {
+                        entry.append_compaction(rec.clone());
+                    }
+                }
+                self.emit_sub(
+                    rt,
+                    sa_id,
+                    Event::Compacted {
+                        session: self.session,
+                        id: rec.id.clone(),
+                        through_turn: rec.through_turn,
+                        kept_turns,
+                        summary: rec.summary.clone(),
+                    },
+                );
+                let msg = format!(
+                    "Compacted sub-agent history ({}) through turn {}.",
+                    rec.id, rec.through_turn
+                );
+                self.emit_sub_log(
+                    rt,
+                    sa_id,
+                    LogLevel::Info,
+                    "compact",
+                    "compacted",
+                    msg.clone(),
+                    Some(turn),
+                    None,
+                );
+                super::log::info(
+                    rt,
+                    parent_st.id,
+                    "sub_agent",
+                    "compacted",
+                    format!("Sub-agent {name} ({sa_id}): {msg}"),
+                );
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(err) => {
+                self.emit_sub_log(
+                    rt,
+                    sa_id,
+                    LogLevel::Warn,
+                    "compact",
+                    "compact_failed",
+                    format!("Sub-agent auto-compact failed: {err}"),
+                    Some(turn),
+                    None,
+                );
+                Err(err)
+            }
+        }
+    }
+
     fn worker_loop(self: Arc<Self>, sa_id: &str, settings: ModelSettings) {
         let rt = match panic::lock(&self.runtime).clone() {
             Some(rt) => rt,
@@ -731,7 +1455,15 @@ impl SubAgentManager {
                     entry.status = "error".into();
                     entry.error = Some("sub-agent runtime was not bound".into());
                     entry.finished_at = Some(crate::store::now_ms());
-                    entry.append_log("error: sub-agent runtime was not bound");
+                    entry.save_meta();
+                    let _ = entry.append_log_entry(
+                        LogLevel::Error,
+                        "sub_agent",
+                        "unbound_runtime",
+                        "error: sub-agent runtime was not bound",
+                        Some(entry.turn_seq),
+                        None,
+                    );
                 }
                 return;
             }
@@ -747,7 +1479,15 @@ impl SubAgentManager {
                     entry.status = "error".into();
                     entry.error = Some("parent session ended before worker started".into());
                     entry.finished_at = Some(crate::store::now_ms());
-                    entry.append_log("error: parent session ended before worker started");
+                    entry.save_meta();
+                    let _ = entry.append_log_entry(
+                        LogLevel::Error,
+                        "sub_agent",
+                        "parent_ended",
+                        "error: parent session ended before worker started",
+                        Some(entry.turn_seq),
+                        None,
+                    );
                 }
                 drop(entries);
                 self.emit_snapshot();
@@ -755,12 +1495,35 @@ impl SubAgentManager {
             }
         };
 
+        // Emit TurnStart for the current turn so live UI shows the active turn cleanly.
+        {
+            let entries = panic::lock(&self.entries);
+            if let Some(entry) = entries.iter().find(|e| e.id == sa_id) {
+                let opening_text = entry.rows.last().map(|m| m.content.clone());
+                let turn = entry.turn_seq;
+                drop(entries);
+                self.emit_sub(
+                    &rt,
+                    sa_id,
+                    Event::TurnStart {
+                        session: self.session,
+                        turn,
+                        text: opening_text,
+                        notification: false,
+                        media: Vec::new(),
+                        at: crate::store::now_ms(),
+                    },
+                );
+            }
+        }
+
         let mut finish_reason: Option<String> = None;
         let mut final_summary: Option<String> = None;
         let mut empty_retries = 0u8;
+        let mut overflow_compacted = false;
 
         for _ in 0..MAX_STEP_ROUNDS {
-            let (cancelled, mode, name, model_name, step_warning, mut messages, steers) = {
+            let (cancelled, mode, name, model_name, step_warning, turn) = {
                 let mut entries = panic::lock(&self.entries);
                 let Some(entry) = entries.iter_mut().find(|e| e.id == sa_id) else {
                     return;
@@ -769,30 +1532,78 @@ impl SubAgentManager {
                 {
                     entry.status = "stopped".into();
                     entry.finished_at = Some(crate::store::now_ms());
-                    entry.append_log("cancelled");
+                    entry.save_meta();
+                    let _ = entry.append_log_entry(
+                        LogLevel::Warn,
+                        "sub_agent",
+                        "cancelled",
+                        "cancelled",
+                        Some(entry.turn_seq),
+                        None,
+                    );
                     finish_reason = Some("stopped".into());
                     break;
                 }
                 entry.step += 1;
                 let steers = std::mem::take(&mut entry.steers);
                 if !steers.is_empty() {
+                    entry.turn_seq += 1;
+                    let t = entry.turn_seq;
                     let combined = steers.join("\n");
-                    entry.history.push(Message::user(format!(
-                        "<sub_agent_steer>\n{combined}\n</sub_agent_steer>"
-                    )));
+                    let steer_text = format!("<sub_agent_steer>\n{combined}\n</sub_agent_steer>");
+                    entry.append_message(new_stored_message(
+                        t,
+                        StoredRole::User,
+                        steer_text.clone(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        crate::store::now_ms(),
+                    ));
+                    drop(entries);
+                    self.emit_sub(
+                        &rt,
+                        sa_id,
+                        Event::TurnStart {
+                            session: self.session,
+                            turn: t,
+                            text: Some(steer_text),
+                            notification: false,
+                            media: Vec::new(),
+                            at: crate::store::now_ms(),
+                        },
+                    );
+                    let entries = panic::lock(&self.entries);
+                    let Some(entry) = entries.iter().find(|e| e.id == sa_id) else {
+                        return;
+                    };
+                    (
+                        Arc::clone(&entry.cancel),
+                        entry.mode,
+                        entry.name.clone(),
+                        entry.model.clone(),
+                        entry.step_warning,
+                        entry.turn_seq,
+                    )
+                } else {
+                    entry.save_meta();
+                    (
+                        Arc::clone(&entry.cancel),
+                        entry.mode,
+                        entry.name.clone(),
+                        entry.model.clone(),
+                        entry.step_warning,
+                        entry.turn_seq,
+                    )
                 }
-                (
-                    Arc::clone(&entry.cancel),
-                    entry.mode,
-                    entry.name.clone(),
-                    entry.model.clone(),
-                    entry.step_warning,
-                    entry.history.clone(),
-                    steers,
-                )
             };
-            let _ = steers;
             self.emit_snapshot();
+
+            // Proactive auto-compact when context_used reaches threshold.
+            let _ =
+                self.maybe_compact_sub_agent(&rt, &parent_st, sa_id, &settings, &cancelled, false);
 
             if let Some(threshold) = step_warning {
                 let should_warn = {
@@ -800,10 +1611,7 @@ impl SubAgentManager {
                     if let Some(entry) = entries.iter_mut().find(|e| e.id == sa_id) {
                         if entry.step >= threshold && !entry.warned_step {
                             entry.warned_step = true;
-                            entry.append_log(&format!(
-                                "reached step {} (step_warning={threshold})",
-                                entry.step
-                            ));
+                            entry.save_meta();
                             true
                         } else {
                             false
@@ -813,8 +1621,18 @@ impl SubAgentManager {
                     }
                 };
                 if should_warn {
+                    self.emit_sub_log(
+                        &rt,
+                        sa_id,
+                        LogLevel::Warn,
+                        "sub_agent",
+                        "step_warning",
+                        format!("reached step_warning ({threshold})"),
+                        Some(turn),
+                        None,
+                    );
                     self.emit_snapshot();
-                    let log_path = self.log_dir.join(format!("{sa_id}.log"));
+                    let log_path = self.log_dir.join(sa_id).join("logs.jsonl");
                     super::log::warn(
                         &rt,
                         parent_st.id,
@@ -831,6 +1649,14 @@ impl SubAgentManager {
                 }
             }
 
+            let messages = {
+                let entries = panic::lock(&self.entries);
+                let Some(entry) = entries.iter().find(|e| e.id == sa_id) else {
+                    return;
+                };
+                entry.wire_messages()
+            };
+
             let tools: Vec<ToolDecl> = parent_st
                 .registry
                 .declarations()
@@ -840,7 +1666,7 @@ impl SubAgentManager {
 
             let request = Request {
                 system: SUB_AGENT_SYSTEM.to_string(),
-                messages: std::mem::take(&mut messages),
+                messages,
                 tools,
                 settings: settings.clone(),
                 control: RequestControl {
@@ -877,12 +1703,28 @@ impl SubAgentManager {
                         bytes = bytes.saturating_add(s.len());
                         if bytes <= max_stream {
                             text_out.push_str(&s);
+                            self.emit_sub(
+                                &rt,
+                                sa_id,
+                                Event::Text {
+                                    session: self.session,
+                                    delta: s,
+                                },
+                            );
                         }
                     }
                     Chunk::Thinking(s) => {
                         bytes = bytes.saturating_add(s.len());
                         if bytes <= max_stream {
                             thinking_out.push_str(&s);
+                            self.emit_sub(
+                                &rt,
+                                sa_id,
+                                Event::Thinking {
+                                    session: self.session,
+                                    delta: s,
+                                },
+                            );
                         }
                     }
                     Chunk::ToolCall { id, name, args } => {
@@ -903,44 +1745,62 @@ impl SubAgentManager {
                         completion = Some(end);
                     }
                     Chunk::Retrying {
-                        total,
+                        attempt,
                         of,
+                        wait_ms,
+                        rotated,
+                        per_key,
+                        key,
                         keys,
+                        label,
+                        total,
                         reason,
                         error,
                         raw_error,
-                        ..
                     } => {
+                        self.emit_sub(
+                            &rt,
+                            sa_id,
+                            Event::Retrying {
+                                session: self.session,
+                                attempt,
+                                of,
+                                wait_ms,
+                                rotated,
+                                reason: reason.clone(),
+                                per_key,
+                                key,
+                                keys,
+                                label,
+                                total,
+                            },
+                        );
                         if logged_retry != Some(total) {
                             logged_retry = Some(total);
-                            {
-                                let mut entries = panic::lock(&self.entries);
-                                if let Some(entry) = entries.iter_mut().find(|e| e.id == sa_id) {
-                                    entry.append_log(&format!(
-                                        "retrying ({total}/{of}): {reason} — {}",
-                                        truncate_one_line(&error, 140)
-                                    ));
-                                }
-                            }
                             let raw_body = raw_error
                                 .as_deref()
                                 .filter(|s| !s.trim().is_empty())
                                 .unwrap_or(error.as_str());
+                            self.emit_sub_log(
+                                &rt,
+                                sa_id,
+                                LogLevel::Warn,
+                                "retry",
+                                "retrying",
+                                format!("retry {total}/{of}: {reason} — {error}"),
+                                Some(turn),
+                                Some(json!({ "reason": reason, "raw": raw_body })),
+                            );
                             super::log::record(
                                 &rt,
                                 parent_st.id,
-                                crate::proto::LogLevel::Warn,
+                                LogLevel::Warn,
                                 "sub_agent",
                                 "retrying",
                                 format!("Sub-agent {name} ({sa_id}) retry {total}/{of}: {error}"),
                                 Some(json!({ "reason": reason, "raw": raw_body })),
                             );
                         }
-                        // Sub-agents run silently in the background; abort early on
-                        // repeated non-transient rejections (402 quota/credit, 401/403
-                        // auth, 400/404 invalid model/endpoint) once all keys in the
-                        // ring have been tried so the parent agent can switch models
-                        // immediately instead of hanging for retry.max_attempts.
                         let hard_rejection = reason.contains("HTTP 402")
                             || reason.contains("HTTP 401")
                             || reason.contains("HTTP 403")
@@ -973,6 +1833,13 @@ impl SubAgentManager {
                         continuation = None;
                         completion = None;
                         bytes = 0;
+                        self.emit_sub(
+                            &rt,
+                            sa_id,
+                            Event::StreamReset {
+                                session: self.session,
+                            },
+                        );
                     }
                     _ => {}
                 }
@@ -988,19 +1855,142 @@ impl SubAgentManager {
                     cache_in,
                     &details,
                 );
-                let mut entries = panic::lock(&self.entries);
-                if let Some(entry) = entries.iter_mut().find(|e| e.id == sa_id) {
-                    entry.tok_in += tok_in;
-                    entry.tok_out += tok_out;
-                    entry.cache_in += cache_in;
-                    if let Some(c) = step_cost {
-                        entry.cost_usd += c;
-                        entry.cost_known = true;
+                // Persist usage into parent's SQLite `token_usage` with role="sub_agent"
+                // so Orchestrator sidepanel reflects combined total tokens & spend across restarts.
+                let parent_turn = {
+                    let db = panic::lock(&rt.db);
+                    let pt = db.max_turn(parent_st.id).unwrap_or(1).max(1);
+                    let _ = db.record_usage_role(
+                        parent_st.id,
+                        pt,
+                        tok_in,
+                        tok_out,
+                        cache_in,
+                        step_cost,
+                        &settings.provider,
+                        &settings.model,
+                        "sub_agent",
+                        &details,
+                    );
+                    pt
+                };
+                let _ = parent_turn;
+                let _ = rt.events.send(Event::AuxiliaryUsage {
+                    session: parent_st.id,
+                    role: "sub_agent".into(),
+                    input: tok_in,
+                    output: tok_out,
+                    cached: cache_in,
+                    cost: step_cost,
+                });
+                super::spend::publish(&rt, parent_st.id);
+
+                let (sub_spend, sub_priced, sub_unpriced, sub_model) = {
+                    let mut entries = panic::lock(&self.entries);
+                    if let Some(entry) = entries.iter_mut().find(|e| e.id == sa_id) {
+                        entry.tok_in += tok_in;
+                        entry.tok_out += tok_out;
+                        entry.cache_in += cache_in;
+                        if details.input_known || (details.native.is_null() && tok_in > 0) {
+                            entry.context_used = tok_in;
+                        }
+                        if let Some(c) = step_cost {
+                            entry.cost_usd += c;
+                            entry.cost_known = true;
+                            entry.priced_calls += 1;
+                        } else {
+                            entry.unpriced_calls += 1;
+                        }
+                        entry.save_meta();
+                        (
+                            entry.cost_usd,
+                            entry.priced_calls,
+                            entry.unpriced_calls,
+                            entry.model.clone(),
+                        )
+                    } else {
+                        (0.0, 0, 0, model_name.clone())
                     }
-                }
+                };
+                self.emit_sub(
+                    &rt,
+                    sa_id,
+                    Event::Usage {
+                        session: self.session,
+                        input: tok_in,
+                        output: tok_out,
+                        cached: cache_in,
+                        cost: step_cost,
+                        details: Box::new(details.clone()),
+                    },
+                );
+                self.emit_sub(
+                    &rt,
+                    sa_id,
+                    Event::Spend {
+                        session: self.session,
+                        spend: sub_spend,
+                        priced: sub_priced,
+                        unpriced: sub_unpriced,
+                        unpriced_models: if sub_unpriced > 0 {
+                            vec![sub_model.clone()]
+                        } else {
+                            Vec::new()
+                        },
+                        unpriced_model_counts: if sub_unpriced > 0 {
+                            vec![(sub_model.clone(), sub_unpriced)]
+                        } else {
+                            Vec::new()
+                        },
+                    },
+                );
+                let usage_detail = (!details.native.is_null()).then(|| {
+                    let raw = serde_json::to_string_pretty(&details.native)
+                        .unwrap_or_else(|_| details.native.to_string());
+                    json!({ "raw": crate::net::redact::scrub(&raw) })
+                });
+                let cost_text = step_cost.map(|c| format!(", ${c:.4}")).unwrap_or_default();
+                let cached_text = if cache_in > 0 {
+                    format!(
+                        " ({} from cache)",
+                        crate::media::human_num(cache_in as usize)
+                    )
+                } else {
+                    String::new()
+                };
+                self.emit_sub_log(
+                    &rt,
+                    sa_id,
+                    LogLevel::Info,
+                    "usage",
+                    "sub_agent",
+                    format!(
+                        "sub_agent request on {}: {} tokens in{cached_text}, {} out{cost_text}.",
+                        settings.model,
+                        crate::media::human_num(tok_in as usize),
+                        crate::media::human_num(tok_out as usize),
+                    ),
+                    Some(turn),
+                    usage_detail,
+                );
             }
 
             if let Err(err) = stream_res {
+                // On context overflow, automatically compact sub-agent history once and retry!
+                if matches!(err, Error::ContextOverflow(_))
+                    && !overflow_compacted
+                    && hard_retry_abort.is_none()
+                {
+                    overflow_compacted = true;
+                    if matches!(
+                        self.maybe_compact_sub_agent(
+                            &rt, &parent_st, sa_id, &settings, &cancelled, true
+                        ),
+                        Ok(true)
+                    ) {
+                        continue;
+                    }
+                }
                 let (is_hard_abort, err_str, raw_payload, err_code) =
                     if let Some((msg, raw)) = hard_retry_abort.take() {
                         (true, msg, raw, "provider_rejected")
@@ -1008,6 +1998,7 @@ impl SubAgentManager {
                         (false, err.to_string(), err.raw_log_payload(), err.code())
                     };
                 let mut entries = panic::lock(&self.entries);
+                let mut final_status = String::new();
                 if let Some(entry) = entries.iter_mut().find(|e| e.id == sa_id) {
                     if !is_hard_abort
                         && (matches!(err, Error::Cancelled) || entry.cancel.load(Ordering::Relaxed))
@@ -1019,15 +2010,51 @@ impl SubAgentManager {
                         entry.error = Some(err_str.clone());
                         finish_reason = Some(format!("error: {err_str}"));
                     }
+                    final_status = entry.status.clone();
                     entry.finished_at = Some(crate::store::now_ms());
-                    entry.append_log(&format!("ended ({}): {err_str}", entry.status));
+                    entry.save_meta();
                 }
                 drop(entries);
+                self.emit_sub_log(
+                    &rt,
+                    sa_id,
+                    if final_status == "stopped" {
+                        LogLevel::Warn
+                    } else {
+                        LogLevel::Error
+                    },
+                    "sub_agent",
+                    err_code,
+                    format!("ended ({final_status}): {err_str}"),
+                    Some(turn),
+                    (!raw_payload.trim().is_empty()).then(|| json!({ "raw": raw_payload })),
+                );
+                if final_status == "error" {
+                    self.emit_sub(
+                        &rt,
+                        sa_id,
+                        Event::Error {
+                            session: Some(self.session),
+                            code: err_code.into(),
+                            message: err_str.clone(),
+                        },
+                    );
+                } else {
+                    self.emit_sub(
+                        &rt,
+                        sa_id,
+                        Event::Done {
+                            session: self.session,
+                            turn,
+                            stop: StopReason::Cancelled,
+                        },
+                    );
+                }
                 if is_hard_abort || !matches!(err, Error::Cancelled) {
                     super::log::record(
                         &rt,
                         parent_st.id,
-                        crate::proto::LogLevel::Error,
+                        LogLevel::Error,
                         "sub_agent",
                         err_code,
                         format!("Sub-agent {name} ({sa_id}) failed: {err_str}"),
@@ -1036,6 +2063,8 @@ impl SubAgentManager {
                 }
                 break;
             }
+
+            overflow_compacted = false;
 
             if tool_calls.is_empty() {
                 if text_out.trim().is_empty() {
@@ -1053,14 +2082,29 @@ impl SubAgentManager {
                         {
                             let mut entries = panic::lock(&self.entries);
                             if let Some(entry) = entries.iter_mut().find(|e| e.id == sa_id) {
-                                entry.append_log(&format!(
-                                    "model returned empty output without tool calls{thought_note}{finish_note}; nudging worker to act or summarize"
-                                ));
-                                entry.history.push(Message::user(
-                                    "Your previous response produced no tool calls and no visible answer. Execute the needed tools or return your structured final report now.",
+                                entry.append_message(new_stored_message(
+                                    turn,
+                                    StoredRole::User,
+                                    "Your previous response produced no tool calls and no visible answer. Execute the needed tools or return your structured final report now.".into(),
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    crate::store::now_ms(),
                                 ));
                             }
                         }
+                        self.emit_sub_log(
+                            &rt,
+                            sa_id,
+                            LogLevel::Warn,
+                            "sub_agent",
+                            "empty_output",
+                            format!("model returned empty output without tool calls{thought_note}{finish_note}; nudging worker to act or summarize"),
+                            Some(turn),
+                            None,
+                        );
                         self.emit_snapshot();
                         continue;
                     }
@@ -1072,13 +2116,32 @@ impl SubAgentManager {
                         entry.status = "error".into();
                         entry.error = Some(err_msg.clone());
                         entry.finished_at = Some(crate::store::now_ms());
-                        entry.append_log(&format!("error: {err_msg}"));
+                        entry.save_meta();
                     }
                     drop(entries);
+                    self.emit_sub_log(
+                        &rt,
+                        sa_id,
+                        LogLevel::Error,
+                        "sub_agent",
+                        "empty_response",
+                        format!("error: {err_msg}"),
+                        Some(turn),
+                        Some(json!({ "raw": err_msg })),
+                    );
+                    self.emit_sub(
+                        &rt,
+                        sa_id,
+                        Event::Error {
+                            session: Some(self.session),
+                            code: "empty_response".into(),
+                            message: err_msg.clone(),
+                        },
+                    );
                     super::log::record(
                         &rt,
                         parent_st.id,
-                        crate::proto::LogLevel::Error,
+                        LogLevel::Error,
                         "sub_agent",
                         "empty_response",
                         format!("Sub-agent {name} ({sa_id}) failed: {err_msg}"),
@@ -1090,15 +2153,43 @@ impl SubAgentManager {
                 let summary_text = text_out.clone();
                 let mut entries = panic::lock(&self.entries);
                 if let Some(entry) = entries.iter_mut().find(|e| e.id == sa_id) {
-                    let mut msg = Message::assistant(summary_text.clone());
-                    msg.reasoning = (!thinking_out.trim().is_empty()).then_some(thinking_out);
-                    msg.continuation = continuation;
-                    entry.history.push(msg);
+                    let reasoning = (!thinking_out.trim().is_empty()).then_some(thinking_out);
+                    entry.append_message(new_stored_message(
+                        turn,
+                        StoredRole::Assistant,
+                        summary_text.clone(),
+                        None,
+                        None,
+                        None,
+                        reasoning,
+                        continuation,
+                        crate::store::now_ms(),
+                    ));
                     entry.status = "done".into();
                     entry.finished_at = Some(crate::store::now_ms());
                     entry.summary = Some(summary_text.clone());
-                    entry.append_log("completed task");
+                    entry.save_meta();
                 }
+                drop(entries);
+                self.emit_sub_log(
+                    &rt,
+                    sa_id,
+                    LogLevel::Info,
+                    "sub_agent",
+                    "done",
+                    "completed task",
+                    Some(turn),
+                    None,
+                );
+                self.emit_sub(
+                    &rt,
+                    sa_id,
+                    Event::Done {
+                        session: self.session,
+                        turn,
+                        stop: StopReason::End,
+                    },
+                );
                 final_summary = Some(summary_text);
                 finish_reason = Some("done".into());
                 break;
@@ -1106,24 +2197,33 @@ impl SubAgentManager {
 
             empty_retries = 0;
 
-            // Record assistant tool-call message with full reasoning + native
-            // continuation so providers that require signed thinking / thought
-            // signatures accept multi-step tool rounds cleanly.
-            let call_refs: Vec<crate::provider::CallRef> = tool_calls
-                .iter()
-                .map(|(cid, cname, cargs)| crate::provider::CallRef {
-                    id: cid.clone(),
-                    name: cname.clone(),
-                    args: cargs.to_string(),
-                })
-                .collect();
+            let call_refs_val = Value::Array(
+                tool_calls
+                    .iter()
+                    .map(|(cid, cname, cargs)| {
+                        json!({
+                            "id": cid,
+                            "name": cname,
+                            "args": cargs.to_string(),
+                        })
+                    })
+                    .collect(),
+            );
             {
                 let mut entries = panic::lock(&self.entries);
                 if let Some(entry) = entries.iter_mut().find(|e| e.id == sa_id) {
-                    let mut msg = Message::assistant(text_out).with_calls(call_refs);
-                    msg.reasoning = (!thinking_out.trim().is_empty()).then_some(thinking_out);
-                    msg.continuation = continuation;
-                    entry.history.push(msg);
+                    let reasoning = (!thinking_out.trim().is_empty()).then_some(thinking_out);
+                    entry.append_message(new_stored_message(
+                        turn,
+                        StoredRole::Assistant,
+                        text_out,
+                        None,
+                        None,
+                        Some(call_refs_val),
+                        reasoning,
+                        continuation,
+                        crate::store::now_ms(),
+                    ));
                 }
             }
 
@@ -1131,20 +2231,85 @@ impl SubAgentManager {
                 if cancelled.load(Ordering::Relaxed) || parent_st.cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                let result_text = if let Some(reason) = invalid_calls.remove(&cid) {
-                    let mut entries = panic::lock(&self.entries);
-                    if let Some(entry) = entries.iter_mut().find(|e| e.id == sa_id) {
-                        entry.append_log(&format!("invalid tool call {cname}: {reason}"));
-                    }
-                    super::call::Finished::of(Err(Error::invalid(reason))).content
-                } else {
-                    self.execute_sub_agent_tool(&rt, &parent_st, sa_id, &cname, &cargs)
-                };
+                let action = crate::tools::action_of(&cargs).to_string();
+                let started_at = crate::store::now_ms();
+                self.emit_sub(
+                    &rt,
+                    sa_id,
+                    Event::ToolCall {
+                        session: self.session,
+                        id: cid.clone(),
+                        name: cname.clone(),
+                        action: action.clone(),
+                        args: cargs.clone(),
+                        at: started_at,
+                    },
+                );
+                let (result_text, ok, summary_str, detail, err_code) =
+                    if let Some(reason) = invalid_calls.remove(&cid) {
+                        self.emit_sub_log(
+                            &rt,
+                            sa_id,
+                            LogLevel::Warn,
+                            "tool",
+                            "invalid_tool_call",
+                            format!("invalid tool call {cname}: {reason}"),
+                            Some(turn),
+                            None,
+                        );
+                        let fin = super::call::Finished::of(Err(Error::invalid(reason)));
+                        (
+                            fin.content,
+                            false,
+                            fin.summary,
+                            fin.detail,
+                            Some("invalid".to_string()),
+                        )
+                    } else {
+                        self.execute_sub_agent_tool_detailed(
+                            &rt, &parent_st, sa_id, turn, &cid, &cname, &cargs,
+                        )
+                    };
+                let ended_at = crate::store::now_ms();
+                self.emit_sub(
+                    &rt,
+                    sa_id,
+                    Event::ToolResult {
+                        session: self.session,
+                        id: cid.clone(),
+                        ok,
+                        summary: summary_str.clone(),
+                        content: result_text.clone(),
+                        detail,
+                        at: ended_at,
+                    },
+                );
                 let mut entries = panic::lock(&self.entries);
                 if let Some(entry) = entries.iter_mut().find(|e| e.id == sa_id) {
-                    entry
-                        .history
-                        .push(Message::tool_result(cid, cname, result_text));
+                    entry.append_toolcall(StoredTool {
+                        shell: None,
+                        id: cid.clone(),
+                        turn,
+                        name: cname.clone(),
+                        action,
+                        ok: Some(ok),
+                        status: (!ok).then(|| "failed".into()),
+                        code: err_code,
+                        summary: Some(summary_str),
+                        started_at,
+                        ended_at: Some(ended_at),
+                    });
+                    entry.append_message(new_stored_message(
+                        turn,
+                        StoredRole::Tool,
+                        result_text,
+                        Some(cid),
+                        Some(cname),
+                        None,
+                        None,
+                        None,
+                        ended_at,
+                    ));
                 }
             }
             self.emit_snapshot();
@@ -1152,17 +2317,38 @@ impl SubAgentManager {
 
         if finish_reason.is_none() {
             let mut entries = panic::lock(&self.entries);
+            let mut turn = 1;
             if let Some(entry) = entries.iter_mut().find(|e| e.id == sa_id) {
+                turn = entry.turn_seq;
                 entry.status = "error".into();
                 entry.error = Some("exceeded maximum step safety ceiling".into());
                 entry.finished_at = Some(crate::store::now_ms());
-                entry.append_log("exceeded maximum step safety ceiling");
+                entry.save_meta();
             }
             drop(entries);
+            self.emit_sub_log(
+                &rt,
+                sa_id,
+                LogLevel::Error,
+                "sub_agent",
+                "step_ceiling",
+                "exceeded maximum step safety ceiling",
+                Some(turn),
+                None,
+            );
+            self.emit_sub(
+                &rt,
+                sa_id,
+                Event::Error {
+                    session: Some(self.session),
+                    code: "step_ceiling".into(),
+                    message: "exceeded maximum step safety ceiling".into(),
+                },
+            );
             super::log::record(
                 &rt,
                 parent_st.id,
-                crate::proto::LogLevel::Error,
+                LogLevel::Error,
                 "sub_agent",
                 "step_ceiling",
                 format!("Sub-agent {sa_id} failed: exceeded maximum step safety ceiling"),
@@ -1193,7 +2379,7 @@ impl SubAgentManager {
                 let dur = ((end_ms - entry.started_at).max(0) / 1000) as u64;
                 (
                     entry.status.clone(),
-                    entry.log_path.display().to_string(),
+                    entry.logs_jsonl_path().display().to_string(),
                     entry.name.clone(),
                     entry.model.clone(),
                     entry.step,
@@ -1235,7 +2421,7 @@ impl SubAgentManager {
             super::log::record(
                 &rt,
                 parent_st.id,
-                crate::proto::LogLevel::Info,
+                LogLevel::Info,
                 "sub_agent",
                 "done",
                 format!(
@@ -1262,6 +2448,7 @@ impl SubAgentManager {
         }
     }
 
+    #[cfg(test)]
     fn execute_sub_agent_tool(
         &self,
         rt: &Runtime,
@@ -1270,86 +2457,172 @@ impl SubAgentManager {
         name: &str,
         args: &Value,
     ) -> String {
-        let (mode, scope_path, sa_name, sa_model, cancel) = {
-            let mut entries = panic::lock(&self.entries);
-            let Some(entry) = entries.iter_mut().find(|e| e.id == sa_id) else {
-                return "Sub-agent no longer active.".into();
+        self.execute_sub_agent_tool_detailed(rt, parent_st, sa_id, 1, "test_call", name, args)
+            .0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_sub_agent_tool_detailed(
+        &self,
+        rt: &Runtime,
+        parent_st: &Arc<SessionState>,
+        sa_id: &str,
+        sa_turn: i64,
+        call_id: &str,
+        name: &str,
+        args: &Value,
+    ) -> (String, bool, String, Option<Value>, Option<String>) {
+        let (mode, scope_path, sa_name, sa_model, cancel, background, results_dir) = {
+            let entries = panic::lock(&self.entries);
+            let Some(entry) = entries.iter().find(|e| e.id == sa_id) else {
+                return (
+                    "Sub-agent no longer active.".into(),
+                    false,
+                    "inactive".into(),
+                    None,
+                    Some("inactive".into()),
+                );
             };
-            entry.append_log(&format!(
-                "tool {name}: {}",
-                truncate_one_line(args.get("action").and_then(Value::as_str).unwrap_or(""), 90)
-            ));
             (
                 entry.mode,
                 entry.path.clone(),
                 entry.name.clone(),
                 entry.model.clone(),
                 Arc::clone(&entry.cancel),
+                Arc::clone(&entry.background),
+                entry.results_dir.clone(),
             )
         };
 
         if !mode.allows_tool(name) {
-            return format!(
+            let msg = format!(
                 "Tool `{name}` is not permitted in `{}` mode.",
                 mode.as_str()
             );
+            return (msg, false, "denied".into(), None, Some("denied".into()));
         }
 
         // Sub-agent maintains its own local plan (`track_tasks`) rather than mutating the parent plan.
         if name == "track_tasks" {
             let Some(list) = args.get("tasks").and_then(Value::as_array) else {
-                return "Invalid arguments: `tasks` must be an array.".into();
+                return (
+                    "Invalid arguments: `tasks` must be an array.".into(),
+                    false,
+                    "invalid".into(),
+                    None,
+                    Some("invalid".into()),
+                );
             };
             let mut next_tasks = Vec::with_capacity(list.len());
             for item in list {
                 let text = item["text"].as_str().unwrap_or("").trim().to_string();
                 if text.is_empty() {
-                    return "Invalid task: `text` cannot be empty.".into();
+                    return (
+                        "Invalid task: `text` cannot be empty.".into(),
+                        false,
+                        "invalid".into(),
+                        None,
+                        Some("invalid".into()),
+                    );
                 }
                 let status = item["status"].as_str().unwrap_or("todo").to_string();
                 if !matches!(status.as_str(), "todo" | "doing" | "done") {
-                    return format!("Unknown task status `{status}`; use todo, doing, or done.");
+                    return (
+                        format!("Unknown task status `{status}`; use todo, doing, or done."),
+                        false,
+                        "invalid".into(),
+                        None,
+                        Some("invalid".into()),
+                    );
                 }
                 next_tasks.push(SubAgentTask { text, status });
             }
             let done = next_tasks.iter().filter(|t| t.status == "done").count();
             let total = next_tasks.len();
+            let proto_tasks: Vec<crate::store::tasks::Task> = next_tasks
+                .iter()
+                .enumerate()
+                .map(|(i, t)| crate::store::tasks::Task {
+                    position: i as i64,
+                    text: t.text.clone(),
+                    status: match t.status.as_str() {
+                        "doing" => crate::store::tasks::Status::Doing,
+                        "done" => crate::store::tasks::Status::Done,
+                        _ => crate::store::tasks::Status::Todo,
+                    },
+                })
+                .collect();
             {
                 let mut entries = panic::lock(&self.entries);
                 if let Some(entry) = entries.iter_mut().find(|e| e.id == sa_id) {
                     entry.tasks = next_tasks;
-                    entry.append_log(&format!("plan updated ({done}/{total} done)"));
+                    entry.save_tasks();
                 }
             }
+            self.emit_sub(
+                rt,
+                sa_id,
+                Event::Tasks {
+                    session: self.session,
+                    tasks: proto_tasks,
+                },
+            );
             self.emit_snapshot();
-            return format!("Updated sub-agent plan ({done} of {total} done).");
+            let summary = format!("{done}/{total} done");
+            return (
+                format!("Updated sub-agent plan ({done} of {total} done)."),
+                true,
+                summary,
+                None,
+                None,
+            );
         }
 
         let called = match parent_st.registry.get(name) {
             Ok(t) => t,
             Err(_) => {
-                return super::call::Finished::of(Err(Error::invalid(format!(
+                let fin = super::call::Finished::of(Err(Error::invalid(format!(
                     "Unknown tool `{name}`."
-                ))))
-                .content;
+                ))));
+                return (
+                    fin.content,
+                    false,
+                    fin.summary,
+                    fin.detail,
+                    Some("invalid".into()),
+                );
             }
         };
         if args.to_string().len() > crate::limits::MAX_TOOL_ARG_BYTES {
-            return super::call::Finished::of(Err(Error::invalid(
+            let fin = super::call::Finished::of(Err(Error::invalid(
                 "tool arguments exceed configured limit",
-            )))
-            .content;
+            )));
+            return (
+                fin.content,
+                false,
+                fin.summary,
+                fin.detail,
+                Some("invalid".into()),
+            );
         }
         if let Err(e) = called.validate(args) {
-            return super::call::Finished::of(Err(e)).content;
+            let code = e.code().to_string();
+            let fin = super::call::Finished::of(Err(e));
+            return (fin.content, false, fin.summary, fin.detail, Some(code));
         }
         let (tool, target_name, target_args) = match parent_st.registry.target(name, args) {
             Ok(resolved) => resolved,
-            Err(e) => return super::call::Finished::of(Err(e)).content,
+            Err(e) => {
+                let code = e.code().to_string();
+                let fin = super::call::Finished::of(Err(e));
+                return (fin.content, false, fin.summary, fin.detail, Some(code));
+            }
         };
         if target_name != name {
             if let Err(e) = tool.validate(&target_args) {
-                return super::call::Finished::of(Err(e)).content;
+                let code = e.code().to_string();
+                let fin = super::call::Finished::of(Err(e));
+                return (fin.content, false, fin.summary, fin.detail, Some(code));
             }
         }
         let name = target_name.as_str();
@@ -1376,10 +2649,26 @@ impl SubAgentManager {
             let shell_kind = crate::shell::ShellKind::of(program);
             match denylist::classify_for(cmd, shell_kind) {
                 denylist::Risk::Severe { why } | denylist::Risk::AskEvery { why } => {
-                    return super::call::Finished::of(Err(Error::Denied(format!(
+                    self.emit_sub_log(
+                        rt,
+                        sa_id,
+                        LogLevel::Warn,
+                        "permission",
+                        "denylist",
+                        format!("Blocked command `{cmd}`: {why}"),
+                        Some(sa_turn),
+                        None,
+                    );
+                    let fin = super::call::Finished::of(Err(Error::Denied(format!(
                         "Command requires parent approval: {why}"
-                    ))))
-                    .content;
+                    ))));
+                    return (
+                        fin.content,
+                        false,
+                        fin.summary,
+                        fin.detail,
+                        Some("denied".into()),
+                    );
                 }
                 denylist::Risk::Normal => {}
             }
@@ -1448,7 +2737,7 @@ impl SubAgentManager {
         }
 
         if let Some(why) = escalate_reason {
-            let req_id = format!("sap_{}_{}", sa_id, self.seq.fetch_add(1, Ordering::Relaxed));
+            let req_id = format!("sap_{}_{}", sa_id, self.next_seq());
             let pending = SubAgentPendingPerm {
                 req_id: req_id.clone(),
                 tool: name.into(),
@@ -1464,9 +2753,26 @@ impl SubAgentManager {
                         info: pending.clone(),
                         decision: None,
                     });
-                    entry.append_log(&format!("waiting parent approval ({req_id}): {why}"));
+                    entry.save_meta();
                 }
             }
+            self.emit_sub_log(
+                rt,
+                sa_id,
+                LogLevel::Warn,
+                "permission",
+                "escalated",
+                format!("waiting parent approval ({req_id}): {why}"),
+                Some(sa_turn),
+                None,
+            );
+            super::log::warn(
+                rt,
+                parent_st.id,
+                "sub_agent",
+                "approval_requested",
+                format!("Sub-agent {sa_name} ({sa_id}) requested approval ({req_id}) for `{name}`: {why}"),
+            );
             self.emit_snapshot();
             self.wake_parent(format!(
                 "Sub-agent {sa_name} ({sa_model}, id {sa_id}) requires your approval via sub_agent_approval (request_id: {req_id}):\nTool: {}\nPreview: {}\nReason: {why}",
@@ -1484,12 +2790,14 @@ impl SubAgentManager {
                         if let Some(e) = entries.iter_mut().find(|e| e.id == sa_id) {
                             e.pending_perm = None;
                             e.status = "running".into();
+                            e.save_meta();
                         }
                         break Some(d);
                     }
                     if cancel.load(Ordering::Relaxed) || parent_st.cancel.load(Ordering::Relaxed) {
                         if let Some(e) = entries.iter_mut().find(|e| e.id == sa_id) {
                             e.pending_perm = None;
+                            e.save_meta();
                         }
                         break None;
                     }
@@ -1504,23 +2812,59 @@ impl SubAgentManager {
             match decision {
                 Some((true, _)) => {}
                 Some((false, note)) => {
-                    return format!("Permission denied by main agent: {note}");
+                    return (
+                        format!("Permission denied by main agent: {note}"),
+                        false,
+                        "denied".into(),
+                        None,
+                        Some("denied".into()),
+                    );
                 }
                 None => {
-                    return "Cancelled while waiting for main agent approval.".into();
+                    return (
+                        "Cancelled while waiting for main agent approval.".into(),
+                        false,
+                        "cancelled".into(),
+                        None,
+                        Some("cancelled".into()),
+                    );
                 }
             }
         }
 
-        // Execute tool under parent's checkpoint & sandbox
-        let turn = {
+        // Execute tool with live streaming events, structured logging, isolated shells,
+        // and isolated spillover directory.
+        let parent_turn = {
             let db = panic::lock(&rt.db);
             db.max_turn(parent_st.id).unwrap_or(1).max(1)
         };
         let sandbox = parent_st.sandbox();
-        let mut noop_emit = |_e: Event| {};
-        let log_fn = |_level, _code: &str, _msg: String, _detail: Option<Value>| {};
-        let call_id = format!("sa_{sa_id}_{}", self.seq.fetch_add(1, Ordering::Relaxed));
+        let mut sub_emit = |ev: Event| {
+            self.emit_sub(rt, sa_id, ev);
+        };
+        let log_fn = |level: LogLevel, code: &str, msg: String, detail: Option<Value>| {
+            self.emit_sub_log(
+                rt,
+                sa_id,
+                level,
+                name,
+                code,
+                msg.clone(),
+                Some(sa_turn),
+                detail.clone(),
+            );
+            if matches!(level, LogLevel::Error | LogLevel::Warn) {
+                super::log::record(
+                    rt,
+                    parent_st.id,
+                    level,
+                    "sub_agent",
+                    code,
+                    format!("Sub-agent {sa_name} ({sa_id}) [{name}]: {msg}"),
+                    detail,
+                );
+            }
+        };
         let mut ctx = ToolCtx {
             shell: pinned_shell.as_deref(),
             capabilities: &parent_st.capabilities,
@@ -1528,8 +2872,8 @@ impl SubAgentManager {
             questions: &parent_st.questions,
             limits: &rt.limits,
             session: parent_st.id,
-            turn,
-            call_id: &call_id,
+            turn: parent_turn,
+            call_id,
             jail: &jail,
             memory: &parent_st.memory,
             checkpoints: &parent_st.checkpoints,
@@ -1537,24 +2881,53 @@ impl SubAgentManager {
             cancel: &cancel,
             input: &parent_st.input,
             tasks: &parent_st.tasks,
-            results: &parent_st.results,
+            results: &results_dir,
             term_size: parent_st.term_size(),
-            background: &parent_st.background,
+            background: &background,
             sub_agents: &parent_st.sub_agents,
             vision_capable: false,
             reader: Reader::Model,
-            emit: &mut noop_emit,
+            emit: &mut sub_emit,
             log: &log_fn,
         };
         let res = panic::catch(name, || tool.run(&mut ctx, args)).unwrap_or_else(Err);
+        // Push updated sub-agent background shells snapshot if terminal/process_control ran.
+        if matches!(name, "terminal_use" | "process_control") {
+            let (running, tasks) = background.snapshot();
+            self.emit_sub(
+                rt,
+                sa_id,
+                Event::BackgroundTasks {
+                    session: self.session,
+                    running,
+                    tasks,
+                },
+            );
+        }
+        let err_code = res.as_ref().err().map(|e| e.code().to_string());
         if let Err(err) = &res {
-            let mut entries = panic::lock(&self.entries);
-            if let Some(entry) = entries.iter_mut().find(|e| e.id == sa_id) {
-                entry.append_log(&format!(
-                    "tool {name} error: {}",
-                    truncate_one_line(&err.to_string(), 140)
-                ));
-            }
+            let err_text = err.to_string();
+            let raw = err.raw_log_payload();
+            let detail = (!raw.trim().is_empty()).then(|| json!({ "raw": raw }));
+            self.emit_sub_log(
+                rt,
+                sa_id,
+                LogLevel::Error,
+                name,
+                err.code(),
+                format!("tool `{name}` failed: {err_text}"),
+                Some(sa_turn),
+                detail.clone(),
+            );
+            super::log::record(
+                rt,
+                parent_st.id,
+                LogLevel::Error,
+                "sub_agent",
+                err.code(),
+                format!("Sub-agent {sa_name} ({sa_id}) tool `{name}` failed: {err_text}"),
+                detail,
+            );
         } else if matches!(name, "create_file" | "patch_file") {
             if let Some(p) = args
                 .get("path")
@@ -1562,16 +2935,295 @@ impl SubAgentManager {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let mut entries = panic::lock(&self.entries);
-                if let Some(entry) = entries.iter_mut().find(|e| e.id == sa_id) {
-                    if !entry.files_modified.iter().any(|existing| existing == p) {
-                        entry.files_modified.push(p.to_string());
+                let file_changes = {
+                    let mut entries = panic::lock(&self.entries);
+                    if let Some(entry) = entries.iter_mut().find(|e| e.id == sa_id) {
+                        if !entry.files_modified.iter().any(|existing| existing == p) {
+                            entry.files_modified.push(p.to_string());
+                            entry.save_meta();
+                        }
+                        Some(entry.file_changes_list())
+                    } else {
+                        None
                     }
+                };
+                if let Some(changes) = file_changes {
+                    self.emit_sub(
+                        rt,
+                        sa_id,
+                        Event::FileChanges {
+                            session: self.session,
+                            changes,
+                        },
+                    );
                 }
             }
             parent_st.files.settled(rt, parent_st);
         }
-        super::call::Finished::of(res).content
+        let ok = res.is_ok();
+        let fin = super::call::Finished::of(res);
+        (fin.content, ok, fin.summary, fin.detail, err_code)
+    }
+}
+
+fn load_persisted_entries(log_dir: &Path) -> (Vec<SubAgentEntry>, u64) {
+    let mut loaded = Vec::new();
+    let mut max_seq = 0u64;
+    if let Ok(raw) = fs::read_to_string(log_dir.join("seq.json")) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if let Some(n) = v.get("next").and_then(Value::as_u64) {
+                max_seq = max_seq.max(n.saturating_sub(1));
+            }
+        }
+    }
+    let Ok(rd) = fs::read_dir(log_dir) else {
+        return (loaded, max_seq + 1);
+    };
+    let mut dirs: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && p.join("meta.json").is_file())
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        let Ok(raw_meta) = fs::read_to_string(dir.join("meta.json")) else {
+            continue;
+        };
+        let Ok(mut meta) = serde_json::from_str::<SubAgentMeta>(&raw_meta) else {
+            continue;
+        };
+        if let Some(num) = meta
+            .id
+            .strip_prefix("sa_")
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            max_seq = max_seq.max(num);
+        }
+        let tasks: Vec<SubAgentTask> = fs::read_to_string(dir.join("tasks.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let (rows, toolcalls, compactions) = read_session_jsonl(&dir.join("session.jsonl"));
+        let results_dir = dir.join("tools_result");
+        let _ = fs::create_dir_all(&results_dir);
+        let background = Arc::new(BackgroundTaskManager::new());
+        background.set_journal(SubAgentBgJournal::new(dir.join("background_tasks.jsonl")));
+
+        let was_active = matches!(meta.status.as_str(), "running" | "waiting_permission");
+        if was_active {
+            meta.status = "interrupted".into();
+            meta.finished_at = Some(crate::store::now_ms());
+            meta.pending_permission = None;
+            meta.error = Some(
+                "interrupted by restart or reboot; use sub_agent_control(continue) to resume"
+                    .into(),
+            );
+            let _ = write_json_atomic(&dir.join("meta.json"), &meta);
+            let entry_log = LogEntry {
+                at: crate::store::now_ms(),
+                level: LogLevel::Warn,
+                source: "sub_agent".into(),
+                code: "interrupted".into(),
+                message: "Sub-agent was active when Rune stopped or the machine restarted; status reconciled to interrupted.".into(),
+                turn: Some(meta.turn_seq.max(1)),
+                detail: None,
+            };
+            let _ = append_jsonl_line(&dir.join("logs.jsonl"), &entry_log);
+        }
+
+        let msg_seq = meta
+            .msg_seq
+            .max(rows.iter().map(|r| r.id).max().unwrap_or(0));
+        let turn_seq = meta
+            .turn_seq
+            .max(rows.iter().map(|r| r.turn).max().unwrap_or(1));
+        let compaction_seq = meta.compaction_seq.max(compactions.len() as u64);
+
+        loaded.push(SubAgentEntry {
+            id: meta.id,
+            dir,
+            results_dir,
+            name: meta.name,
+            model: meta.model,
+            mode: meta.mode,
+            path: meta.path,
+            task: meta.task,
+            status: meta.status,
+            step: meta.step,
+            step_warning: meta.step_warning,
+            warned_step: meta.warned_step,
+            tok_in: meta.tok_in,
+            tok_out: meta.tok_out,
+            cache_in: meta.cache_in,
+            context_used: meta.context_used,
+            cost_usd: meta.cost_usd,
+            cost_known: meta.cost_known,
+            priced_calls: meta.priced_calls,
+            unpriced_calls: meta.unpriced_calls,
+            files_modified: meta.files_modified,
+            started_at: meta.started_at,
+            finished_at: meta.finished_at,
+            error: meta.error,
+            summary: meta.summary,
+            tasks,
+            rows,
+            toolcalls,
+            compactions,
+            turn_seq,
+            msg_seq,
+            compaction_seq,
+            steers: Vec::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            stopped_by_parent: false,
+            pending_perm: None,
+            background,
+        });
+    }
+    loaded.sort_by_key(|e| e.started_at);
+    (loaded, max_seq + 1)
+}
+
+fn read_session_jsonl(path: &Path) -> (Vec<StoredMessage>, Vec<StoredTool>, Vec<CompactionRecord>) {
+    let Ok(f) = fs::File::open(path) else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    let mut rows = Vec::new();
+    let mut toolcalls: Vec<StoredTool> = Vec::new();
+    let mut compactions = Vec::new();
+    for line in BufReader::new(f).lines().map_while(std::result::Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<SessionRecord>(trimmed) {
+            Ok(SessionRecord::Message(m)) => rows.push(*m),
+            Ok(SessionRecord::Toolcall(tc)) => {
+                if let Some(existing) = toolcalls.iter_mut().find(|t| t.id == tc.id) {
+                    *existing = tc;
+                } else {
+                    toolcalls.push(tc);
+                }
+            }
+            Ok(SessionRecord::Compaction(c)) => compactions.push(c),
+            Err(_) => {}
+        }
+    }
+    (rows, toolcalls, compactions)
+}
+
+fn read_jsonl_logs(path: &Path, limit: usize) -> Vec<LogEntry> {
+    let Ok(f) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let mut all = Vec::new();
+    for line in BufReader::new(f).lines().map_while(std::result::Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(entry) = serde_json::from_str::<LogEntry>(trimmed) {
+            all.push(entry);
+        }
+    }
+    if limit > 0 && all.len() > limit {
+        all.drain(..all.len() - limit);
+    }
+    all
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("tmp");
+    let bytes = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
+    let mut f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&tmp)?;
+    f.write_all(&bytes)?;
+    f.write_all(b"\n")?;
+    f.flush()?;
+    fs::rename(&tmp, path)
+}
+
+fn append_jsonl_line<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let line = serde_json::to_string(value).map_err(std::io::Error::other)?;
+    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(f, "{line}")?;
+    f.flush()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn new_stored_message(
+    turn: i64,
+    role: StoredRole,
+    content: String,
+    tool_call_id: Option<String>,
+    tool_name: Option<String>,
+    tool_calls: Option<Value>,
+    reasoning: Option<String>,
+    continuation: Option<crate::provider::Continuation>,
+    created_at: i64,
+) -> StoredMessage {
+    StoredMessage {
+        manual_shell: false,
+        work: None,
+        continuation,
+        id: 0,
+        turn,
+        role,
+        content,
+        tool_call_id,
+        tool_name,
+        tool_calls,
+        reasoning,
+        thinking_tokens: None,
+        media: Vec::new(),
+        created_at,
+        context: None,
+    }
+}
+
+fn stored_to_wire(row: &StoredMessage) -> Message {
+    match row.role {
+        StoredRole::User | StoredRole::Context | StoredRole::Error => {
+            Message::user(row.content.clone())
+        }
+        StoredRole::Assistant => {
+            let calls: Vec<CallRef> = row
+                .tool_calls
+                .as_ref()
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| {
+                            Some(CallRef {
+                                id: v.get("id")?.as_str()?.to_string(),
+                                name: v.get("name")?.as_str()?.to_string(),
+                                args: v.get("args")?.as_str()?.to_string(),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut msg = Message::assistant(row.content.clone());
+            if !calls.is_empty() {
+                msg = msg.with_calls(calls);
+            }
+            msg.reasoning = row.reasoning.clone();
+            msg.continuation = row.continuation.clone();
+            msg
+        }
+        StoredRole::Tool => Message::tool_result(
+            row.tool_call_id.clone().unwrap_or_default(),
+            row.tool_name.clone().unwrap_or_default(),
+            row.content.clone(),
+        ),
     }
 }
 
@@ -1689,6 +3341,97 @@ mod tests {
     }
 
     #[test]
+    fn sub_agent_persists_across_reload_reconciles_interrupted_and_keeps_monotonic_ids() {
+        let base =
+            std::env::temp_dir().join(format!("rune-sub-agent-persist-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let log_dir = base.join("sub_agents");
+        let sa1_dir = log_dir.join("sa_1");
+        fs::create_dir_all(&sa1_dir).unwrap();
+
+        let meta = SubAgentMeta {
+            id: "sa_1".into(),
+            name: "auditor".into(),
+            model: "openai:worker".into(),
+            mode: SubAgentMode::ReadOnly,
+            path: Some("Engine/src".into()),
+            task: "Audit logs".into(),
+            status: "running".into(),
+            step: 3,
+            step_warning: Some(10),
+            warned_step: false,
+            tok_in: 1200,
+            tok_out: 300,
+            cache_in: 200,
+            context_used: 900,
+            cost_usd: 0.012,
+            cost_known: true,
+            priced_calls: 2,
+            unpriced_calls: 0,
+            files_modified: vec!["Engine/src/lib.rs".into()],
+            started_at: 1000,
+            finished_at: None,
+            error: None,
+            summary: None,
+            pending_permission: None,
+            turn_seq: 1,
+            msg_seq: 1,
+            compaction_seq: 0,
+        };
+        write_json_atomic(&sa1_dir.join("meta.json"), &meta).unwrap();
+        write_json_atomic(
+            &sa1_dir.join("tasks.json"),
+            &vec![SubAgentTask {
+                text: "Inspect logs".into(),
+                status: "doing".into(),
+            }],
+        )
+        .unwrap();
+        let msg = new_stored_message(
+            1,
+            StoredRole::User,
+            "Audit logs".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            1000,
+        );
+        append_jsonl_line(
+            &sa1_dir.join("session.jsonl"),
+            &SessionRecord::Message(Box::new(msg)),
+        )
+        .unwrap();
+
+        let mgr = SubAgentManager::new(42, log_dir.clone());
+        let (active, list) = mgr.snapshot();
+        assert_eq!(
+            active, 0,
+            "running worker from before restart must be reconciled"
+        );
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "sa_1");
+        assert_eq!(list[0].status, "interrupted");
+        assert!(list[0]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("interrupted"));
+        assert_eq!(list[0].tasks.len(), 1);
+        assert_eq!(
+            mgr.next_seq(),
+            2,
+            "seq must continue monotonically after sa_1"
+        );
+
+        let logs = mgr.read_logs("sa_1", 20).unwrap();
+        assert!(logs.iter().any(|l| l.code == "interrupted"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn read_write_sub_agent_pins_shell_for_terminal_use_and_enforces_denylist() {
         use crate::checkpoint::Checkpoints;
         use crate::jail::Jail;
@@ -1787,7 +3530,7 @@ mod tests {
         let st = Arc::new(SessionState::new(super::super::NewSession {
             registry: Arc::new(registry.fork()),
             capabilities,
-            config,
+            config: config.clone(),
             id,
             project: canonical,
             jail,
@@ -1804,10 +3547,17 @@ mod tests {
         }));
 
         let sa_id = "sa_shell_test";
+        let sa_dir = base.join("sa_shell_test");
+        let results_dir = sa_dir.join("tools_result");
+        fs::create_dir_all(&results_dir).unwrap();
+        let bg = Arc::new(BackgroundTaskManager::new());
+        bg.set_config(config);
         {
             let mut entries = panic::lock(&st.sub_agents.entries);
             entries.push(SubAgentEntry {
                 id: sa_id.into(),
+                dir: sa_dir,
+                results_dir,
                 name: "worker".into(),
                 model: "openai:worker".into(),
                 mode: SubAgentMode::ReadWrite,
@@ -1820,21 +3570,28 @@ mod tests {
                 tok_in: 0,
                 tok_out: 0,
                 cache_in: 0,
+                context_used: 0,
                 cost_usd: 0.0,
                 cost_known: false,
+                priced_calls: 0,
+                unpriced_calls: 0,
                 files_modified: Vec::new(),
                 started_at: crate::store::now_ms(),
                 finished_at: None,
                 error: None,
                 summary: None,
                 tasks: Vec::new(),
-                history: Vec::new(),
+                rows: Vec::new(),
+                toolcalls: Vec::new(),
+                compactions: Vec::new(),
+                turn_seq: 1,
+                msg_seq: 0,
+                compaction_seq: 0,
                 steers: Vec::new(),
                 cancel: Arc::new(AtomicBool::new(false)),
                 stopped_by_parent: false,
                 pending_perm: None,
-                log_path: base.join("sa_shell_test.log"),
-                logs: Vec::new(),
+                background: bg,
             });
         }
 
@@ -1871,5 +3628,106 @@ mod tests {
             denied_out.contains("Command requires parent approval"),
             "denylist must still block severe commands: {denied_out}"
         );
+    }
+
+    #[test]
+    fn sub_agent_status_compact_vs_detailed_and_build_view_parity() {
+        let base =
+            std::env::temp_dir().join(format!("rune-sub-agent-status-view-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let log_dir = base.join("sub_agents");
+        let sa_dir = log_dir.join("sa_1");
+        let results_dir = sa_dir.join("tools_result");
+        fs::create_dir_all(&results_dir).unwrap();
+
+        let mgr = SubAgentManager::new(7, log_dir);
+        {
+            let mut entries = panic::lock(&mgr.entries);
+            let mut entry = SubAgentEntry {
+                id: "sa_1".into(),
+                dir: sa_dir,
+                results_dir,
+                name: "web-researcher".into(),
+                model: "openai:worker".into(),
+                mode: SubAgentMode::ReadOnly,
+                path: Some("Engine/src".into()),
+                task: "Search docs".into(),
+                status: "done".into(),
+                step: 2,
+                step_warning: None,
+                warned_step: false,
+                tok_in: 500,
+                tok_out: 120,
+                cache_in: 50,
+                context_used: 500,
+                cost_usd: 0.005,
+                cost_known: true,
+                priced_calls: 1,
+                unpriced_calls: 0,
+                files_modified: Vec::new(),
+                started_at: 1000,
+                finished_at: Some(4000),
+                error: None,
+                summary: Some("All checked.".into()),
+                tasks: vec![SubAgentTask {
+                    text: "Run web search".into(),
+                    status: "done".into(),
+                }],
+                rows: Vec::new(),
+                toolcalls: Vec::new(),
+                compactions: Vec::new(),
+                turn_seq: 1,
+                msg_seq: 0,
+                compaction_seq: 0,
+                steers: Vec::new(),
+                cancel: Arc::new(AtomicBool::new(false)),
+                stopped_by_parent: false,
+                pending_perm: None,
+                background: Arc::new(BackgroundTaskManager::new()),
+            };
+            entry.append_toolcall(StoredTool {
+                shell: None,
+                id: "tc_1".into(),
+                turn: 1,
+                name: "web_search".into(),
+                action: "Search Rust tokio docs".into(),
+                ok: Some(false),
+                status: Some("failed".into()),
+                code: Some("network".into()),
+                summary: Some("provider timeout".into()),
+                started_at: 1100,
+                ended_at: Some(1500),
+            });
+            let _ = entry.append_log_entry(
+                LogLevel::Error,
+                "web_search",
+                "network",
+                "web_search failed: timeout",
+                Some(1),
+                None,
+            );
+            entries.push(entry);
+        }
+
+        // Default compact tool_calls: only name, action, ok (no summary/id)
+        let compact = mgr.status(Some("sa_1"), 10, false).unwrap();
+        let sa = &compact["sub_agents"][0];
+        assert_eq!(sa["tool_calls"][0]["name"], "web_search");
+        assert_eq!(sa["tool_calls"][0]["action"], "Search Rust tokio docs");
+        assert_eq!(sa["tool_calls"][0]["ok"], false);
+        assert!(sa["tool_calls"][0].get("summary").is_none());
+        assert!(sa["recent_logs"].as_array().unwrap().iter().any(|v| v
+            .as_str()
+            .unwrap_or("")
+            .contains("web_search failed: timeout")));
+
+        // Detailed tool_calls: includes id, summary, code
+        let detailed = mgr.status(Some("sa_1"), 10, true).unwrap();
+        let tc = &detailed["sub_agents"][0]["tool_calls"][0];
+        assert_eq!(tc["id"], "tc_1");
+        assert_eq!(tc["summary"], "provider timeout");
+        assert_eq!(tc["code"], "network");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

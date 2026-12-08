@@ -587,6 +587,14 @@ pub struct App {
     pub sub_agents: Vec<runeengine::proto::SubAgentSummary>,
     /// Sub-agent ID currently opened in `/sub-agent` detail view.
     pub sub_agent_open: Option<String>,
+    /// Sub-agent ID currently viewed in full read-only session UI mode.
+    pub viewing_sub_agent: Option<String>,
+    /// Live metadata of the sub-agent currently being viewed.
+    pub viewing_sub_agent_meta: Option<runeengine::proto::SubAgentSummary>,
+    /// Alert shown in sub-agent view when the main orchestrator needs user input.
+    pub parent_needs_input: Option<String>,
+    /// When returning from sub-agent view via Esc, reopen `/sub-agent` after parent view loads.
+    pub reopen_sub_agents_after_view: bool,
     /// Set by `tick()` or `Event::BackgroundTasks` while `/shells` is open.
     pub shells_refresh_due: bool,
     /// Set by `tick()` while `/draft` is open to refresh cross-process drafts.
@@ -2085,6 +2093,10 @@ impl App {
             shell_open: None,
             sub_agents: Vec::new(),
             sub_agent_open: None,
+            viewing_sub_agent: None,
+            viewing_sub_agent_meta: None,
+            parent_needs_input: None,
+            reopen_sub_agents_after_view: false,
             shells_refresh_due: false,
             drafts_refresh_due: false,
             awaiting_view: false,
@@ -2926,6 +2938,22 @@ impl App {
         self.shell_open = None;
         self.sub_agents = serde_json::from_value(view["sub_agents"].clone()).unwrap_or_default();
         self.sub_agent_open = None;
+        if let Some(sa_val) = view.get("sub_agent").filter(|v| !v.is_null()) {
+            if let Ok(meta) =
+                serde_json::from_value::<runeengine::proto::SubAgentSummary>(sa_val.clone())
+            {
+                self.viewing_sub_agent = Some(meta.id.clone());
+                self.viewing_sub_agent_meta = Some(meta);
+            }
+        } else {
+            self.viewing_sub_agent = None;
+            self.viewing_sub_agent_meta = None;
+            self.parent_needs_input = None;
+            if self.reopen_sub_agents_after_view {
+                self.reopen_sub_agents_after_view = false;
+                self.show_panel(Panel::SubAgents);
+            }
+        }
         self.logs.clear();
         self.log_open.clear();
         self.redo_files.clear();
@@ -3618,10 +3646,18 @@ impl App {
         self.begin_panel_loading("Loading context…");
         self.context_view = Value::Null;
         self.panel_view.reset();
-        self.request(d, Awaiting::Context, |id| Command::SessionContext {
-            id,
-            session,
-        });
+        if let Some(sa_id) = self.viewing_sub_agent.clone() {
+            self.request(d, Awaiting::Context, |id| Command::SessionSubAgentContext {
+                id,
+                session,
+                sub_agent_id: sa_id,
+            });
+        } else {
+            self.request(d, Awaiting::Context, |id| Command::SessionContext {
+                id,
+                session,
+            });
+        }
     }
 
     /// Open the undo list: every file the session changed, asked of the
@@ -3647,10 +3683,18 @@ impl App {
         self.shell_open = None;
         self.panel_row = 0;
         self.shells_refresh_due = false;
-        self.request(d, Awaiting::Shells, |id| Command::SessionShells {
-            id,
-            session,
-        });
+        if let Some(sa_id) = self.viewing_sub_agent.clone() {
+            self.request(d, Awaiting::Shells, |id| Command::SessionSubAgentShells {
+                id,
+                session,
+                sub_agent_id: sa_id,
+            });
+        } else {
+            self.request(d, Awaiting::Shells, |id| Command::SessionShells {
+                id,
+                session,
+            });
+        }
     }
 
     pub fn refresh_shells(&mut self, d: &mut Driver) {
@@ -3664,10 +3708,18 @@ impl App {
         {
             return;
         }
-        self.request(d, Awaiting::Shells, |id| Command::SessionShells {
-            id,
-            session,
-        });
+        if let Some(sa_id) = self.viewing_sub_agent.clone() {
+            self.request(d, Awaiting::Shells, |id| Command::SessionSubAgentShells {
+                id,
+                session,
+                sub_agent_id: sa_id,
+            });
+        } else {
+            self.request(d, Awaiting::Shells, |id| Command::SessionShells {
+                id,
+                session,
+            });
+        }
     }
 
     pub fn log_key(entry: &runeengine::proto::LogEntry) -> LogEntryKey {
@@ -3729,6 +3781,91 @@ impl App {
                 token,
             });
         }
+    }
+
+    /// Tell the reader why the sub-agent view refused what they just tried.
+    pub fn sub_agent_readonly_note(&mut self, action: &str) {
+        self.note(format!(
+            "Sub-agent view is read-only ({action} belongs to the orchestrator) · press Esc for /sub-agent"
+        ));
+    }
+
+    /// What a submit would do that the read-only sub-agent view forbids, or
+    /// `None` when the input may run: whitelisted commands, `/back`, `?` and
+    /// `help` all belong to the reader, chat, a manual `!` shell, attachments
+    /// and every other command belong to the orchestrator.
+    pub fn sub_agent_readonly_refusal(&self, text: &str) -> Option<String> {
+        self.viewing_sub_agent.as_ref()?;
+        if let Some(command) = text.strip_prefix('/') {
+            let verb = command.split_whitespace().next().unwrap_or("");
+            if verb == "?" || verb.is_empty() || keys::SUB_AGENT_ALLOWED_COMMANDS.contains(&verb) {
+                return None;
+            }
+            return Some(format!("/{verb}"));
+        }
+        if text == "?" || text == "help" {
+            return None;
+        }
+        Some("chat input".to_string())
+    }
+
+    pub fn open_sub_agent_view(&mut self, sa_id: String, d: &mut Driver) {
+        let Some(session) = self.session else {
+            return;
+        };
+        let meta = self.sub_agents.iter().find(|a| a.id == sa_id).cloned();
+        let label = meta
+            .as_ref()
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| sa_id.clone());
+        self.viewing_sub_agent = Some(sa_id.clone());
+        self.viewing_sub_agent_meta = meta;
+        self.parent_needs_input = None;
+        self.reopen_sub_agents_after_view = false;
+        self.sub_agent_open = None;
+        self.show_panel(Panel::None);
+        self.input.clear();
+        self.input_editor.reset();
+        self.cursor = 0;
+        if let Ok(mut guard) = self.palette_cache.lock() {
+            *guard = None;
+        }
+        self.awaiting_view = true;
+        self.begin_transition(
+            format!("Opening sub-agent {label}…"),
+            std::time::Duration::from_millis(60),
+        );
+        self.request(d, Awaiting::View, |id| Command::SessionSubAgentView {
+            id,
+            session,
+            sub_agent_id: sa_id,
+        });
+    }
+
+    pub fn exit_sub_agent_view(&mut self, open_list: bool, d: &mut Driver) {
+        let Some(session) = self.session else {
+            self.viewing_sub_agent = None;
+            self.viewing_sub_agent_meta = None;
+            self.parent_needs_input = None;
+            return;
+        };
+        self.viewing_sub_agent = None;
+        self.viewing_sub_agent_meta = None;
+        self.parent_needs_input = None;
+        self.reopen_sub_agents_after_view = open_list;
+        self.show_panel(Panel::None);
+        self.input.clear();
+        self.input_editor.reset();
+        self.cursor = 0;
+        if let Ok(mut guard) = self.palette_cache.lock() {
+            *guard = None;
+        }
+        self.awaiting_view = true;
+        self.begin_transition(
+            "Returning to orchestrator…".to_string(),
+            std::time::Duration::from_millis(60),
+        );
+        self.request(d, Awaiting::View, |id| Command::SessionView { id, session });
     }
 
     /// Toggle or open the `/sub-agent` panel, fetching the latest worker list.
@@ -3834,11 +3971,20 @@ impl App {
         self.panel_view.reveal();
         if let Some(session) = self.session {
             self.begin_panel_loading("Loading logs…");
-            self.request(d, Awaiting::Logs, |id| Command::SessionLogs {
-                id,
-                session,
-                limit: LOG_LINES,
-            });
+            if let Some(sa_id) = self.viewing_sub_agent.clone() {
+                self.request(d, Awaiting::Logs, |id| Command::SessionSubAgentLogs {
+                    id,
+                    session,
+                    sub_agent_id: sa_id,
+                    limit: LOG_LINES,
+                });
+            } else {
+                self.request(d, Awaiting::Logs, |id| Command::SessionLogs {
+                    id,
+                    session,
+                    limit: LOG_LINES,
+                });
+            }
         }
     }
 
@@ -4580,6 +4726,65 @@ impl App {
                 return;
             }
         }
+        // Unwrap SubAgentEvent when viewing that sub-agent; ignore otherwise.
+        let event = match event {
+            Event::SubAgentEvent {
+                sub_agent_id,
+                event: inner,
+                ..
+            } => {
+                if self.viewing_sub_agent.as_deref() == Some(sub_agent_id.as_str()) {
+                    *inner
+                } else {
+                    return;
+                }
+            }
+            other => {
+                if let Some(sa_id) = self.viewing_sub_agent.clone() {
+                    match &other {
+                        Event::Ack { .. }
+                        | Event::Ready { .. }
+                        | Event::HostUpgrading { .. }
+                        | Event::Upgrading => other,
+                        Event::SubAgents { agents, .. } => {
+                            if let Some(meta) = agents.iter().find(|a| a.id == sa_id).cloned() {
+                                self.mode = meta.mode.clone();
+                                if let Some((prov, mdl)) = meta.model.split_once(':') {
+                                    self.settings["provider"] = serde_json::json!(prov);
+                                    self.settings["model"] = serde_json::json!(mdl);
+                                }
+                                self.viewing_sub_agent_meta = Some(meta);
+                            }
+                            self.sub_agents = agents.clone();
+                            self.transcript_dirty = true;
+                            return;
+                        }
+                        Event::PermissionRequest { .. } => {
+                            self.parent_needs_input = Some(
+                                "Orchestrator needs permission approval — press Esc to return"
+                                    .into(),
+                            );
+                            self.transcript_dirty = true;
+                            return;
+                        }
+                        Event::QuestionsRequest { .. } => {
+                            self.parent_needs_input =
+                                Some("Orchestrator asked a question — press Esc to return".into());
+                            self.transcript_dirty = true;
+                            return;
+                        }
+                        Event::PermissionResolved { .. } | Event::QuestionsResolved { .. } => {
+                            self.parent_needs_input = None;
+                            self.transcript_dirty = true;
+                            return;
+                        }
+                        _ => return,
+                    }
+                } else {
+                    other
+                }
+            }
+        };
         // Asked for the session's view and not given it yet: this event is
         // before the answer in the stream, so it is inside the answer.
         if self.awaiting_view
@@ -5363,6 +5568,7 @@ impl App {
                     self.transcript_dirty = true;
                 }
             }
+            Event::SubAgentEvent { .. } => {}
             Event::SessionRewound {
                 turn, branch_id, ..
             } => {

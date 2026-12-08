@@ -17,7 +17,7 @@ use serde_json::Value;
 /// changed field. A frontend compares it with the `protocol` its session host
 /// reports and hands itself over to the installed build on a mismatch, instead
 /// of silently skipping lines it cannot parse.
-pub const PROTOCOL: u32 = 25;
+pub const PROTOCOL: u32 = 26;
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // FRONTEND → ENGINE
@@ -243,6 +243,43 @@ pub enum Command {
         #[serde(default)]
         id: u64,
         session: i64,
+    },
+
+    /// Full read-only `SessionView` snapshot of one sub-agent inside `session`.
+    #[serde(rename = "session.sub_agent.view")]
+    SessionSubAgentView {
+        #[serde(default)]
+        id: u64,
+        session: i64,
+        sub_agent_id: String,
+    },
+
+    /// Newest `limit` structured log entries of one sub-agent, oldest first.
+    #[serde(rename = "session.sub_agent.logs")]
+    SessionSubAgentLogs {
+        #[serde(default)]
+        id: u64,
+        session: i64,
+        sub_agent_id: String,
+        limit: usize,
+    },
+
+    /// Background shell processes owned by one sub-agent, with live output tails.
+    #[serde(rename = "session.sub_agent.shells")]
+    SessionSubAgentShells {
+        #[serde(default)]
+        id: u64,
+        session: i64,
+        sub_agent_id: String,
+    },
+
+    /// Read-only context inspection (`/context`) for one sub-agent.
+    #[serde(rename = "session.sub_agent.context")]
+    SessionSubAgentContext {
+        #[serde(default)]
+        id: u64,
+        session: i64,
+        sub_agent_id: String,
     },
 
     /// The audit trail: every tool this session ran, newest first.
@@ -884,6 +921,10 @@ impl Command {
             | Command::SessionTasks { id, .. }
             | Command::SessionShells { id, .. }
             | Command::SessionSubAgents { id, .. }
+            | Command::SessionSubAgentView { id, .. }
+            | Command::SessionSubAgentLogs { id, .. }
+            | Command::SessionSubAgentShells { id, .. }
+            | Command::SessionSubAgentContext { id, .. }
             | Command::Prompt { id, .. }
             | Command::PromptSteer { id, .. }
             | Command::Cancel { id, .. }
@@ -1469,6 +1510,16 @@ pub enum Event {
         active: usize,
         agents: Vec<SubAgentSummary>,
     },
+
+    /// Live event belonging to one sub-agent of `session`, carried over the
+    /// parent session's event stream so any window viewing that sub-agent
+    /// renders the exact same real-time UI as the main orchestrator.
+    #[serde(rename = "sub_agent.event")]
+    SubAgentEvent {
+        session: i64,
+        sub_agent_id: String,
+        event: Box<Event>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1587,6 +1638,7 @@ impl Event {
             | Event::Done { session, .. }
             | Event::BackgroundTasks { session, .. }
             | Event::SubAgents { session, .. }
+            | Event::SubAgentEvent { session, .. }
             | Event::SessionRewound { session, .. }
             | Event::SessionBranchChanged { session, .. }
             | Event::HostUpgrading { session }

@@ -5792,15 +5792,51 @@ fn state_line(app: &App, cols: usize) -> String {
     let mode_pill = format!("{mode_ink}[{mode_name}]{RESET}");
     let countdown = super::undo::countdown(app);
     let confirmation = app.confirmation_status(std::time::Instant::now());
-    let (right, is_notice) = match confirmation.or(countdown.as_deref()).or(app.footer_text()) {
-        Some(text) if confirmation.is_none() && countdown.is_some() => {
-            (format!("{WARN}{text}{RESET}"), true)
+    let (right, is_notice) = if app.viewing_sub_agent.is_some() {
+        let sa_name = app
+            .viewing_sub_agent_meta
+            .as_ref()
+            .map(|m| m.name.as_str())
+            .or(app.viewing_sub_agent.as_deref())
+            .unwrap_or("sub-agent");
+        let sa_status = app
+            .viewing_sub_agent_meta
+            .as_ref()
+            .map(|m| m.status.as_str())
+            .unwrap_or("active");
+        if let Some(alert) = app.parent_needs_input.as_deref() {
+            (
+                format!("{WARN}[SUB-AGENT · READ-ONLY] {alert}{RESET}"),
+                true,
+            )
+        } else if let Some(status) = confirmation.or(app.footer_text()) {
+            (format!("{WARN}{status}{RESET}"), true)
+        } else {
+            let perm_suffix = app
+                .viewing_sub_agent_meta
+                .as_ref()
+                .and_then(|m| m.pending_permission.as_ref())
+                .map(|p| format!(" · awaiting orchestrator approval: {}", p.tool))
+                .unwrap_or_default();
+            (
+                format!(
+                    "{ACCENT}[SUB-AGENT · READ-ONLY]{RESET} {TEXT}{sa_name}{RESET} {MUTED}({} · {sa_status}{perm_suffix}) · Esc -> /sub-agent{RESET}",
+                    app.mode
+                ),
+                false,
+            )
         }
-        Some(status) if status.starts_with("Switching mode") => {
-            (format!("{mode_pill} {MUTED}{mode_desc}{RESET}"), false)
+    } else {
+        match confirmation.or(countdown.as_deref()).or(app.footer_text()) {
+            Some(text) if confirmation.is_none() && countdown.is_some() => {
+                (format!("{WARN}{text}{RESET}"), true)
+            }
+            Some(status) if status.starts_with("Switching mode") => {
+                (format!("{mode_pill} {MUTED}{mode_desc}{RESET}"), false)
+            }
+            Some(status) => (format!("{TEXT}{status}{}", ansi::RESET), true),
+            None => (format!("{mode_pill} {MUTED}{mode_desc}{RESET}"), false),
         }
-        Some(status) => (format!("{TEXT}{status}{}", ansi::RESET), true),
-        None => (format!("{mode_pill} {MUTED}{mode_desc}{RESET}"), false),
     };
     let left = if app.working() {
         let label = if app.compacting.is_some() {

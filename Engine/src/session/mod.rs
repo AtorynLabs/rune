@@ -396,6 +396,10 @@ impl SessionState {
         }
     }
 
+    pub fn config_shared(&self) -> crate::settings::configuration::Shared {
+        self.config.clone()
+    }
+
     pub fn mode(&self) -> Mode {
         *panic::lock(&self.mode)
     }
