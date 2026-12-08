@@ -41,7 +41,9 @@ impl State {
         };
     }
 
-    #[allow(dead_code)]
+    /// One wheel notch moves `ui.scroll_lines` rows — the same measure every
+    /// reader uses; the live path used to hard-code three rows and leave this
+    /// fn (and its test) dead (owner, 2026-12-08).
     pub fn wheel(&mut self, up: bool, multiplier: usize) {
         let rows = (super::runtime_configuration().number("ui.scroll_lines") as usize).max(1);
         self.scroll_by(up, rows.saturating_mul(multiplier));

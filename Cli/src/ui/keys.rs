@@ -2579,7 +2579,7 @@ impl App {
                     && self.permission.contains(m.row)
                     && self.permission.max > 0
                 {
-                    self.permission.scroll_by(up, 3 * multiplier);
+                    self.permission.wheel(up, multiplier);
                 } else if self.panel != Panel::None {
                     panels::wheel(self, up, multiplier, d);
                 } else {
@@ -5794,7 +5794,11 @@ mod tests {
             }),
             &mut d,
         );
-        assert_eq!(app.permission.scroll, 3);
+        // One notch moves `ui.scroll_lines` rows like every reader — the live
+        // path used to hard-code three (owner, 2026-12-08).
+        let step =
+            (super::super::runtime_configuration().number("ui.scroll_lines") as usize).max(1);
+        assert_eq!(app.permission.scroll, step);
         assert_eq!(app.scroll, chat);
         assert_eq!(app.plan_scroll, panel);
         app.permission.scroll = app.permission.max;

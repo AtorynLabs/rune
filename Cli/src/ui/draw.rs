@@ -2543,7 +2543,7 @@ fn draw_block(block: &Block, at: usize, inner: usize, running_shells: usize, sin
             if omitted > 0 {
                 sink.chrome(
                     boxed(
-                        &format!("{MUTED}{}{RESET}", super::viewport::cut_lines(omitted)),
+                        &format!("{RULE}{}{RESET}", super::viewport::cut_lines(omitted)),
                         text_wrap,
                     ),
                     Hit::Block(at),
@@ -2587,7 +2587,7 @@ fn draw_block(block: &Block, at: usize, inner: usize, running_shells: usize, sin
                 if omitted > 0 {
                     sink.chrome(
                         boxed(
-                            &format!("{MUTED}{}{RESET}", super::viewport::cut_lines(omitted)),
+                            &format!("{RULE}{}{RESET}", super::viewport::cut_lines(omitted)),
                             text_wrap,
                         ),
                         hit,
@@ -2631,7 +2631,7 @@ fn draw_block(block: &Block, at: usize, inner: usize, running_shells: usize, sin
                 if omitted > 0 {
                     sink.chrome(
                         boxed(
-                            &format!("{MUTED}{}{RESET}", super::viewport::cut_lines(omitted)),
+                            &format!("{RULE}{}{RESET}", super::viewport::cut_lines(omitted)),
                             text_wrap,
                         ),
                         hit,
@@ -3636,7 +3636,7 @@ fn draw_sub_agents_step(
     if omitted > 0 {
         sink.chrome(
             format!(
-                "{spine}{FAINT}{}{RESET}",
+                "{spine}{RULE}{}{RESET}",
                 super::viewport::cut_lines(omitted)
             ),
             Hit::Block(at),
@@ -3916,7 +3916,7 @@ fn draw_questions_preview(
         // two stacked into noise.
         sink.push_at(
             format!(
-                "{spine}  {FAINT}{}{RESET}",
+                "{spine}  {RULE}{}{RESET}",
                 super::viewport::cut_lines(cut_rows)
             ),
             Hit::Block(at),
@@ -4027,7 +4027,7 @@ fn draw_file_body(
         sink.boxed(&spine, &line_str, box_inner, Hit::Block(at));
     }
     if cut_count > 0 {
-        let cut_msg = format!("{MUTED}{}{RESET}", super::viewport::cut_lines(cut_count));
+        let cut_msg = format!("{RULE}{}{RESET}", super::viewport::cut_lines(cut_count));
         sink.chrome(
             format!("{spine}{}", boxed(&cut_msg, box_inner)),
             Hit::Block(at),
@@ -4087,7 +4087,7 @@ fn draw_error_box(
         sink.boxed(spine, &line_str, box_inner, Hit::Block(at));
     }
     if cut_count > 0 {
-        let cut_msg = format!("{MUTED}{}{RESET}", super::viewport::cut_lines(cut_count));
+        let cut_msg = format!("{RULE}{}{RESET}", super::viewport::cut_lines(cut_count));
         sink.chrome(
             format!("{spine}{}", boxed(&cut_msg, box_inner)),
             Hit::Block(at),
@@ -4359,7 +4359,6 @@ fn draw_terminal(tool: &Tool, open: bool, is_last: bool, inner: usize, sink: &mu
 
     let max_avail = inner.saturating_sub(6);
     let closed_width = max_avail.min(76);
-    let notice_lines = notice_rows(&parsed.notices, closed_width.saturating_sub(4));
     let box_width = if open {
         let mut max_content_w = ansi::width(title) + 6;
         for cmd in &cmds {
@@ -4368,11 +4367,7 @@ fn draw_terminal(tool: &Tool, open: bool, is_last: bool, inner: usize, sink: &mu
                     max_content_w.max(ansi::width(&ansi::tame(line.trim_end_matches('\r'))) + 3);
             }
         }
-        for line in output_lines
-            .iter()
-            .copied()
-            .chain(notice_lines.iter().map(String::as_str))
-        {
+        for line in output_lines.iter().copied() {
             max_content_w = max_content_w.max(ansi::width(line));
         }
         (max_content_w + 4).clamp(closed_width, max_avail)
@@ -4380,6 +4375,10 @@ fn draw_terminal(tool: &Tool, open: bool, is_last: bool, inner: usize, sink: &mu
         closed_width
     };
     let box_inner = box_width.saturating_sub(4);
+    // Notices wrap inside the box they are drawn in: the fixed closed width
+    // broke them columns early whenever an open box grew wider (owner,
+    // 2026-12-08 — a ragged right gap inside the terminal box).
+    let notice_lines = notice_rows(&parsed.notices, box_inner);
 
     sink.chrome(
         format!("{spine}{}", box_top(title, box_width)),
@@ -4473,7 +4472,7 @@ fn draw_terminal(tool: &Tool, open: bool, is_last: bool, inner: usize, sink: &mu
         }
         let omitted = omitted.saturating_add(after);
         if omitted > 0 {
-            let footer = format!("{FAINT}{}{RESET}", super::viewport::cut_lines(omitted));
+            let footer = format!("{RULE}{}{RESET}", super::viewport::cut_lines(omitted));
             sink.chrome(
                 format!("{spine}{}", boxed(&footer, box_inner)),
                 Hit::Block(at),
@@ -6034,7 +6033,7 @@ fn draw_folded_preview(
     if cut_count > 0 {
         sink.chrome(
             format!(
-                "{spine}{FAINT}{}{RESET}",
+                "{spine}{RULE}{}{RESET}",
                 super::viewport::cut_lines(cut_count)
             ),
             Hit::Block(at),
@@ -6241,7 +6240,7 @@ fn draw_computer_use_preview(
         if rows.len() > shown {
             sink.chrome(
                 format!(
-                    "{spine}{FAINT}{}{RESET}",
+                    "{spine}{RULE}{}{RESET}",
                     super::viewport::cut_lines(rows.len() - shown)
                 ),
                 Hit::Block(at),
@@ -6699,7 +6698,7 @@ fn draw_sub_agent_tool_preview(
         if omitted > 0 {
             sink.chrome(
                 format!(
-                    "{spine}{MUTED}{}{RESET}",
+                    "{spine}{RULE}{}{RESET}",
                     super::viewport::cut_lines(omitted)
                 ),
                 Hit::Block(at),
@@ -6774,7 +6773,7 @@ fn draw_sub_agent_tool_preview(
     if omitted > 0 {
         sink.chrome(
             format!(
-                "{spine}{MUTED}{}{RESET}",
+                "{spine}{RULE}{}{RESET}",
                 super::viewport::cut_lines(omitted)
             ),
             Hit::Block(at),

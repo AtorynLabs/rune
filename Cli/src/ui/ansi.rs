@@ -1120,8 +1120,19 @@ pub fn wrap(text: &str, cols: usize) -> Vec<String> {
                 used = 0;
             }
             if w > cols {
-                // A single unbreakable run: chop it at the margin.
-                for c in word.chars() {
+                // A single unbreakable run: chop it at the margin. Escape
+                // sequences are zero-width here exactly as `width` measures
+                // them — a per-character `char_width` walk counted their
+                // parameter bytes as columns, so a painted run broke several
+                // columns short of the margin and read as a ragged wrap
+                // (owner, 2026-12-08).
+                let mut chars = word.chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c == '\x1b' {
+                        let mut keep = Some(&mut line);
+                        skip_escape(&mut chars, &mut keep);
+                        continue;
+                    }
                     let cw = char_width(c);
                     if used + cw > cols {
                         out.push(std::mem::take(&mut line));
@@ -1475,6 +1486,34 @@ mod tests {
         let lines = wrap(path, 12);
         assert!(lines.len() > 1);
         assert!(lines.iter().all(|l| width(l) <= 12));
+    }
+
+    /// A painted run must break at the same margin as a plain one: the chop
+    /// walk skips escape sequences instead of counting their parameter bytes
+    /// as columns (owner, 2026-12-08 — highlighted commands and coloured tool
+    /// output wrapped several columns short and read as a ragged box).
+    #[test]
+    fn a_painted_unbreakable_run_chops_at_the_visible_margin() {
+        for cols in [12, 16, 40] {
+            let plain_run = "a".repeat(cols * 3 + 5);
+            let painted = format!("\x1b[38;5;12m{plain_run}\x1b[0m");
+            let rows = wrap(&painted, cols);
+            let rejoined: String = rows.iter().map(|r| plain(r)).collect();
+            assert_eq!(rejoined, plain_run, "cols {cols}");
+            for (i, row) in rows.iter().enumerate() {
+                let w = width(row);
+                if i + 1 == rows.len() {
+                    assert!(w <= cols, "last row {w} > {cols}");
+                } else {
+                    assert_eq!(
+                        w,
+                        cols,
+                        "row {i} of {} at cols {cols} broke early: {row:?}",
+                        rows.len()
+                    );
+                }
+            }
+        }
     }
 
     #[test]

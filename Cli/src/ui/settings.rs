@@ -5696,10 +5696,12 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
             if app.preferences.editor.is_some() || app.preferences.tabs {
                 return true;
             }
-            let scroll_lines =
-                (super::runtime_configuration().number("ui.scroll_lines") as usize).max(1);
-            let mult = app.effective_wheel_multiplier(mouse.modifiers);
-            let steps = scroll_lines.saturating_mul(mult);
+            // A settings row is an item, not a text line: one notch moves one
+            // row (owner, 2026-12-08). Stepping the selection by
+            // `ui.scroll_lines` (default 2) landed on every other item and made
+            // the ones in between unreachable by wheel; that measure belongs to
+            // the transcript's readers. Fast scroll still triples the step.
+            let steps = app.effective_wheel_multiplier(mouse.modifiers);
             let dir_key = if mouse.kind == super::input::Click::WheelUp {
                 Key::Up
             } else {
@@ -13613,7 +13615,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_wheel_steps_by_ui_scroll_lines() {
+    fn settings_wheel_steps_one_row_per_notch_and_triples_with_fast_scroll() {
         let mut d = super::super::test_driver("settings-wheel-scroll-lines");
         let mut app = app();
         app.preferences.navigate(Page::Tools);
@@ -13625,27 +13627,48 @@ mod tests {
             .enumerate()
             .filter_map(|(i, r)| r.navigable().then_some(i))
             .collect();
-        let expected_step =
-            (super::super::runtime_configuration().number("ui.scroll_lines") as usize).max(1);
-        assert!(nav_positions.len() > expected_step + 2);
+        assert!(nav_positions.len() > 6);
         let start_pos = nav_positions
             .iter()
             .position(|&idx| idx == app.preferences.location.row)
             .unwrap();
 
-        key(
+        let mut wheel = |app: &mut App, modifiers: super::super::input::Modifiers| {
+            key(
+                app,
+                &Key::Mouse(super::super::input::Mouse {
+                    kind: super::super::input::Click::WheelDown,
+                    row: 10,
+                    col: 10,
+                    modifiers,
+                }),
+                &mut d,
+            );
+        };
+
+        // One notch, one item: every row stays reachable by wheel (owner,
+        // 2026-12-08 — `ui.scroll_lines` (default 2) used to skip each second
+        // item, so an even-numbered row could never be selected by wheel).
+        wheel(&mut app, super::super::input::Modifiers::NONE);
+        assert_eq!(
+            app.preferences.location.row,
+            nav_positions[(start_pos + 1).min(nav_positions.len() - 1)],
+            "a plain notch must move exactly one row"
+        );
+
+        // Fast scroll (Ctrl/Alt held, or the Ctrl+F toggle) triples the step —
+        // and never changes the plain one-row step itself.
+        wheel(
             &mut app,
-            &Key::Mouse(super::super::input::Mouse {
-                kind: super::super::input::Click::WheelDown,
-                row: 10,
-                col: 10,
-                modifiers: super::super::input::Modifiers::NONE,
-            }),
-            &mut d,
+            super::super::input::Modifiers {
+                ctrl: true,
+                alt: false,
+            },
         );
         assert_eq!(
             app.preferences.location.row,
-            nav_positions[(start_pos + expected_step).min(nav_positions.len() - 1)]
+            nav_positions[(start_pos + 4).min(nav_positions.len() - 1)],
+            "a fast notch must move three rows"
         );
         d.engine.shutdown();
     }

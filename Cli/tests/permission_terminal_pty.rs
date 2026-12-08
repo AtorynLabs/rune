@@ -589,8 +589,11 @@ fn real_permission_viewports_and_terminal_redraws_keep_one_frame() {
         Window::card(&terminal).contains("Allow once")
             || Window::card(&terminal).contains("Full access once")
     );
-    // Wheel down many rows over the card's own viewport (one mouse gesture each).
-    for _ in 0..110 {
+    // Wheel down many rows over the card's own viewport (one mouse gesture
+    // each). A notch moves `ui.scroll_lines` rows (default 2) like every
+    // reader — the old hard-coded three no longer reaches the end in 110
+    // notches (owner, 2026-12-08).
+    for _ in 0..150 {
         window.send(b"\x1b[<65;30;17M");
     }
     let end = window.until("all command rows reachable", |text| {

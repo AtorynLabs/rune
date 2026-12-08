@@ -1096,6 +1096,18 @@ fn logs_document(app: &App, width: usize) -> super::panel_view::Document {
     // under someone reading its tail must carry them with it, not scroll the
     // newest row out from under the chevron (owner, 2026-12-01).
     let mut doc = super::panel_view::Document::default();
+    // Position decides the follow, the way the transcript does it (owner,
+    // 2026-12-08): while the reader is at the end, new rows carry the view
+    // whatever row the selection sits on. The selection gate added in 0.13.0
+    // paused the follow the moment the cursor left the last entry, so a reader
+    // at the tail had to walk the selection back to the very bottom before it
+    // moved again.
+    doc.follow_tail = true;
+    // With no detail open, a wheel step or a key carries the cursor mid-screen
+    // — the motion Undo, Rewind, Shells and Sub-agents already have — instead
+    // of walking it through the whole viewport before the view moves at all
+    // (owner, 2026-12-08).
+    doc.centre = app.log_open.is_empty();
     let mut out = title(
         "LOGS",
         "what happened behind the conversation, newest last",
@@ -2681,6 +2693,85 @@ mod tests {
         assert_eq!(after, held, "an upward reader keeps their row");
     }
 
+    /// Position decides the follow, not the selection (owner, 2026-12-08): a
+    /// reader whose view is at the end is carried by new rows even when the
+    /// cursor sits on an older entry. The selection gate added in 0.13.0 made
+    /// them walk the selection back to the very bottom before it moved again.
+    #[test]
+    fn the_logs_follow_the_end_whatever_row_the_selection_sits_on() {
+        use runeengine::proto::LogLevel;
+        let mut app = configured();
+        app.panel = Panel::Logs;
+        app.logs = (0..40)
+            .map(|i| {
+                entry(
+                    i as i64 * 1000,
+                    LogLevel::Info,
+                    "usage",
+                    &format!("line {i}"),
+                )
+            })
+            .collect();
+        app.panel_row = usize::MAX;
+        let mut view = crate::ui::panel_view::PanelView::default();
+        let doc = logs_document(&app, 80);
+        let opened = view.top(Panel::Logs, &doc, 80, 12);
+        assert_eq!(view.scroll, 0, "the panel opens at its newest row");
+
+        // The cursor moves off the last entry; the centred reveal clamps at
+        // the end, so the view still shows the tail.
+        app.panel_row = shown_logs(&app).len() - 3;
+        view.reveal();
+        let doc = logs_document(&app, 80);
+        let held = view.top(Panel::Logs, &doc, 80, 12);
+        assert_eq!(held, opened, "the reveal stays clamped at the end");
+
+        // New rows carry the view although the selection is not the last one.
+        app.logs
+            .push(entry(41_000, LogLevel::Info, "usage", "newest"));
+        let doc = logs_document(&app, 80);
+        let after = view.top(Panel::Logs, &doc, 80, 12);
+        assert!(
+            after > held,
+            "a reader at the end follows: {held} -> {after}"
+        );
+    }
+
+    /// The motion every other choice list already has (Undo, Rewind, Shells,
+    /// Sub-agents — owner, 2026-12-08): a wheel step carries the view at once
+    /// with the cursor kept mid-screen, instead of walking the cursor through
+    /// the whole viewport before the view moves at all.
+    #[test]
+    fn a_wheel_step_in_the_logs_carries_the_view_at_once() {
+        use runeengine::proto::LogLevel;
+        let mut d = super::super::test_driver("logs-wheel-centre");
+        let mut app = configured();
+        app.panel = Panel::Logs;
+        app.logs = (0..40)
+            .map(|i| {
+                entry(
+                    i as i64 * 1000,
+                    LogLevel::Info,
+                    "usage",
+                    &format!("line {i}"),
+                )
+            })
+            .collect();
+        app.panel_row = 20;
+        let doc = logs_document(&app, 80);
+        let before = app.panel_view.top(Panel::Logs, &doc, 80, 12);
+
+        wheel(&mut app, true, 1, &mut d);
+        assert_eq!(app.panel_row, 19);
+        let doc = logs_document(&app, 80);
+        let after = app.panel_view.top(Panel::Logs, &doc, 80, 12);
+        assert!(
+            after < before,
+            "the first notch must move the view: {before} -> {after}"
+        );
+        d.engine.shutdown();
+    }
+
     #[test]
     fn logs_collapsed_wheel_up_stops_pulling_down_and_keeps_anchor_across_drain() {
         use runeengine::proto::LogLevel;
@@ -2702,25 +2793,41 @@ mod tests {
         let first_top = app.panel_view.top(Panel::Logs, &doc, 80, 12);
         assert_eq!(app.panel_view.scroll, 0);
 
-        // Wheel up while collapsed moves selection off the last row and pauses tail-follow,
-        // even when top still equals max.
+        // Wheel up while collapsed moves the selection off the last row. The
+        // view is clamped at the end — the centred reveal cannot show past it
+        // — and a reader who is still at the end follows new rows: position
+        // decides, whatever the selection says (owner, 2026-12-08).
         wheel(&mut app, true, 1, &mut d);
         assert_eq!(app.panel_row, 38);
         let after_wheel_doc = document(&app, 80);
         let held_top = app.panel_view.top(Panel::Logs, &after_wheel_doc, 80, 12);
-        assert_eq!(held_top, first_top);
+        assert_eq!(held_top, first_top, "the centred reveal clamps at the end");
 
-        // New logs arriving must not drag the viewport down.
         app.logs
             .push(entry(40_000, LogLevel::Info, "usage", "line 40"));
         app.logs
             .push(entry(41_000, LogLevel::Info, "usage", "line 41"));
         let grown_doc = document(&app, 80);
         let after_grow_top = app.panel_view.top(Panel::Logs, &grown_doc, 80, 12);
-        assert_eq!(
-            after_grow_top, held_top,
-            "collapsed /logs must not pull down after wheel-up"
+        assert!(
+            after_grow_top > held_top,
+            "a reader at the end follows: {held_top} -> {after_grow_top}"
         );
+
+        // Scrolling away from the end pauses the follow: an upward reader
+        // keeps their row while new rows arrive.
+        app.panel_view.scroll_by(true, 3);
+        let paused_top = app.panel_view.top(Panel::Logs, &grown_doc, 80, 12);
+        assert_eq!(
+            paused_top,
+            after_grow_top.saturating_sub(3),
+            "an upward reader keeps their row"
+        );
+        app.logs
+            .push(entry(42_000, LogLevel::Info, "usage", "line 42"));
+        let grown_more = document(&app, 80);
+        let held_more = app.panel_view.top(Panel::Logs, &grown_more, 80, 12);
+        assert_eq!(held_more, paused_top, "a paused reader is not dragged down");
 
         // Draining older entries from the front must keep the same anchored row because span keys lack `{i}`.
         app.logs.drain(..5);
@@ -2728,7 +2835,7 @@ mod tests {
         let after_drain_top = app.panel_view.top(Panel::Logs, &drained_doc, 80, 12);
         assert_eq!(
             after_drain_top,
-            held_top.saturating_sub(10),
+            held_more.saturating_sub(10),
             "anchor stays on the same log entry when earlier logs drain"
         );
         d.engine.shutdown();
