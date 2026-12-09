@@ -27,6 +27,7 @@ pub(crate) fn documents(rows: &[&Message], config: &Configuration) -> Vec<Docume
     let mut out = Vec::new();
     let message = config.number("compact.message_chars") as usize;
     let call = config.number("compact.tool_chars") as usize;
+    let default_text_chars = config.number("attachments.max_text_chars") as usize;
     let owned: Vec<_> = rows.iter().map(|r| (*r).clone()).collect();
     let sources = super::user_instructions::sources(&owned);
     for row in rows {
@@ -77,6 +78,45 @@ pub(crate) fn documents(rows: &[&Message], config: &Configuration) -> Vec<Docume
             label: label_parts.join(" · "),
             body,
         });
+        let att_owner = if row.role == Role::Tool {
+            "TOOL"
+        } else {
+            "USER"
+        };
+        for att in &row.media {
+            if att.is_text() {
+                let source_path = att
+                    .source
+                    .as_deref()
+                    .unwrap_or_else(|| std::path::Path::new(&att.path));
+                let raw = match std::fs::read(source_path) {
+                    Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                    Err(_) => format!(
+                        "[attached text file unavailable at compaction time: {}]",
+                        att.path
+                    ),
+                };
+                let limit = att.text_chars.unwrap_or(default_text_chars).max(1);
+                out.push(Document {
+                    label: format!(
+                        "{att_owner} attached text file (turn {}) · {} ({})",
+                        row.turn, att.name, att.path
+                    ),
+                    body: excerpt(&raw, limit),
+                });
+            } else {
+                out.push(Document {
+                    label: format!(
+                        "{att_owner} attached media (turn {}) · {} ({})",
+                        row.turn, att.name, att.mime
+                    ),
+                    body: format!(
+                        "Path: {}\nSize: {} bytes\nPreserve any visual, layout, text, or document details from this attachment that remain relevant to the user's requirements.",
+                        att.path, att.size
+                    ),
+                });
+            }
+        }
         for action in row
             .tool_calls
             .as_ref()
@@ -169,6 +209,25 @@ pub(crate) fn documents(rows: &[&Message], config: &Configuration) -> Vec<Docume
     out
 }
 
+/// Collect unique non-text attachments (images, PDFs, etc.) across compacted rows
+/// so they can be forwarded to the compaction model and carried over to the main model.
+pub(crate) fn collect_media(rows: &[&Message]) -> Vec<crate::media::Attachment> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for row in rows {
+        for att in &row.media {
+            if att.is_text() {
+                continue;
+            }
+            let key = (att.path.clone(), att.sha.clone());
+            if seen.insert(key) {
+                out.push(att.clone());
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,5 +309,65 @@ mod tests {
             .unwrap();
         assert!(patch_doc.body.contains("fn old() {}"));
         assert!(patch_doc.body.contains("1900") || patch_doc.body.chars().count() > 1500);
+    }
+
+    #[test]
+    fn documents_include_attached_text_content_and_collect_media_deduplicates_binary() {
+        let config = Configuration::default();
+        let tmp = std::env::temp_dir().join(format!(
+            "rune-compact-input-att-{}.md",
+            crate::store::now_ms()
+        ));
+        std::fs::write(
+            &tmp,
+            "Point 1: Keep API stable\nPoint 2: Preserve edge cases",
+        )
+        .unwrap();
+        let txt_att = crate::media::Attachment {
+            name: "spec.md".into(),
+            mime: "text/markdown".into(),
+            path: tmp.display().to_string(),
+            size: 56,
+            sha: Some("sha_txt".into()),
+            text_chars: Some(200),
+            ..Default::default()
+        };
+        let img_att = crate::media::Attachment {
+            name: "screen.png".into(),
+            mime: "image/png".into(),
+            path: "/tmp/screen.png".into(),
+            size: 1024,
+            sha: Some("sha_img_1".into()),
+            ..Default::default()
+        };
+        let mut u1 = row(1, Role::User, "Follow the attached spec and screenshot");
+        u1.media = vec![txt_att, img_att.clone()];
+        let mut u2 = row(2, Role::User, "Same screenshot again");
+        u2.media = vec![img_att];
+
+        let docs = documents(&[&u1, &u2], &config);
+        assert!(
+            docs.iter().any(|d| d
+                .label
+                .contains("USER attached text file (turn 1) · spec.md")
+                && d.body.contains("Point 1: Keep API stable")
+                && d.body.contains("Point 2: Preserve edge cases")),
+            "text attachment content must be included for compaction"
+        );
+        assert!(
+            docs.iter().any(|d| d
+                .label
+                .contains("USER attached media (turn 1) · screen.png (image/png)")
+                && d.body.contains("/tmp/screen.png")),
+            "binary media metadata must be included in compaction documents"
+        );
+        let collected = collect_media(&[&u1, &u2]);
+        assert_eq!(
+            collected.len(),
+            1,
+            "binary media must be deduplicated by (path, sha)"
+        );
+        assert_eq!(collected[0].name, "screen.png");
+        let _ = std::fs::remove_file(&tmp);
     }
 }

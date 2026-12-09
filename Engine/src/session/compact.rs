@@ -853,6 +853,14 @@ fn write_summary_once(
             "no original source could be compacted",
         ));
     }
+    let mut media = super::compact_input::collect_media(rows);
+    if !media.is_empty() {
+        let attachments_dir = crate::panic::lock(&rt.db).jsonl.attachments_dir(st.id);
+        let original = |sha: &str| st.checkpoints.original(sha);
+        for att in &mut media {
+            att.settle(&attachments_dir, &st.attachment_prints, &original);
+        }
+    }
     let turn = rows.last().map_or(0, |r| r.turn);
     summarise_here(
         rt,
@@ -864,6 +872,7 @@ fn write_summary_once(
             turn,
             system,
             input: frame_compaction_input(&input),
+            media,
             previous_bytes: previous.len(),
             cancel,
         },
@@ -878,6 +887,7 @@ struct Call<'a> {
     turn: i64,
     system: String,
     input: String,
+    media: Vec<crate::media::Attachment>,
     previous_bytes: usize,
     cancel: &'a std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -890,7 +900,7 @@ fn summarise_here(
     config: &crate::settings::configuration::Configuration,
     call: Call<'_>,
 ) -> Result<String> {
-    let result = super::auxiliary::run(
+    let mut result = super::auxiliary::run(
         rt,
         config,
         super::auxiliary::Job {
@@ -900,12 +910,47 @@ fn summarise_here(
             active: call.settings,
             system: call.system.clone(),
             input: call.input.clone(),
-            media: Vec::new(),
+            media: call.media.clone(),
             tools: Vec::new(),
             cancel: std::sync::Arc::clone(call.cancel),
             inherit: call.inherit,
         },
     );
+    if let Err(ref error) = result {
+        if !call.media.is_empty()
+            && !matches!(
+                error,
+                crate::Error::Cancelled | crate::Error::ContextOverflow(_)
+            )
+        {
+            super::log::warn(
+                rt,
+                st.id,
+                "compact",
+                "compact_media_fallback",
+                format!(
+                    "Compaction model could not process {} media attachment(s) ({error}); retrying with text and metadata only.",
+                    call.media.len()
+                ),
+            );
+            result = super::auxiliary::run(
+                rt,
+                config,
+                super::auxiliary::Job {
+                    session: st.id,
+                    turn: call.turn,
+                    role: "compact",
+                    active: call.settings,
+                    system: call.system.clone(),
+                    input: call.input.clone(),
+                    media: Vec::new(),
+                    tools: Vec::new(),
+                    cancel: std::sync::Arc::clone(call.cancel),
+                    inherit: call.inherit,
+                },
+            );
+        }
+    }
     let out = match result {
         Ok(output) => output.text.trim().to_owned(),
         Err(error) => {
@@ -1064,6 +1109,7 @@ fn write_summary_on(
                 turn,
                 system,
                 input: frame_compaction_input(&input),
+                media: Vec::new(),
                 previous_bytes: prev_bytes,
                 cancel,
             },
@@ -1147,7 +1193,8 @@ const SYSTEM: &str = "<compaction_instructions>\n\
     - A USER manual shell script records one execution, not permission for later actions; a USER original clarification supplies only the actual answer as user evidence, with its question as context.\n\
   </role_and_trust_boundary>\n\
   <preservation_and_output_format>\n\
-    - Your goal is zero loss of actionable engineering context: preserve task progress, remaining work, constraints, verified evidence, and unresolved risks — never reduce the summary to only a vague topic recap.\n\
+    - Your goal is zero loss of actionable engineering context: preserve every distinct user requirement, numbered point, edge case, constraint, task progress, remaining work, verified evidence, and unresolved risk point-by-point — never collapse numbered requirements into a vague topic recap or drop details as redundant.\n\
+    - Treat `USER attached text file` and `USER attached media` entries as primary user context: preserve all requirements, specifications, constraints, visual/UI findings, and file paths from attached files so the continuing agent does not lose attached instructions.\n\
     - If a summary of the conversation before this point is given, carry forward every fact in it that is still true; drop only what later messages superseded. When shortening an earlier summary to fit, trim superseded or verbose background first and keep User requests, Open problems, and active Task progress intact.\n\
     - Copy file paths, function and type names, commands, identifiers and error messages exactly as written. Distinguish clearly between facts verified by observed tool/test output and unverified assumptions or pending proposals. Drop raw file contents, full command output and anything superseded. Never invent a fact that is not in the transcript.\n\
     - Write in the language the user wrote in, no preamble, under these headings, leaving out a heading with nothing under it:\n\

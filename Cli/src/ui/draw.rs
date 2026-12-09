@@ -774,7 +774,28 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
     };
 
     if let Some(loading_label) = app.active_loading_label().map(String::from) {
-        let show_sidebar = split && app.transition.as_ref().is_some_and(|t| t.is_panel);
+        let is_panel = app.transition.as_ref().is_some_and(|t| t.is_panel);
+        let spin = pulse::spinner(app.frame);
+        let msg = format!("{ACCENT}{BOLD}{spin}{RESET}  {MUTED}{loading_label}{RESET}");
+        let msg_w = ansi::width(&msg);
+        if !is_panel {
+            app.sidebar_cols = None;
+            let pad_left = cols.saturating_sub(msg_w) / 2;
+            let centered = format!("{}{msg}", " ".repeat(pad_left));
+            let mid_row = rows / 2;
+            let mut lines = Vec::with_capacity(rows);
+            for i in 0..rows {
+                if i == mid_row {
+                    lines.push(ansi::truncate(&centered, cols));
+                } else {
+                    lines.push(String::new());
+                }
+            }
+            app.hits = vec![Hit::None; rows];
+            app.jump_hint = None;
+            return finish_frame(app, lines, vec![Vec::new(); rows]);
+        }
+        let show_sidebar = split;
         let right = if show_sidebar {
             let panel_rows = (content_rows + panel_extra).saturating_sub(1);
             let side = sidebar_content_cached(app, right_w, panel_rows);
@@ -786,9 +807,6 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
             SidebarSnapshot::default()
         };
         let content_w = if show_sidebar { text_w } else { cols };
-        let spin = pulse::spinner(app.frame);
-        let msg = format!("{ACCENT}{BOLD}{spin}{RESET}  {MUTED}{loading_label}{RESET}");
-        let msg_w = ansi::width(&msg);
         let pad_left = content_w.saturating_sub(msg_w) / 2;
         let centered = format!("{}{msg}", " ".repeat(pad_left));
         let mid_row = content_rows / 2;
@@ -3573,14 +3591,11 @@ fn draw_sub_agents_step(
     }
 
     let mut all_rows: Vec<SubAgentRow> = Vec::new();
-    let mut extra_omitted = 0usize;
-    let has_item_overrides = !open && !tool.open_items.is_empty();
 
     for (idx, (name, model, mode, task)) in agents.iter().enumerate() {
         if idx > 0 {
             all_rows.push(SubAgentRow::Blank(Hit::Block(at)));
         }
-        let item_open = open || tool.open_items.contains(&idx);
         let hit = Hit::SubAgentStep(at, idx);
         let bullet = "•";
         let mut meta = String::new();
@@ -3604,13 +3619,7 @@ fn draw_sub_agents_step(
                 }
             })
             .collect();
-        let limit = if has_item_overrides && !item_open {
-            wrapped.len().min(2)
-        } else {
-            wrapped.len()
-        };
-        extra_omitted += wrapped.len().saturating_sub(limit);
-        for line in wrapped.into_iter().take(limit) {
+        for line in wrapped {
             if line.is_empty() {
                 all_rows.push(SubAgentRow::Blank(hit));
             } else {
@@ -3619,13 +3628,9 @@ fn draw_sub_agents_step(
         }
     }
 
-    let max_rows = if has_item_overrides {
-        usize::MAX
-    } else {
-        super::viewport::preview_rows(open)
-    };
+    let max_rows = super::viewport::preview_rows(open);
     let shown = all_rows.len().min(max_rows);
-    let omitted = all_rows.len().saturating_sub(shown) + extra_omitted;
+    let omitted = all_rows.len().saturating_sub(shown);
 
     for row in all_rows.into_iter().take(shown) {
         match row {
@@ -15626,7 +15631,7 @@ mod tests {
     }
 
     #[test]
-    fn spawn_sub_agent_toggles_one_worker_independently_and_separates_workers() {
+    fn spawn_sub_agent_uses_uniform_open_and_closed_without_partial_two_line_truncation() {
         let app = test_app();
         let mut t = Tool::new(
             "c1".into(),
@@ -15637,42 +15642,96 @@ mod tests {
             "action": "Spawn 2 workers",
             "agents": [
                 {"name": "worker-a", "model": "p:m1", "mode": "read_only", "task": "Line A1\nLine A2\nLine A3\nLine A4\nLine A5"},
-                {"name": "worker-b", "model": "p:m2", "mode": "read_only", "task": "Worker B detailed audit instructions spanning multiple lines so that when collapsed to two rows it clearly folds the final line B5_HIDDEN_WHEN_FOLDED out of view across eighty columns."}
+                {"name": "worker-b", "model": "p:m2", "mode": "read_only", "task": "Worker B detailed audit instructions spanning multiple lines so that when opened every single line including B5_FULL_VERBATIM_LINE appears cleanly without any two-line truncation."}
             ]
         }));
         t.state = ToolState::Ok;
-        // Expand ONLY worker 0
-        t.open_items.insert(0);
-        let mut sink = Sink::default();
-        draw_step(&app, 3, &t, false, 90, &mut sink);
-        let rendered: String = sink
+
+        // Closed state: uniform 4-row preview + 1 cut_lines footer.
+        let mut sink_closed = Sink::default();
+        draw_step(&app, 3, &t, false, 90, &mut sink_closed);
+        let closed_rendered: String = sink_closed
             .lines
             .iter()
             .map(|l| ansi::plain(l))
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            rendered.contains("Line A5"),
-            "worker 0 must be expanded: {rendered}"
+            closed_rendered.contains("• worker-a")
+                && closed_rendered.contains("lines cut. Click to open all")
+                && !closed_rendered.contains("B5_FULL_VERBATIM_LINE"),
+            "closed state should show uniform preview and cut footer: {closed_rendered}"
+        );
+
+        // Open state: every worker renders verbatim in full without hidden 2-line cut.
+        t.open = true;
+        let mut sink_open = Sink::default();
+        draw_step(&app, 3, &t, false, 90, &mut sink_open);
+        let open_rendered: String = sink_open
+            .lines
+            .iter()
+            .map(|l| ansi::plain(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            open_rendered.contains("Line A5")
+                && open_rendered.contains("• worker-b")
+                && open_rendered.contains("B5_FULL_VERBATIM_LINE")
+                && !open_rendered.contains("lines cut. Click to open all"),
+            "open state must render all workers verbatim without truncation: {open_rendered}"
         );
         assert!(
-            sink.owner.contains(&Hit::SubAgentStep(3, 0))
-                && sink.owner.contains(&Hit::SubAgentStep(3, 1)),
-            "each worker must have its own Hit::SubAgentStep target"
+            sink_open.owner.contains(&Hit::SubAgentStep(3, 0))
+                && sink_open.owner.contains(&Hit::SubAgentStep(3, 1)),
+            "each worker keeps its Hit::SubAgentStep target"
         );
         assert!(
-            rendered.contains("• worker-a") && rendered.contains("• worker-b"),
-            "sub-agent workers should use standard compact bullets instead of chevrons: {rendered}"
+            !open_rendered.contains('▾') && !open_rendered.contains('▸'),
+            "chevrons must not be used for sub-agent workers: {open_rendered}"
+        );
+    }
+
+    #[test]
+    fn full_screen_loading_transition_renders_blank_without_sidebar_or_footer_while_panel_loading_keeps_them(
+    ) {
+        let mut app = App::for_test();
+        app.sidebar = true;
+        app.input = "draft text".into();
+        app.begin_transition("Loading sessions…", std::time::Duration::ZERO);
+        let full_frame = compose_for_test(&mut app, 24, 120);
+        let full_plain: Vec<String> = full_frame.iter().map(|l| ansi::plain(l)).collect();
+        assert_eq!(full_plain.len(), 24);
+        assert!(
+            full_plain.iter().any(|l| l.contains("Loading sessions…")),
+            "full-screen loading must show centered label"
         );
         assert!(
-            !rendered.contains('▾') && !rendered.contains('▸'),
-            "chevrons must not be used for sub-agent workers: {rendered}"
+            !full_plain.iter().any(|l| l.contains("draft text")),
+            "full-screen loading must not render composer or footer: {full_plain:?}"
         );
         assert!(
-            rendered.contains("lines cut. Click to open all")
-                && !rendered.contains("more line(s) · click to expand")
-                && !rendered.contains("across eighty columns."),
-            "worker 1 must stay folded while worker 0 is expanded: {rendered}"
+            app.sidebar_cols.is_none(),
+            "full-screen loading must hide sidebar"
+        );
+        assert!(
+            app.hits.iter().all(|h| *h == Hit::None),
+            "full-screen loading must have no interactive hit targets"
+        );
+
+        app.begin_panel_loading("Loading logs…");
+        let panel_frame = compose_for_test(&mut app, 24, 120);
+        let panel_plain: Vec<String> = panel_frame.iter().map(|l| ansi::plain(l)).collect();
+        assert!(
+            panel_plain.iter().any(|l| l.contains("Loading logs…")),
+            "panel loading must show label"
+        );
+        assert!(
+            panel_plain.iter().any(|l| l.contains("draft text")),
+            "panel loading must keep composer/footer visible"
+        );
+        assert!(
+            app.sidebar_cols.is_some(),
+            "panel loading must keep sidebar visible when split is active"
         );
     }
 

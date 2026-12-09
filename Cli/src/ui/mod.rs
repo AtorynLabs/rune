@@ -271,6 +271,14 @@ pub struct QueuedPrompt {
     pub first_user_block: usize,
 }
 
+/// A background notification shown pinned at the tail while a turn is in flight,
+/// awaiting adoption when the engine drains it into `Event::TurnStart`.
+#[derive(Clone, Debug)]
+pub struct QueuedNotification {
+    pub text: String,
+    pub block_idx: usize,
+}
+
 /// Which plan item the side panel was cut at, and how far into it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlanAnchor {
@@ -337,6 +345,7 @@ pub struct App {
     /// become that build in place (`platform::REPLACES_IN_PLACE`): said once.
     pub told_newer_build: bool,
     pub queued_prompt: Option<QueuedPrompt>,
+    pub queued_notifications: Vec<QueuedNotification>,
     /// A summary can be working while no inference turn runs.
     pub compacting: Option<Instant>,
     /// Active compaction attempt identifier (`cmp_N`), so an earlier cancelled
@@ -1992,6 +2001,7 @@ impl App {
             host_version: runeengine::VERSION.to_string(),
             told_newer_build: false,
             queued_prompt: None,
+            queued_notifications: Vec::new(),
             compacting: None,
             compacting_id: None,
             pending_model_selection: None,
@@ -2472,13 +2482,21 @@ impl App {
         priced.then_some(self.cost)
     }
 
-    /// Where the stream's blocks end: before a message waiting for the turn,
-    /// which is drawn after them.
+    /// Where the in-flight stream's blocks end: before any queued user steers
+    /// or pinned background notifications waiting at the tail.
+    pub(crate) fn live_tail_limit(&self) -> usize {
+        let mut limit = self.blocks.len();
+        if let Some(queued) = &self.queued_prompt {
+            limit = limit.min(queued.first_user_block);
+        }
+        if let Some(first_notif) = self.queued_notifications.iter().map(|n| n.block_idx).min() {
+            limit = limit.min(first_notif);
+        }
+        limit.min(self.blocks.len())
+    }
+
     fn stream_end(&self) -> usize {
-        self.queued_prompt
-            .as_ref()
-            .map_or(self.blocks.len(), |queued| queued.first_user_block)
-            .min(self.blocks.len())
+        self.live_tail_limit()
     }
 
     /// The thinking of the request now streaming, if it has one.
@@ -2564,6 +2582,9 @@ impl App {
             if let Some(queued) = self.queued_prompt.as_mut() {
                 queued.first_user_block =
                     queued.first_user_block.saturating_sub(removed_before_end);
+            }
+            for qn in &mut self.queued_notifications {
+                qn.block_idx = qn.block_idx.saturating_sub(removed_before_end);
             }
             self.turn_start_block = self.turn_start_block.saturating_sub(removed_before_turn);
             self.transcript_dirty = true;
@@ -2972,6 +2993,8 @@ impl App {
         self.input_editor.reset();
         self.history_index = None;
         self.queued_prompt = None;
+        self.queued_notifications.clear();
+        self.notified.clear();
         self.compacting = None;
         self.compacting_id = None;
         self.busy = false;
@@ -2991,8 +3014,19 @@ impl App {
             view["turn_usage"].as_array().unwrap_or(&empty),
             view["compactions"].as_array().unwrap_or(&empty),
         );
+        let replay_sub_agent = self.viewing_sub_agent.clone();
         for event in view["live"]["events"].as_array().unwrap_or(&empty) {
             if let Ok(event) = serde_json::from_value::<Event>(event.clone()) {
+                let event = match (&replay_sub_agent, event) {
+                    (Some(sa_id), ev) if !matches!(ev, Event::SubAgentEvent { .. }) => {
+                        Event::SubAgentEvent {
+                            session: self.session.unwrap_or(0),
+                            sub_agent_id: sa_id.clone(),
+                            event: Box::new(ev),
+                        }
+                    }
+                    (_, ev) => ev,
+                };
                 self.on_event(event);
             }
         }
@@ -3355,6 +3389,10 @@ impl App {
                             }
                         }
                         "notification" => {
+                            // Drawn from the stored conversation: recorded so a
+                            // replayed `turn_start` or `notification` event
+                            // consumes this entry instead of drawing it twice.
+                            self.notified.push(text.clone());
                             if !Self::is_sub_agent_notification(&text) {
                                 self.blocks.push(Block::Notification {
                                     text,
@@ -3896,6 +3934,7 @@ impl App {
         self.compacting_id = None;
         self.label.clear();
         self.queued_prompt = None;
+        self.queued_notifications.clear();
         self.pending_model_selection = None;
         self.mcp_input = None;
         self.questions = None;
@@ -4066,16 +4105,25 @@ impl App {
         // A normal steer was drawn as a `Block::User`; a manual shell was
         // drawn as its queued `Block::Tool` (Poin 3) — either way the block
         // that stands in for the message leaves with it.
-        match self.blocks.get_mut(at) {
+        let removed = match self.blocks.get_mut(at) {
             Some(Block::User { text: shown, .. }) if !manual && shown == text => {
                 self.blocks.remove(at);
+                true
             }
             Some(Block::Tool(tool))
                 if manual && tool.is_manual_shell() && tool.state == ToolState::Queued =>
             {
                 self.blocks.remove(at);
+                true
             }
-            _ => {}
+            _ => false,
+        };
+        if removed {
+            for qn in &mut self.queued_notifications {
+                if qn.block_idx > at {
+                    qn.block_idx -= 1;
+                }
+            }
         }
         if queued.steers.is_empty() {
             self.queued_prompt = None;
@@ -4141,8 +4189,86 @@ impl App {
         if runeengine::session::manual_shell::command(&text).is_some() {
             return;
         }
-        // 2. Another window's message: drawn now.
-        self.blocks.push(Block::user_timed(text, Some(time), media));
+        // 2. Another window's message: drawn before any queued tail items.
+        self.push_block(Block::user_timed(text, Some(time), media));
+    }
+
+    /// Push a queued user steer block, keeping all queued steers contiguous even
+    /// when background notifications are also pinned at the tail.
+    pub(crate) fn push_queued_steer(&mut self, block: Block, steer: QueuedSteer) {
+        if let Some(queued) = &mut self.queued_prompt {
+            let insert_at = (queued.first_user_block + queued.steers.len()).min(self.blocks.len());
+            self.blocks.insert(insert_at, block);
+            for qn in &mut self.queued_notifications {
+                if qn.block_idx >= insert_at {
+                    qn.block_idx += 1;
+                }
+            }
+            queued.steers.push(steer);
+        } else {
+            let index = self.blocks.len();
+            self.blocks.push(block);
+            self.queued_prompt = Some(QueuedPrompt {
+                steers: vec![steer],
+                first_user_block: index,
+            });
+        }
+        self.transcript_dirty = true;
+    }
+
+    /// Adopt a pinned background notification when the engine drains it into
+    /// `Event::TurnStart { notification: true }`, relocating it to `live_tail_limit()`
+    /// if queued user steers sit ahead of it, or drawing it if not yet shown.
+    fn adopt_or_draw_notification(&mut self, text: String, time: String) {
+        if let Some(pos) = self
+            .queued_notifications
+            .iter()
+            .position(|qn| qn.text == text)
+        {
+            let qn = self.queued_notifications.remove(pos);
+            if let Some(n_pos) = self.notified.iter().position(|shown| shown == &text) {
+                self.notified.remove(n_pos);
+            }
+            let dest = self.live_tail_limit();
+            if qn.block_idx > dest && qn.block_idx < self.blocks.len() {
+                let block = self.blocks.remove(qn.block_idx);
+                if let Some(queued) = &mut self.queued_prompt {
+                    if queued.first_user_block > qn.block_idx {
+                        queued.first_user_block -= 1;
+                    }
+                }
+                for other in &mut self.queued_notifications {
+                    if other.block_idx > qn.block_idx {
+                        other.block_idx -= 1;
+                    }
+                }
+                let insert_at = dest.min(self.blocks.len());
+                self.blocks.insert(insert_at, block);
+                if let Some(queued) = &mut self.queued_prompt {
+                    if queued.first_user_block >= insert_at {
+                        queued.first_user_block += 1;
+                    }
+                }
+                for other in &mut self.queued_notifications {
+                    if other.block_idx >= insert_at {
+                        other.block_idx += 1;
+                    }
+                }
+                self.transcript_dirty = true;
+            }
+            return;
+        }
+        if let Some(at) = self.notified.iter().position(|shown| shown == &text) {
+            self.notified.remove(at);
+            return;
+        }
+        if !Self::is_sub_agent_notification(&text) {
+            self.push_block(Block::Notification {
+                text,
+                time: Some(time).filter(|t| !t.is_empty()),
+                open: false,
+            });
+        }
     }
 
     /// The composer's messages waiting for the running turn, drawn on every
@@ -4169,48 +4295,46 @@ impl App {
                 self.shown_pending.insert(entry.id);
                 continue;
             }
-            let index = self.blocks.len();
-            if entry.manual_shell {
+            let block = if entry.manual_shell {
                 // Another window's queued `!` command: drawn as its own queued
                 // step here too, so every window shows the same block (Poin 3).
                 let program = runeengine::tools::terminal::shell(
                     &runtime_configuration().text("terminal.shell"),
                 );
                 let shell = runeengine::shell::ShellInfo::new(&program);
-                self.blocks
-                    .push(Block::of(Tool::queued_manual(&entry.text, Some(shell))));
+                Block::of(Tool::queued_manual(&entry.text, Some(shell)))
             } else {
-                self.blocks.push(Block::user_timed(
+                Block::user_timed(
                     entry.text.clone(),
                     Some(term::now_hm()),
                     entry.media.clone(),
-                ));
-            }
+                )
+            };
             let steer = QueuedSteer {
                 text: entry.text.clone(),
                 remote: true,
                 pending_id: Some(entry.id),
                 manual_shell: entry.manual_shell,
             };
-            match &mut self.queued_prompt {
-                Some(queued) => queued.steers.push(steer),
-                None => {
-                    self.queued_prompt = Some(QueuedPrompt {
-                        steers: vec![steer],
-                        first_user_block: index,
-                    })
-                }
-            }
+            self.push_queued_steer(block, steer);
             self.shown_pending.insert(entry.id);
-            self.transcript_dirty = true;
         }
     }
 
     pub fn push_block(&mut self, block: Block) {
-        if let Some(queued) = &mut self.queued_prompt {
-            let idx = queued.first_user_block.min(self.blocks.len());
-            self.blocks.insert(idx, block);
-            queued.first_user_block += 1;
+        let limit = self.live_tail_limit();
+        if limit < self.blocks.len() {
+            self.blocks.insert(limit, block);
+            if let Some(queued) = &mut self.queued_prompt {
+                if queued.first_user_block >= limit {
+                    queued.first_user_block += 1;
+                }
+            }
+            for qn in &mut self.queued_notifications {
+                if qn.block_idx >= limit {
+                    qn.block_idx += 1;
+                }
+            }
             self.transcript_dirty = true;
             return;
         }
@@ -4874,18 +4998,29 @@ impl App {
             // where it happened; the model reads it with its next request, and
             // that `turn_start` draws nothing new (`notified`).
             Event::Notification { text, at, .. } => {
-                let time = if at > 0 {
-                    term::epoch_hm(at)
+                if self.notified.iter().any(|shown| shown == &text) {
+                    // Already shown — drawn from the stored conversation when
+                    // the view was rebuilt, or by an earlier delivery. The
+                    // `turn_start` that drains it consumes the same `notified`
+                    // entry, so drawing here would duplicate the block.
                 } else {
-                    term::now_hm()
-                };
-                self.notified.push(text.clone());
-                if !Self::is_sub_agent_notification(&text) {
-                    self.push_block(Block::Notification {
-                        text,
-                        time: Some(time).filter(|t| !t.is_empty()),
-                        open: false,
-                    });
+                    let time = if at > 0 {
+                        term::epoch_hm(at)
+                    } else {
+                        term::now_hm()
+                    };
+                    self.notified.push(text.clone());
+                    if !Self::is_sub_agent_notification(&text) {
+                        let block_idx = self.blocks.len();
+                        self.blocks.push(Block::Notification {
+                            text: text.clone(),
+                            time: Some(time).filter(|t| !t.is_empty()),
+                            open: false,
+                        });
+                        self.queued_notifications
+                            .push(QueuedNotification { text, block_idx });
+                        self.transcript_dirty = true;
+                    }
                 }
             }
             // What Rune told the model behind the conversation draws nothing:
@@ -4936,23 +5071,13 @@ impl App {
                     if let Some(t) = text {
                         self.adopt_or_draw_user(session, turn, t, media, time);
                     }
+                } else if let (Some(t), true) = (&text, notification) {
+                    // Process notification adoption before the `turn <= stored_turn`
+                    // guard because in-turn notifications share the active turn number.
+                    self.adopt_or_draw_notification(t.clone(), time);
                 } else if turn <= self.stored_turn {
                     // Already drawn from the stored conversation (see
                     // `stored_turn`): the turn starts, its message is on screen.
-                } else if let (Some(t), true) = (&text, notification) {
-                    // Rune's own notification opens this turn: drawn as one, the
-                    // engine's word on what it is, never the user's words — once:
-                    // a notification shown when it was raised is the same one.
-                    if let Some(at) = self.notified.iter().position(|shown| shown == t) {
-                        self.notified.remove(at);
-                    } else if !Self::is_sub_agent_notification(t) {
-                        self.blocks.push(Block::Notification {
-                            text: t.clone(),
-                            time: Some(time),
-                            open: false,
-                        });
-                        self.transcript_dirty = true;
-                    }
                 } else if let Some(t) = text {
                     self.adopt_or_draw_user(session, turn, t, media, time);
                 }
@@ -4979,8 +5104,8 @@ impl App {
                 if self.label.is_empty() {
                     self.label = "Thinking".into();
                 }
-                if let Some(queued) = &self.queued_prompt {
-                    let limit = queued.first_user_block.min(self.blocks.len());
+                let limit = self.live_tail_limit();
+                if limit < self.blocks.len() {
                     if let Some(at) = self.blocks[..limit]
                         .iter()
                         .position(|b| matches!(b, Block::Thinking { round: r, .. } if *r == round))
@@ -5467,12 +5592,7 @@ impl App {
                 // What the failed attempt said sits where the stream's blocks
                 // go — before any message waiting for the turn, which is drawn
                 // after them — so that is where it is taken away from.
-                let mut end = self
-                    .queued_prompt
-                    .as_ref()
-                    .map_or(self.blocks.len(), |queued| {
-                        queued.first_user_block.min(self.blocks.len())
-                    });
+                let mut end = self.live_tail_limit();
                 while end > 0
                     && match &self.blocks[end - 1] {
                         Block::Text { .. } | Block::Thinking { .. } => true,
@@ -5484,6 +5604,9 @@ impl App {
                     end -= 1;
                     if let Some(queued) = &mut self.queued_prompt {
                         queued.first_user_block = queued.first_user_block.saturating_sub(1);
+                    }
+                    for qn in &mut self.queued_notifications {
+                        qn.block_idx = qn.block_idx.saturating_sub(1);
                     }
                 }
                 self.label.clear();
@@ -5576,6 +5699,7 @@ impl App {
                 self.rewind_armed = None;
                 self.stored_turn = self.stored_turn.min(turn);
                 self.queued_prompt = None;
+                self.queued_notifications.clear();
                 self.rewind_turns.retain(|t| t.turn <= turn);
                 if self.panel == Panel::Rewind {
                     self.show_panel(Panel::None);
@@ -5614,6 +5738,7 @@ impl App {
                     self.busy = false;
                     self.stored_turn = 0;
                     self.queued_prompt = None;
+                    self.queued_notifications.clear();
                     self.composition = composer::State::default();
                     self.input_editor.reset();
                     self.input.clear();
@@ -5882,6 +6007,7 @@ impl App {
                 self.rewind_armed = None;
                 self.stored_turn = self.stored_turn.min(turn);
                 self.queued_prompt = None;
+                self.queued_notifications.clear();
                 if let Some(fc) = data.get("file_changes").and_then(|v| v.as_array()) {
                     self.file_changes = fc.clone();
                 }
@@ -5947,7 +6073,7 @@ impl App {
                 }
             }
             Awaiting::Sessions => {
-                self.finish_panel_loading();
+                self.transition = None;
                 let sessions = data["sessions"]
                     .as_array()
                     .into_iter()
@@ -6147,8 +6273,8 @@ impl App {
     }
 
     fn append_text(&mut self, delta: &str) {
-        if let Some(queued) = &self.queued_prompt {
-            let limit = queued.first_user_block.min(self.blocks.len());
+        let limit = self.live_tail_limit();
+        if limit < self.blocks.len() {
             if limit > 0 && matches!(self.blocks[limit - 1], Block::Text { .. }) {
                 if let Block::Text { text } = &mut self.blocks[limit - 1] {
                     text.push_str(delta);
@@ -8126,5 +8252,363 @@ mod wave3_tests {
         assert!(merged.contains("local"), "local typing survived: {merged}");
         assert!(merged.contains("peer"), "the peer's edit arrived: {merged}");
         assert_eq!(app.composition.authoritative.revision, 4);
+    }
+
+    #[test]
+    fn sub_agent_view_replays_live_events_including_orchestrator_prompt() {
+        let mut app = App::for_test();
+        app.session = Some(7);
+        app.viewing_sub_agent = Some("sa_1".into());
+        let ev1 = serde_json::to_value(Event::TurnStart {
+            session: 7,
+            turn: 1,
+            text: Some("Audit module X thoroughly".into()),
+            notification: false,
+            media: Vec::new(),
+            at: 1_700_000_000_000,
+        })
+        .unwrap();
+        let ev2 = serde_json::to_value(Event::Text {
+            session: 7,
+            delta: "Inspecting module X...".into(),
+        })
+        .unwrap();
+        let view = serde_json::json!({
+            "history": [],
+            "toolcalls": [],
+            "tasks": [],
+            "turn_usage": [],
+            "compactions": [],
+            "live": {
+                "events": [ev1, ev2]
+            }
+        });
+        app.apply_view(&view);
+        assert!(
+            app.blocks.iter().any(
+                |b| matches!(b, Block::User { text, .. } if text == "Audit module X thoroughly")
+            ),
+            "sub-agent live view must replay orchestrator prompt from live.events (blocks={})",
+            app.blocks.len()
+        );
+        assert!(
+            app.blocks.iter().any(
+                |b| matches!(b, Block::Text { text } if text.contains("Inspecting module X..."))
+            ),
+            "sub-agent live view must replay active streaming text (blocks={})",
+            app.blocks.len()
+        );
+    }
+
+    #[test]
+    fn queued_notification_stays_pinned_below_inflight_stream_and_adopts_at_turn_start() {
+        let mut app = App::for_test();
+        app.session = Some(1);
+        app.stored_turn = 1;
+        app.on_event(Event::TurnStart {
+            session: 1,
+            turn: 1,
+            text: Some("Run build".into()),
+            notification: false,
+            media: Vec::new(),
+            at: 1000,
+        });
+        app.on_event(Event::Text {
+            session: 1,
+            delta: "Working part 1".into(),
+        });
+        // Background notification arrives while turn 1 is still in flight.
+        app.on_event(Event::Notification {
+            session: 1,
+            text: "<system_notification>\nShell bg_1 exited 0\n</system_notification>".into(),
+            at: 2000,
+        });
+        // More in-flight streaming arrives after the notification.
+        app.on_event(Event::Text {
+            session: 1,
+            delta: " and part 2".into(),
+        });
+        assert_eq!(app.queued_notifications.len(), 1);
+        assert!(
+            matches!(app.blocks.last(), Some(Block::Notification { text, .. }) if text.contains("bg_1")),
+            "notification must stay pinned below in-flight stream (blocks={})",
+            app.blocks.len()
+        );
+        assert!(
+            matches!(&app.blocks[app.blocks.len() - 2], Block::Text { text } if text == "Working part 1 and part 2"),
+            "in-flight text must stay above pinned notification (blocks={})",
+            app.blocks.len()
+        );
+
+        // Engine drains the notification sharing the active turn number (`turn == stored_turn`).
+        app.on_event(Event::TurnStart {
+            session: 1,
+            turn: 1,
+            text: Some("<system_notification>\nShell bg_1 exited 0\n</system_notification>".into()),
+            notification: true,
+            media: Vec::new(),
+            at: 3000,
+        });
+        assert!(
+            app.queued_notifications.is_empty(),
+            "notification must be adopted even when turn <= stored_turn"
+        );
+        // Subsequent model response goes AFTER the adopted notification.
+        app.on_event(Event::Text {
+            session: 1,
+            delta: "Noted bg_1 finished.".into(),
+        });
+        let kinds: Vec<&str> = app
+            .blocks
+            .iter()
+            .map(|b| match b {
+                Block::Text { .. } => "text",
+                Block::Notification { .. } => "notif",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, vec!["text", "notif", "text"]);
+    }
+
+    #[test]
+    fn queued_prompt_and_queued_notifications_preserve_exact_indices_in_both_orders() {
+        // Order 1: user steer queued first, then background notification arrives;
+        // engine drains notification first, then user steer.
+        let mut app = App::for_test();
+        app.session = Some(1);
+        app.stored_turn = 1;
+        app.on_event(Event::Text {
+            session: 1,
+            delta: "Stream A".into(),
+        });
+        app.push_queued_steer(
+            Block::user_timed("Follow-up steer", Some("10:00".into()), Vec::new()),
+            QueuedSteer {
+                text: "Follow-up steer".into(),
+                manual_shell: false,
+                remote: false,
+                pending_id: None,
+            },
+        );
+        app.on_event(Event::Notification {
+            session: 1,
+            text: "<system_notification>\nJob 1 done\n</system_notification>".into(),
+            at: 2000,
+        });
+        // Stream continues in flight: must insert above both steer and notification.
+        app.on_event(Event::Text {
+            session: 1,
+            delta: " + more".into(),
+        });
+        assert_eq!(app.queued_prompt.as_ref().unwrap().first_user_block, 1);
+        assert_eq!(app.queued_notifications[0].block_idx, 2);
+
+        // Engine drains notification first -> relocates above queued steer.
+        app.on_event(Event::TurnStart {
+            session: 1,
+            turn: 1,
+            text: Some("<system_notification>\nJob 1 done\n</system_notification>".into()),
+            notification: true,
+            media: Vec::new(),
+            at: 2500,
+        });
+        assert!(app.queued_notifications.is_empty());
+        assert_eq!(
+            app.queued_prompt.as_ref().unwrap().first_user_block,
+            2,
+            "first_user_block must shift right after notification adoption"
+        );
+        // Response to notification inserts above queued steer.
+        app.on_event(Event::Text {
+            session: 1,
+            delta: "Ack job 1".into(),
+        });
+        assert_eq!(app.queued_prompt.as_ref().unwrap().first_user_block, 3);
+        // Engine drains steer -> adopts at exact index 3.
+        app.on_event(Event::TurnStart {
+            session: 1,
+            turn: 2,
+            text: Some("Follow-up steer".into()),
+            notification: false,
+            media: Vec::new(),
+            at: 3000,
+        });
+        assert!(app.queued_prompt.is_none());
+        let order1: Vec<&str> = app
+            .blocks
+            .iter()
+            .map(|b| match b {
+                Block::Text { text } if text.starts_with("Stream A") => "stream1",
+                Block::Notification { .. } => "notif",
+                Block::Text { text } if text == "Ack job 1" => "stream2",
+                Block::User { text, .. } if text == "Follow-up steer" => "steer",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(order1, vec!["stream1", "notif", "stream2", "steer"]);
+
+        // Order 2: background notification arrives first, then user steer is queued;
+        // stream emits more text, then engine drains notification, then steer.
+        let mut app2 = App::for_test();
+        app2.session = Some(2);
+        app2.stored_turn = 1;
+        app2.on_event(Event::Text {
+            session: 2,
+            delta: "Stream B".into(),
+        });
+        app2.on_event(Event::Notification {
+            session: 2,
+            text: "<system_notification>\nJob 2 done\n</system_notification>".into(),
+            at: 2000,
+        });
+        app2.push_queued_steer(
+            Block::user_timed("Second steer", Some("10:01".into()), Vec::new()),
+            QueuedSteer {
+                text: "Second steer".into(),
+                manual_shell: false,
+                remote: false,
+                pending_id: None,
+            },
+        );
+        app2.on_event(Event::Text {
+            session: 2,
+            delta: " + tail".into(),
+        });
+        assert_eq!(app2.queued_notifications[0].block_idx, 1);
+        assert_eq!(app2.queued_prompt.as_ref().unwrap().first_user_block, 2);
+
+        app2.on_event(Event::TurnStart {
+            session: 2,
+            turn: 1,
+            text: Some("<system_notification>\nJob 2 done\n</system_notification>".into()),
+            notification: true,
+            media: Vec::new(),
+            at: 2500,
+        });
+        assert!(app2.queued_notifications.is_empty());
+        assert_eq!(app2.queued_prompt.as_ref().unwrap().first_user_block, 2);
+        app2.on_event(Event::Text {
+            session: 2,
+            delta: "Ack job 2".into(),
+        });
+        assert_eq!(app2.queued_prompt.as_ref().unwrap().first_user_block, 3);
+        app2.on_event(Event::TurnStart {
+            session: 2,
+            turn: 2,
+            text: Some("Second steer".into()),
+            notification: false,
+            media: Vec::new(),
+            at: 3000,
+        });
+        assert!(app2.queued_prompt.is_none());
+        let order2: Vec<&str> = app2
+            .blocks
+            .iter()
+            .map(|b| match b {
+                Block::Text { text } if text.starts_with("Stream B") => "stream1",
+                Block::Notification { .. } => "notif",
+                Block::Text { text } if text == "Ack job 2" => "stream2",
+                Block::User { text, .. } if text == "Second steer" => "steer",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(order2, vec!["stream1", "notif", "stream2", "steer"]);
+    }
+
+    /// The stored conversation already draws a background notification. A view
+    /// reload that replays the engine's `turn_start` — and, for a wake raised
+    /// mid-run, the `notification` that carried it — must consume the entry
+    /// recorded from history instead of drawing the block a second time.
+    #[test]
+    fn replayed_notification_events_draw_the_stored_block_only_once() {
+        let framed = "<system_notification>\nShell bg_1 exited 0\n</system_notification>";
+        let count = |app: &App| {
+            app.blocks
+                .iter()
+                .filter(|b| matches!(b, Block::Notification { text, .. } if text.contains("bg_1")))
+                .count()
+        };
+
+        // Idle path: the notification opens its own turn, so only the drain's
+        // `turn_start { notification: true }` is replayed after the row was
+        // stored — drawing it again would duplicate the stored block.
+        let mut idle = App::for_test();
+        let session = idle.session.unwrap();
+        idle.apply_view(&serde_json::json!({
+            "session": session,
+            "history": [
+                {"id": 1, "turn": 1, "role": "user", "content": "start the task",
+                 "media": [], "created_at": 1_791_000_000_000i64},
+                {"id": 2, "turn": 1, "role": "context", "content": framed,
+                 "context": {"kind": "notification", "name": "background"},
+                 "media": [], "created_at": 1_791_000_100_000i64}
+            ],
+            "toolcalls": [],
+            "live": {"first_turn": null, "events": [
+                serde_json::to_value(Event::TurnStart {
+                    session,
+                    turn: 1,
+                    text: Some(framed.to_string()),
+                    notification: true,
+                    media: Vec::new(),
+                    at: 1_791_000_100_000,
+                })
+                .unwrap()
+            ]},
+        }));
+        assert_eq!(
+            count(&idle),
+            1,
+            "stored block plus replayed turn_start draws once (blocks={})",
+            idle.blocks.len()
+        );
+
+        // Busy path: the wake was raised (`notification` event, pinned for the
+        // UI) and drained into the active turn; both replay after the row was
+        // stored, in the order the engine emitted them.
+        let mut busy = App::for_test();
+        let session = busy.session.unwrap();
+        busy.apply_view(&serde_json::json!({
+            "session": session,
+            "history": [
+                {"id": 1, "turn": 1, "role": "user", "content": "start the task",
+                 "media": [], "created_at": 1_791_000_000_000i64},
+                {"id": 2, "turn": 1, "role": "context", "content": framed,
+                 "context": {"kind": "notification", "name": "background"},
+                 "media": [], "created_at": 1_791_000_200_000i64}
+            ],
+            "toolcalls": [],
+            "live": {"first_turn": null, "events": [
+                serde_json::to_value(Event::Notification {
+                    session,
+                    text: framed.to_string(),
+                    at: 1_791_000_100_000,
+                })
+                .unwrap(),
+                serde_json::to_value(Event::TurnStart {
+                    session,
+                    turn: 1,
+                    text: Some(framed.to_string()),
+                    notification: true,
+                    media: Vec::new(),
+                    at: 1_791_000_200_000,
+                })
+                .unwrap()
+            ]},
+        }));
+        assert_eq!(
+            count(&busy),
+            1,
+            "stored block plus replayed notification and turn_start draws once (blocks={})",
+            busy.blocks.len()
+        );
+        assert!(
+            busy.queued_notifications.is_empty(),
+            "the replayed wake must not re-queue an already stored block"
+        );
+        assert!(
+            !busy.notified.iter().any(|t| t.contains("bg_1")),
+            "the replayed turn_start must consume the entry recorded from history"
+        );
     }
 }

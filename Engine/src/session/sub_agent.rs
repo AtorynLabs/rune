@@ -264,11 +264,25 @@ struct SubAgentEntry {
     stopped_by_parent: bool,
     pending_perm: Option<PendingApproval>,
     background: Arc<BackgroundTaskManager>,
+    unread_wake: Option<String>,
 }
 
 impl SubAgentEntry {
     fn meta_path(&self) -> PathBuf {
         self.dir.join("meta.json")
+    }
+
+    fn steers_path(&self) -> PathBuf {
+        self.dir.join("steers.json")
+    }
+
+    fn save_steers(&self) {
+        let path = self.steers_path();
+        if self.steers.is_empty() {
+            let _ = fs::remove_file(&path);
+        } else {
+            let _ = write_json_atomic(&path, &self.steers);
+        }
     }
 
     fn session_jsonl_path(&self) -> PathBuf {
@@ -742,6 +756,7 @@ impl SubAgentManager {
                 stopped_by_parent: false,
                 pending_perm: None,
                 background,
+                unread_wake: None,
             };
             entry.append_message(new_stored_message(
                 1,
@@ -828,92 +843,111 @@ impl SubAgentManager {
         log_lines: usize,
         include_tool_details: bool,
     ) -> Result<Value> {
-        let entries = panic::lock(&self.entries);
-        let matched: Vec<&SubAgentEntry> = match target.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(t) => entries
-                .iter()
-                .filter(|e| e.id == t || e.name.eq_ignore_ascii_case(t))
-                .collect(),
-            None => entries.iter().collect(),
-        };
-        if target.is_some() && matched.is_empty() {
-            return Err(Error::NotFound(format!(
-                "no sub-agent matching `{}`",
-                target.unwrap_or("")
-            )));
-        }
-        let now_ms = crate::store::now_ms();
-        let items: Vec<Value> = matched
-            .into_iter()
-            .map(|e| {
-                let logs = e.read_logs(log_lines.min(100));
-                let formatted_logs: Vec<String> = logs
-                    .iter()
-                    .map(|l| format!("[{:?}/{}:{}] {}", l.level, l.source, l.code, l.message))
-                    .collect();
-                let duration_s =
-                    ((e.finished_at.unwrap_or(now_ms) - e.started_at).max(0) / 1000) as u64;
-                let (running_shells, shells) = e.background.snapshot();
-                let tool_calls: Vec<Value> = e
-                    .toolcalls
-                    .iter()
-                    .rev()
-                    .take(50)
-                    .rev()
-                    .map(|tc| {
-                        if include_tool_details {
-                            json!({
-                                "id": tc.id,
-                                "turn": tc.turn,
-                                "name": tc.name,
-                                "action": tc.action,
-                                "ok": tc.ok,
-                                "status": tc.status,
-                                "code": tc.code,
-                                "summary": tc.summary,
-                                "started_at": tc.started_at,
-                                "ended_at": tc.ended_at,
-                            })
-                        } else {
-                            json!({
-                                "name": tc.name,
-                                "action": tc.action,
-                                "ok": tc.ok,
-                            })
+        let mut to_withdraw: Vec<String> = Vec::new();
+        let items: Vec<Value> = {
+            let mut entries = panic::lock(&self.entries);
+            let matched: Vec<&mut SubAgentEntry> =
+                match target.map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(t) => entries
+                        .iter_mut()
+                        .filter(|e| e.id == t || e.name.eq_ignore_ascii_case(t))
+                        .collect(),
+                    None => entries.iter_mut().collect(),
+                };
+            if target.is_some() && matched.is_empty() {
+                return Err(Error::NotFound(format!(
+                    "no sub-agent matching `{}`",
+                    target.unwrap_or("")
+                )));
+            }
+            let now_ms = crate::store::now_ms();
+            matched
+                .into_iter()
+                .map(|e| {
+                    if matches!(
+                        e.status.as_str(),
+                        "done" | "error" | "stopped" | "interrupted"
+                    ) {
+                        if let Some(wake) = e.unread_wake.take() {
+                            to_withdraw.push(wake);
                         }
+                    }
+                    let logs = e.read_logs(log_lines.min(100));
+                    let formatted_logs: Vec<String> = logs
+                        .iter()
+                        .map(|l| format!("[{:?}/{}:{}] {}", l.level, l.source, l.code, l.message))
+                        .collect();
+                    let duration_s =
+                        ((e.finished_at.unwrap_or(now_ms) - e.started_at).max(0) / 1000) as u64;
+                    let (running_shells, shells) = e.background.snapshot();
+                    let tool_calls: Vec<Value> = e
+                        .toolcalls
+                        .iter()
+                        .rev()
+                        .take(50)
+                        .rev()
+                        .map(|tc| {
+                            if include_tool_details {
+                                json!({
+                                    "id": tc.id,
+                                    "turn": tc.turn,
+                                    "name": tc.name,
+                                    "action": tc.action,
+                                    "ok": tc.ok,
+                                    "status": tc.status,
+                                    "code": tc.code,
+                                    "summary": tc.summary,
+                                    "started_at": tc.started_at,
+                                    "ended_at": tc.ended_at,
+                                })
+                            } else {
+                                json!({
+                                    "name": tc.name,
+                                    "action": tc.action,
+                                    "ok": tc.ok,
+                                })
+                            }
+                        })
+                        .collect();
+                    json!({
+                        "id": e.id,
+                        "name": e.name,
+                        "model": e.model,
+                        "mode": e.mode.as_str(),
+                        "path": e.path,
+                        "status": e.status,
+                        "step": e.step,
+                        "step_warning": e.step_warning,
+                        "tok_in": e.tok_in,
+                        "tok_out": e.tok_out,
+                        "cache_in": e.cache_in,
+                        "context_used": e.context_used,
+                        "cost_usd": e.cost_known.then_some(e.cost_usd),
+                        "duration_s": duration_s,
+                        "files_modified": e.files_modified,
+                        "started_at": e.started_at,
+                        "finished_at": e.finished_at,
+                        "error": e.error,
+                        "summary": e.summary,
+                        "tasks": e.tasks,
+                        "pending_permission": e.pending_perm.as_ref().map(|p| &p.info),
+                        "running_shells": running_shells,
+                        "shells": shells,
+                        "tool_calls": tool_calls,
+                        "compactions": e.compactions.len(),
+                        "log_path": e.logs_jsonl_path().display().to_string(),
+                        "recent_logs": formatted_logs,
                     })
-                    .collect();
-                json!({
-                    "id": e.id,
-                    "name": e.name,
-                    "model": e.model,
-                    "mode": e.mode.as_str(),
-                    "path": e.path,
-                    "status": e.status,
-                    "step": e.step,
-                    "step_warning": e.step_warning,
-                    "tok_in": e.tok_in,
-                    "tok_out": e.tok_out,
-                    "cache_in": e.cache_in,
-                    "context_used": e.context_used,
-                    "cost_usd": e.cost_known.then_some(e.cost_usd),
-                    "duration_s": duration_s,
-                    "files_modified": e.files_modified,
-                    "started_at": e.started_at,
-                    "finished_at": e.finished_at,
-                    "error": e.error,
-                    "summary": e.summary,
-                    "tasks": e.tasks,
-                    "pending_permission": e.pending_perm.as_ref().map(|p| &p.info),
-                    "running_shells": running_shells,
-                    "shells": shells,
-                    "tool_calls": tool_calls,
-                    "compactions": e.compactions.len(),
-                    "log_path": e.logs_jsonl_path().display().to_string(),
-                    "recent_logs": formatted_logs,
                 })
-            })
-            .collect();
+                .collect()
+        };
+        if !to_withdraw.is_empty() {
+            if let Some(notifier) = panic::lock(&self.notifier).clone() {
+                for wake in to_withdraw {
+                    let _ = notifier.withdraw(&wake);
+                }
+            }
+        }
         Ok(json!({ "sub_agents": items }))
     }
 
@@ -1091,6 +1125,7 @@ impl SubAgentManager {
                 )));
             }
             entry.steers.push(message.to_string());
+            entry.save_steers();
             let _ = entry.append_log_entry(
                 LogLevel::Info,
                 "sub_agent",
@@ -1261,6 +1296,7 @@ impl SubAgentManager {
                     entry.summary = None;
                     entry.warned_step = false;
                     entry.pending_perm = None;
+                    entry.unread_wake = None;
                     entry.turn_seq += 1;
                     let turn = entry.turn_seq;
                     let follow_up = prompt
@@ -1547,6 +1583,7 @@ impl SubAgentManager {
                 entry.step += 1;
                 let steers = std::mem::take(&mut entry.steers);
                 if !steers.is_empty() {
+                    entry.save_steers();
                     entry.turn_seq += 1;
                     let t = entry.turn_seq;
                     let combined = steers.join("\n");
@@ -2444,7 +2481,16 @@ impl SubAgentManager {
             );
         }
         if !stopped_by_parent {
-            self.wake_parent(wake_msg);
+            let framed = format!("<system_notification>\n{wake_msg}\n</system_notification>");
+            {
+                let mut entries = panic::lock(&self.entries);
+                if let Some(entry) = entries.iter_mut().find(|e| e.id == sa_id) {
+                    entry.unread_wake = Some(framed.clone());
+                }
+            }
+            if let Some(notifier) = panic::lock(&self.notifier).clone() {
+                notifier.notify(framed);
+            }
         }
     }
 
@@ -3008,6 +3054,11 @@ fn load_persisted_entries(log_dir: &Path) -> (Vec<SubAgentEntry>, u64) {
         let _ = fs::create_dir_all(&results_dir);
         let background = Arc::new(BackgroundTaskManager::new());
         background.set_journal(SubAgentBgJournal::new(dir.join("background_tasks.jsonl")));
+        background.settle_unreported();
+        let steers: Vec<String> = fs::read_to_string(dir.join("steers.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
 
         let was_active = matches!(meta.status.as_str(), "running" | "waiting_permission");
         if was_active {
@@ -3072,11 +3123,12 @@ fn load_persisted_entries(log_dir: &Path) -> (Vec<SubAgentEntry>, u64) {
             turn_seq,
             msg_seq,
             compaction_seq,
-            steers: Vec::new(),
+            steers,
             cancel: Arc::new(AtomicBool::new(false)),
             stopped_by_parent: false,
             pending_perm: None,
             background,
+            unread_wake: None,
         });
     }
     loaded.sort_by_key(|e| e.started_at);
@@ -3592,6 +3644,7 @@ mod tests {
                 stopped_by_parent: false,
                 pending_perm: None,
                 background: bg,
+                unread_wake: None,
             });
         }
 
@@ -3684,6 +3737,7 @@ mod tests {
                 stopped_by_parent: false,
                 pending_perm: None,
                 background: Arc::new(BackgroundTaskManager::new()),
+                unread_wake: None,
             };
             entry.append_toolcall(StoredTool {
                 shell: None,
@@ -3728,6 +3782,189 @@ mod tests {
         assert_eq!(tc["summary"], "provider timeout");
         assert_eq!(tc["code"], "network");
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sub_agent_persists_steers_and_restores_background_tasks_on_reload() {
+        let base = std::env::temp_dir().join(format!(
+            "rune-sa-steers-bg-reload-{}",
+            crate::store::now_ms()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("sub_agents");
+        let sa_dir = root.join("sa_1");
+        fs::create_dir_all(sa_dir.join("tools_result")).unwrap();
+
+        let mgr = SubAgentManager::new(1, root.clone());
+        {
+            let mut entries = panic::lock(&mgr.entries);
+            let bg = Arc::new(BackgroundTaskManager::new());
+            bg.set_journal(SubAgentBgJournal::new(
+                sa_dir.join("background_tasks.jsonl"),
+            ));
+            let entry = SubAgentEntry {
+                id: "sa_1".into(),
+                dir: sa_dir.clone(),
+                results_dir: sa_dir.join("tools_result"),
+                name: "builder".into(),
+                model: "openai:gpt-5".into(),
+                mode: SubAgentMode::ReadWrite,
+                path: None,
+                task: "Build project".into(),
+                status: "running".into(),
+                step: 1,
+                step_warning: None,
+                warned_step: false,
+                tok_in: 0,
+                tok_out: 0,
+                cache_in: 0,
+                context_used: 0,
+                cost_usd: 0.0,
+                cost_known: false,
+                priced_calls: 0,
+                unpriced_calls: 0,
+                files_modified: Vec::new(),
+                started_at: 1000,
+                finished_at: None,
+                error: None,
+                summary: None,
+                tasks: Vec::new(),
+                rows: Vec::new(),
+                toolcalls: Vec::new(),
+                compactions: Vec::new(),
+                turn_seq: 1,
+                msg_seq: 0,
+                compaction_seq: 0,
+                steers: Vec::new(),
+                cancel: Arc::new(AtomicBool::new(false)),
+                stopped_by_parent: false,
+                pending_perm: None,
+                background: bg,
+                unread_wake: None,
+            };
+            entry.save_meta();
+            entries.push(entry);
+        }
+
+        // Write a background task journal record simulating an interrupted shell before reboot.
+        let bg_journal_path = sa_dir.join("background_tasks.jsonl");
+        let bg_record = BackgroundRecord::Started {
+            task_id: "bg_1".into(),
+            pid: 999_999_999,
+            command: "sleep 60".into(),
+            out_file: sa_dir.join("tools_result/bg_1.out"),
+            started_at: 1000,
+            identity: None,
+            tree: None,
+        };
+        let line = serde_json::to_string(&bg_record).unwrap();
+        fs::write(&bg_journal_path, format!("{line}\n")).unwrap();
+
+        // Queue a steer and confirm steers.json is persisted atomically.
+        mgr.send_steer("sa_1", "Check edge case 2").unwrap();
+        assert!(sa_dir.join("steers.json").exists());
+
+        // Reload from disk (simulating crash/reboot recovery).
+        let reloaded = SubAgentManager::new(1, root);
+        let entries = panic::lock(&reloaded.entries);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].status, "interrupted");
+        assert_eq!(entries[0].steers, vec!["Check edge case 2".to_string()]);
+        let (_, shells) = entries[0].background.snapshot();
+        assert!(
+            !shells.is_empty(),
+            "background_tasks.jsonl must be restored and settled on reload"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sub_agent_status_withdraws_unread_completion_wake_to_prevent_duplicate() {
+        struct RecordingNotifier {
+            notified: Mutex<Vec<String>>,
+            withdrawn: Mutex<Vec<String>>,
+        }
+        impl SessionWakeNotifier for RecordingNotifier {
+            fn notify(&self, text: String) {
+                panic::lock(&self.notified).push(text);
+            }
+            fn withdraw(&self, text: &str) -> bool {
+                panic::lock(&self.withdrawn).push(text.to_string());
+                true
+            }
+        }
+
+        let base =
+            std::env::temp_dir().join(format!("rune-sa-withdraw-wake-{}", crate::store::now_ms()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("sub_agents");
+        let sa_dir = root.join("sa_1");
+        fs::create_dir_all(sa_dir.join("tools_result")).unwrap();
+
+        let mgr = SubAgentManager::new(1, root);
+        let notifier = Arc::new(RecordingNotifier {
+            notified: Mutex::new(Vec::new()),
+            withdrawn: Mutex::new(Vec::new()),
+        });
+        *panic::lock(&mgr.notifier) = Some(notifier.clone());
+
+        let framed =
+            "<system_notification>\nSub-agent auditor finished\n</system_notification>".to_string();
+        {
+            let mut entries = panic::lock(&mgr.entries);
+            entries.push(SubAgentEntry {
+                id: "sa_1".into(),
+                dir: sa_dir.clone(),
+                results_dir: sa_dir.join("tools_result"),
+                name: "auditor".into(),
+                model: "openai:gpt-5".into(),
+                mode: SubAgentMode::ReadOnly,
+                path: None,
+                task: "Audit".into(),
+                status: "done".into(),
+                step: 2,
+                step_warning: None,
+                warned_step: false,
+                tok_in: 100,
+                tok_out: 50,
+                cache_in: 0,
+                context_used: 100,
+                cost_usd: 0.0,
+                cost_known: false,
+                priced_calls: 0,
+                unpriced_calls: 0,
+                files_modified: Vec::new(),
+                started_at: 1000,
+                finished_at: Some(2000),
+                error: None,
+                summary: Some("Audit complete.".into()),
+                tasks: Vec::new(),
+                rows: Vec::new(),
+                toolcalls: Vec::new(),
+                compactions: Vec::new(),
+                turn_seq: 1,
+                msg_seq: 0,
+                compaction_seq: 0,
+                steers: Vec::new(),
+                cancel: Arc::new(AtomicBool::new(false)),
+                stopped_by_parent: false,
+                pending_perm: None,
+                background: Arc::new(BackgroundTaskManager::new()),
+                unread_wake: Some(framed.clone()),
+            });
+        }
+
+        let res = mgr.status(Some("sa_1"), 10, false).unwrap();
+        assert_eq!(res["sub_agents"][0]["summary"], "Audit complete.");
+        assert_eq!(
+            *panic::lock(&notifier.withdrawn),
+            vec![framed],
+            "sub_agent_status must withdraw unread terminal wake notification"
+        );
+        // Second call does not withdraw again.
+        let _ = mgr.status(Some("sa_1"), 10, false).unwrap();
+        assert_eq!(panic::lock(&notifier.withdrawn).len(), 1);
         let _ = fs::remove_dir_all(&base);
     }
 }

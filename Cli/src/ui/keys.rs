@@ -2363,6 +2363,7 @@ impl App {
                 .any(|request| matches!(request, Awaiting::Sessions))
         {
             self.show_panel(Panel::None);
+            self.transition = None;
             self.clear_status();
             return;
         }
@@ -2791,38 +2792,7 @@ impl App {
             super::draw::Hit::Rewind(index) => super::rewind::click(self, index, d),
             // A thought or tool step opens and closes where it was pressed.
             super::draw::Hit::Block(at) => self.open_block(at),
-            super::draw::Hit::SubAgentStep(at, worker) => {
-                if let Some(Block::Tool(tool)) = self.blocks.get_mut(at) {
-                    if tool.open {
-                        // Block-level expand (`tool.open == true`) previously
-                        // locked every worker open even when clicked again.
-                        // Convert to per-worker state with the clicked worker
-                        // collapsed so every click always toggles cleanly.
-                        let parsed_raw: Option<serde_json::Value> = if tool.args.is_none() {
-                            serde_json::from_str(&tool.raw).ok()
-                        } else {
-                            None
-                        };
-                        let count = tool
-                            .args
-                            .as_ref()
-                            .or(parsed_raw.as_ref())
-                            .and_then(|v| v.get("agents"))
-                            .and_then(|v| v.as_array())
-                            .map_or(0, Vec::len);
-                        tool.open = false;
-                        tool.open_items.clear();
-                        for idx in 0..count {
-                            if idx != worker {
-                                tool.open_items.insert(idx);
-                            }
-                        }
-                    } else if !tool.open_items.remove(&worker) {
-                        tool.open_items.insert(worker);
-                    }
-                    self.transcript_dirty = true;
-                }
-            }
+            super::draw::Hit::SubAgentStep(at, _worker) => self.open_block(at),
             super::draw::Hit::Answer(row) => {
                 if self.pending.is_some() {
                     if let Some(at) = self.permission.answer_at(row, col) {
@@ -3940,38 +3910,21 @@ impl App {
             // (Poin 3): `TurnStart` adopts this very block in place and
             // `ToolCall` settles it — no `Block::User`, no duplicate box.
             if self.working() {
-                let user_idx = self.blocks.len();
                 let shell_program = runeengine::tools::terminal::shell(
                     &super::runtime_configuration().text("terminal.shell"),
                 );
                 let shell = runeengine::shell::ShellInfo::new(&shell_program);
-                self.blocks
-                    .push(Block::of(Tool::queued_manual(&text, Some(shell))));
-                self.transcript_dirty = true;
+                let block = Block::of(Tool::queued_manual(&text, Some(shell)));
                 let steer = super::QueuedSteer {
                     text: text.clone(),
                     manual_shell: true,
                     remote: false,
                     pending_id: None,
                 };
-                match &mut self.queued_prompt {
-                    Some(queued) => queued.steers.push(steer),
-                    None => {
-                        self.queued_prompt = Some(super::QueuedPrompt {
-                            steers: vec![steer],
-                            first_user_block: user_idx,
-                        })
-                    }
-                }
+                self.push_queued_steer(block, steer);
             }
         } else {
-            let user_idx = self.blocks.len();
-            self.blocks.push(Block::user_timed(
-                text.clone(),
-                Some(super::term::now_hm()),
-                media.clone(),
-            ));
-            self.transcript_dirty = true;
+            let block = Block::user_timed(text.clone(), Some(super::term::now_hm()), media.clone());
             // Every message goes the one way: the engine admits it — a turn of its
             // own, or a wait for the work in progress — so it is drawn as waiting
             // until the engine says it has taken it, whatever this window believes
@@ -3982,15 +3935,7 @@ impl App {
                 remote: false,
                 pending_id: None,
             };
-            match &mut self.queued_prompt {
-                Some(queued) => queued.steers.push(steer),
-                None => {
-                    self.queued_prompt = Some(super::QueuedPrompt {
-                        steers: vec![steer],
-                        first_user_block: user_idx,
-                    })
-                }
-            }
+            self.push_queued_steer(block, steer);
         }
         let active_branch = self.active_branch.clone();
         self.request(
@@ -4338,7 +4283,7 @@ impl App {
             "session" => {
                 let project = self.project.clone();
                 self.show_panel(Panel::None);
-                self.begin_panel_loading("Loading sessions…");
+                self.begin_transition("Loading sessions…", std::time::Duration::ZERO);
                 self.request(d, Awaiting::Sessions, |id| Command::SessionList {
                     id,
                     project: Some(project),
@@ -9079,14 +9024,13 @@ mod tests {
         let Block::Tool(t) = &app.blocks[0] else {
             panic!("expected tool");
         };
-        assert!(!t.open, "worker click unlocks block-level tool.open");
         assert!(
-            !t.open_items.contains(&0),
-            "clicked worker 0 must collapse cleanly"
+            !t.open,
+            "worker click toggles entire spawn_sub_agent block closed"
         );
         assert!(
-            t.open_items.contains(&1),
-            "sibling worker 1 stays open independently"
+            t.open_items.is_empty(),
+            "uniform spawn_sub_agent toggle does not keep per-worker open_items overrides"
         );
         d.engine.shutdown();
     }

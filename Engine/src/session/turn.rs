@@ -2174,16 +2174,54 @@ fn history(
 
     let mut out = Vec::new();
     if let Some(compaction) = compaction {
+        let (session_dir, attachments_dir) = {
+            let db = panic::lock(&rt.db);
+            (db.jsonl.session_dir(st.id), db.jsonl.attachments_dir(st.id))
+        };
+        let compacted_rows: Vec<&crate::store::sessions::Message> = transcript
+            .iter()
+            .filter(|m| m.id <= compaction.through_id)
+            .collect();
+        let mut provenance = format!(
+            "Original transcript: {}\nCompaction history: {}",
+            session_dir.join("session.jsonl").display(),
+            session_dir.join("compactions.jsonl").display()
+        );
+        let mut seen_paths = std::collections::HashSet::new();
+        let mut att_lines = Vec::new();
+        for row in &compacted_rows {
+            for att in &row.media {
+                if seen_paths.insert(att.path.clone()) {
+                    att_lines.push(format!("- {} ({}): {}", att.name, att.mime, att.path));
+                }
+            }
+        }
+        if !att_lines.is_empty() {
+            provenance.push_str("\nCompacted attachments:\n");
+            provenance.push_str(&att_lines.join("\n"));
+        }
+        let body = if compaction.summary.trim().is_empty() {
+            provenance
+        } else {
+            format!("{provenance}\n\n{}", compaction.summary)
+        };
         let mut opening = crate::frame::block(
             "session_summary",
             &[("note", "the earlier conversation, compressed by Rune")],
-            &compaction.summary,
+            &body,
         );
         if !compaction.context.is_empty() {
             opening.push_str("\n\n");
             opening.push_str(&compaction.context);
         }
-        out.push(Message::user(opening));
+        let mut carried_media = super::compact_input::collect_media(&compacted_rows);
+        if !carried_media.is_empty() {
+            let original = |sha: &str| st.checkpoints.original(sha);
+            for att in &mut carried_media {
+                att.settle(&attachments_dir, &st.attachment_prints, &original);
+            }
+        }
+        out.push(Message::user(opening).with_media(carried_media));
     }
     // The one copy a round makes: of the rows that are sent, nothing else.
     let rows = super::context::reading_order(
@@ -2304,14 +2342,15 @@ fn settle_media(
     let max_files = rt.limits.config.number("attachments.max_history_files") as usize;
     let mut evicted_names = Vec::new();
     for (i, index) in crate::media::evictions(out, current, budget, max_files) {
-        let Some(&message) = i.checked_sub(first_row).and_then(|k| ids.get(k)) else {
-            continue;
-        };
-        panic::lock(&rt.db)
-            .jsonl
-            .append_eviction(st.id, &MediaEviction { message, index })?;
-        out[i].media[index].evicted = true;
-        evicted_names.push(out[i].media[index].name.clone());
+        if let Some(&message) = i.checked_sub(first_row).and_then(|k| ids.get(k)) {
+            panic::lock(&rt.db)
+                .jsonl
+                .append_eviction(st.id, &MediaEviction { message, index })?;
+        }
+        if let Some(att) = out.get_mut(i).and_then(|m| m.media.get_mut(index)) {
+            att.evicted = true;
+            evicted_names.push(att.name.clone());
+        }
     }
     if !evicted_names.is_empty() {
         super::log::info(
@@ -2989,6 +3028,230 @@ mod tests {
                 .contains("its execution result follows separately"),
             "{}",
             out[2].content
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn compacted_history_prepends_os_aware_transcript_paths_and_carries_over_media() {
+        use crate::checkpoint::Checkpoints;
+        use crate::jail::Jail;
+        use crate::memory::Memory;
+        use crate::perm::{broker::Broker, Gate, Mode};
+        use crate::settings::{providers::preset, ModelSettings, Settings};
+        use crate::store::Db;
+        use std::sync::{Arc, Mutex};
+
+        let base = std::env::temp_dir().join(format!(
+            "rune-turn-compact-provenance-{}",
+            crate::store::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let project = base.join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let db_path = home.join("rune.db");
+
+        let mut cfg = preset("openai").unwrap().build("");
+        cfg.secret = None;
+        let mut tiny_cfg = preset("openai").unwrap().build("");
+        tiny_cfg.name = "tiny".into();
+        tiny_cfg.secret = None;
+        tiny_cfg.max_payload_size = "1B".into();
+        let mut settings_val = Settings::load(&home, &db_path).unwrap();
+        settings_val.providers.list = vec![cfg.clone(), tiny_cfg.clone()];
+        let model_settings = ModelSettings::for_provider(&cfg);
+        let tiny_settings = ModelSettings::for_provider(&tiny_cfg);
+        let settings = Arc::new(Mutex::new(settings_val));
+
+        let config = panic::lock(&settings).config.clone();
+        let limits = Arc::new(crate::limits::Limits::over(config.clone()));
+        let db = Arc::new(Mutex::new(
+            Db::open(&db_path, std::time::Duration::from_secs(10)).unwrap(),
+        ));
+        let registry = Arc::new(crate::tools::Registry::read_only(
+            limits.clone(),
+            settings.clone(),
+        ));
+        let provider = Arc::new(crate::provider::scripted::Scripted::new(Vec::new()));
+        let rt = Runtime {
+            mcp: crate::capabilities::mcp::Runtime::new().unwrap(),
+            db: Arc::clone(&db),
+            registry: Arc::clone(&registry),
+            limits,
+            provider,
+            settings,
+            events: super::super::live::Bus::detached(),
+        };
+
+        let canon = crate::platform::canonical(&project).unwrap();
+        let canonical = canon.to_string_lossy().to_string();
+        let id = panic::lock(&db).create_session(&canonical).unwrap().id;
+        let folder = crate::project::open(&home, &canon).unwrap();
+        let (session_dir, results) = {
+            let d = panic::lock(&db);
+            (
+                d.jsonl.register(id, &canonical).unwrap(),
+                d.jsonl.tools_result_dir(id),
+            )
+        };
+        let scratch = folder.join("scratch").join(id.to_string());
+        let checkpoints = Arc::new(Checkpoints::new(
+            Arc::clone(&db),
+            folder.join("objects"),
+            &rt.limits.config,
+        ));
+        let memory = Memory::new(folder.join("memory"));
+        let jail = Jail::new(&canonical)
+            .unwrap()
+            .with_annex(memory.ensure().unwrap());
+        let gate = Arc::new(Gate::new(
+            Arc::clone(&db),
+            canonical.clone(),
+            Arc::new(Broker::new()),
+        ));
+        let capabilities = crate::capabilities::Capabilities::open(
+            &config.snapshot(),
+            &canon,
+            id,
+            session_dir.join("capabilities.json"),
+            rt.mcp.clone(),
+            None,
+        )
+        .unwrap();
+        let st = SessionState::new(super::super::NewSession {
+            registry: Arc::new(registry.fork()),
+            capabilities,
+            config,
+            id,
+            project: canonical,
+            jail,
+            checkpoints,
+            gate,
+            memory,
+            scratch,
+            results,
+            mode: Mode::Ask,
+            settings: model_settings.clone(),
+            reach: Vec::new(),
+            local_services: false,
+            db: Arc::clone(&db),
+        });
+
+        let txt_path = project.join("requirements.md");
+        std::fs::write(&txt_path, "1. Keep strict provenance").unwrap();
+        let img_path = project.join("mockup.png");
+        std::fs::write(&img_path, vec![0x89, b'P', b'N', b'G', 0, 1, 2, 3]).unwrap();
+
+        let txt_att = crate::media::Attachment {
+            name: "requirements.md".into(),
+            mime: "text/markdown".into(),
+            path: txt_path.display().to_string(),
+            size: 23,
+            ..Default::default()
+        };
+        let img_att = crate::media::Attachment {
+            name: "mockup.png".into(),
+            mime: "image/png".into(),
+            path: img_path.display().to_string(),
+            size: 8,
+            ..Default::default()
+        };
+
+        let transcript = vec![
+            crate::store::sessions::Message {
+                manual_shell: false,
+                work: None,
+                continuation: None,
+                id: 1,
+                turn: 1,
+                role: Role::User,
+                content: "See attached requirements and mockup".into(),
+                tool_call_id: None,
+                tool_name: None,
+                tool_calls: None,
+                reasoning: None,
+                thinking_tokens: None,
+                media: vec![txt_att, img_att],
+                created_at: 1000,
+                context: None,
+            },
+            crate::store::sessions::Message {
+                manual_shell: false,
+                work: None,
+                continuation: None,
+                id: 2,
+                turn: 2,
+                role: Role::User,
+                content: "Continue after compaction".into(),
+                tool_call_id: None,
+                tool_name: None,
+                tool_calls: None,
+                reasoning: None,
+                thinking_tokens: None,
+                media: Vec::new(),
+                created_at: 2000,
+                context: None,
+            },
+        ];
+
+        let compaction = crate::store::jsonl::CompactionRecord {
+            id: "cmp_1".into(),
+            through_id: 1,
+            through_turn: 1,
+            created_turn: 1,
+            after_message_id: 1,
+            summary: "User requests:\n- Keep strict provenance".into(),
+            context: String::new(),
+            created_at: 1500,
+            status: Default::default(),
+            sources: Default::default(),
+        };
+        let out = history(&rt, &st, &model_settings, Some(&compaction), &transcript).unwrap();
+        assert_eq!(out.len(), 2);
+
+        let expected_session_jsonl = session_dir.join("session.jsonl").display().to_string();
+        let expected_compactions_jsonl =
+            session_dir.join("compactions.jsonl").display().to_string();
+        let summary_idx = out[0].content.find("User requests:").expect("summary body");
+        let transcript_idx = out[0]
+            .content
+            .find(&expected_session_jsonl)
+            .expect("OS-aware session.jsonl path");
+        let compactions_idx = out[0]
+            .content
+            .find(&expected_compactions_jsonl)
+            .expect("OS-aware compactions.jsonl path");
+        assert!(
+            transcript_idx < summary_idx && compactions_idx < summary_idx,
+            "provenance header must precede summary body: {}",
+            out[0].content
+        );
+        assert!(
+            out[0].content.contains(&txt_path.display().to_string())
+                && out[0].content.contains(&img_path.display().to_string()),
+            "provenance header must list compacted attachment paths: {}",
+            out[0].content
+        );
+        assert_eq!(out[0].media.len(), 1);
+        assert_eq!(out[0].media[0].name, "mockup.png");
+        assert!(!out[0].media[0].evicted);
+
+        // Edge case (Note #1): when out[0] carried media exceeds provider payload budget,
+        // settle_media marks out[0].media[0].evicted = true in memory without writing
+        // a fake MediaEviction record to JSONL.
+        let mut out_evicted = out.clone();
+        settle_media(&rt, &st, &tiny_settings, &mut out_evicted, 1, &[2]).unwrap();
+        assert!(
+            out_evicted[0].media[0].evicted,
+            "carried media on out[0] must be marked evicted in memory when over payload budget"
+        );
+        let persisted_evictions = panic::lock(&rt.db).jsonl.read_evictions(id).unwrap();
+        assert!(
+            persisted_evictions.is_empty(),
+            "out[0] eviction must not persist a fake message_id into JSONL: {persisted_evictions:?}"
         );
 
         let _ = std::fs::remove_dir_all(&base);
