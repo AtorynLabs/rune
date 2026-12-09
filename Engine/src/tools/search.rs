@@ -49,7 +49,7 @@ impl Tool for SearchText {
                     },
                     "include": {
                         "type": "string",
-                        "description": "Optional glob restricting which files are searched, using the same syntax as `find_files` (`*`, `**`, `?`, `[a-z]`, `{a,b}`, `a|b`), or a single exact file path — e.g. *.{py,sh}, src/server/main.go, or {src,tests}/**/*.rs. Always narrow `include` to a known folder on large repositories so the walk does not hit `scan.max_entries` before reaching your target."
+                        "description": "Optional glob restricting which files are searched, using the same syntax as `find_files` (`*`, `**`, `?`, `[a-z]`, `{a,b}`, `a|b`), or a single exact file path — e.g. *.{py,sh}, src/server/main.go, or {src,tests}/**/*.rs. Always narrow `include` to a known folder on large repositories so the walk does not hit `scan.max_entries` before reaching your target. This is the field that scopes a search to files or folders; search_text has no `path` field."
                     },
                     "exclude": {
                         "type": "string",
@@ -400,6 +400,19 @@ mod tests {
             .unwrap();
         assert!(inc.contains("*.{py,sh}"));
         assert!(inc.contains("{src,tests}/**/*.rs"));
+    }
+
+    /// A weaker model sent `path` to search_text before reading the schema;
+    /// the field that exists says so in its own description (owner,
+    /// 2026-12-09).
+    #[test]
+    fn include_says_it_is_the_scoping_field_and_that_path_does_not_exist() {
+        let tool = SearchText(std::sync::Arc::new(crate::limits::Limits::default()));
+        let decl = tool.declaration();
+        let inc = decl.parameters["properties"]["include"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(inc.contains("no `path` field"), "{inc}");
     }
 
     /// Session 570: `suspend fun call|fun call(` with regex true came back as

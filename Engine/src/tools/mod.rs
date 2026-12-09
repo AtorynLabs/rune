@@ -628,31 +628,47 @@ pub(crate) fn validate_value(schema: &Value, value: &Value) -> Result<()> {
     };
     validator
         .validate(value)
-        .map_err(|e| Error::invalid(correction(&e)))
+        .map_err(|e| Error::invalid(correction(&e, schema)))
 }
 
 /// The call to send, not the rule it broke.
 ///
 /// A tool result is a message to the model, and a rejection that only names the
 /// violated rule leaves it nothing to act on — so it sends the same call again.
-/// Name the violated field without repeating the agent's call-writing rules.
-/// Recovery belongs to the system prompt; the validator supplies only the
-/// specific failure, with values masked so secrets cannot enter its error.
-pub(crate) fn correction(e: &jsonschema::ValidationError<'_>) -> String {
+/// Name the violated field without repeating the agent's call-writing rules:
+/// the schema's own field names are facts this rejection may carry, so a model
+/// that guessed `path` reads the field that exists instead of guessing twice
+/// (owner, 2026-12-09). Recovery belongs to the system prompt; the validator
+/// supplies only the specific failure, with values masked so secrets cannot
+/// enter its error.
+pub(crate) fn correction(e: &jsonschema::ValidationError<'_>, schema: &Value) -> String {
     use jsonschema::error::ValidationErrorKind as Kind;
     match e.kind() {
         Kind::Required { property } => match property.as_str() {
             Some(name) => format!("Required field `{name}` is missing."),
             None => "A required field is missing.".to_string(),
         },
-        Kind::AdditionalProperties { unexpected } => format!(
-            "unknown field(s) {}.",
-            unexpected
+        Kind::AdditionalProperties { unexpected } => {
+            let unknown = unexpected
                 .iter()
                 .map(|f| format!("`{f}`"))
                 .collect::<Vec<_>>()
-                .join(", ")
-        ),
+                .join(", ");
+            let valid = schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .map(|props| {
+                    props
+                        .keys()
+                        .map(|k| format!("`{k}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .filter(|names| !names.is_empty())
+                .map(|names| format!(" Valid fields: {names}."))
+                .unwrap_or_default();
+            format!("unknown field(s) {unknown}.{valid}")
+        }
         // Masked: the reason, never the value — an argument can carry a secret,
         // and this text reaches the audit trail and the screen.
         _ => format!(
@@ -1754,6 +1770,25 @@ mod tests {
             "external schemas are exact"
         );
         assert!(validate_builtin(&schema, &json!({"type":" images "})).is_ok());
+    }
+
+    /// A model that guesses a field name reads the fields that do exist in
+    /// the same rejection: `path` was sent to `search_text` twice before the
+    /// model found `include` (owner, 2026-12-09).
+    #[test]
+    fn an_unknown_field_names_the_fields_that_do_exist() {
+        let registry = Registry::default();
+        let err = registry
+            .get("search_text")
+            .unwrap()
+            .validate(&json!({"action": "search", "pattern": "TODO", "path": "src"}))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("unknown field(s) `path`"), "{err}");
+        assert!(err.contains("Valid fields:"), "{err}");
+        assert!(err.contains("`include`"), "{err}");
+        assert!(err.contains("`exclude`"), "{err}");
     }
 
     #[test]

@@ -4771,6 +4771,10 @@ fn stats(app: &App, width: usize) -> Sink {
 
 /// Cut `s` to at most `cols` terminal columns using three ASCII dots `...` so
 /// a truncated model identifier leaves a clear boundary before `• N Requests`.
+///
+/// Head-first on purpose: a model id reads from its route end, and the unit
+/// and E2E rows both measure plain columns, which `...` keeps equal to bytes
+/// (owner contract, 2026-12-01; verified 2026-12-09).
 fn truncate_dots(s: &str, cols: usize) -> String {
     if ansi::width(s) <= cols {
         return s.to_string();
@@ -5563,20 +5567,10 @@ fn attachment_boxes(
             let name = ansi::tame(&file.name);
             let avail_content = item_w.saturating_sub(3);
             let max_name = avail_content.saturating_sub(2);
-            let name_trunc = if ansi::width(&name) > max_name {
-                let mut label = String::new();
-                for c in name.chars() {
-                    if ansi::width(&label) + ansi::width(&c.to_string())
-                        > max_name.saturating_sub(3)
-                    {
-                        break;
-                    }
-                    label.push(c);
-                }
-                format!("{label}...")
-            } else {
-                name
-            };
+            // The extension is what tells two captures apart, so the chip
+            // cuts the middle of the name and never its tail (owner,
+            // 2026-12-09).
+            let name_trunc = truncate_filename(&name, max_name);
             let name_w = ansi::width(&name_trunc);
             let spaces = avail_content.saturating_sub(name_w);
             let left_p = spaces.div_ceil(2);
@@ -5598,20 +5592,9 @@ fn attachment_boxes(
         for file in files.iter().take(visible) {
             let name = ansi::tame(&file.name);
             let max_name = 20.min(avail.saturating_sub(4));
-            let name_trunc = if ansi::width(&name) > max_name {
-                let mut label = String::new();
-                for c in name.chars() {
-                    if ansi::width(&label) + ansi::width(&c.to_string())
-                        > max_name.saturating_sub(3)
-                    {
-                        break;
-                    }
-                    label.push(c);
-                }
-                format!("{label}...")
-            } else {
-                name
-            };
+            // Same rule as the draft chips: keep the extension, cut the
+            // middle (owner, 2026-12-09).
+            let name_trunc = truncate_filename(&name, max_name);
             let badge = format!("{RULE}[ {TEXT}{name_trunc}{RESET}{RULE} ]{RESET}");
             let box_w = ansi::width(&name_trunc) + 4;
             boxes.push((badge, box_w));
@@ -5677,6 +5660,52 @@ pub fn compute_palette_first(
     scroll.min(max_scroll)
 }
 
+/// How wide the palette's name column may grow.
+///
+/// A row whose name and description both fit the visible line is drawn whole:
+/// the old fixed 35-column reserve was an invisible boundary that cut
+/// `Workspace/Musik` to `Workspace/M…` on a screen wide enough to hold it
+/// (owner, 2026-12-09). When the row genuinely overflows, the name is what
+/// identifies it, so the description yields first — it keeps at most the
+/// 28 columns it used to get, never less than the 20-column floor.
+fn palette_name_col(max_name_w: usize, desc_w: usize, cols: usize) -> usize {
+    let floor = 20;
+    if max_name_w.saturating_add(desc_w).saturating_add(7) <= cols {
+        max_name_w.max(floor)
+    } else {
+        max_name_w.clamp(floor, cols.saturating_sub(7 + desc_w.min(28)).max(floor))
+    }
+}
+
+/// The palette's cut for one row's name when it is wider than its column.
+///
+/// A path keeps its tail — the folder or file is what names the row — with
+/// the directory middle becoming `…`, the way the transcript and the FILE
+/// CHANGE rows truncate one ([`truncate_path`]). A slash row keeps its verb
+/// whole and shrinks only the path after it. Everything else keeps both ends
+/// ([`truncate_filename`]): the head says what the row is, the tail says what
+/// it does. A plain end-cut ran here before, and it is what turned
+/// `Workspace/Musik` into `Workspace/M…` (owner, 2026-12-09).
+fn cut_label(name: &str, budget: usize) -> String {
+    if ansi::width(name) <= budget {
+        return name.to_string();
+    }
+    if let Some(at) = name.find(' ') {
+        if name.starts_with('/') {
+            let head = &name[..=at];
+            let head_w = ansi::width(head);
+            if budget > head_w + 4 {
+                return format!("{head}{}", truncate_path(&name[at + 1..], budget - head_w));
+            }
+        }
+        return truncate_filename(name, budget);
+    }
+    if name.contains(['/', '\\']) {
+        return truncate_path(name, budget);
+    }
+    truncate_filename(name, budget)
+}
+
 /// The command list that opens the moment a line starts with `/`.
 fn palette(app: &App, _inner_w: usize, cols: usize, max_rows: usize, out: &mut Sink) {
     if max_rows == 0 {
@@ -5698,12 +5727,19 @@ fn palette(app: &App, _inner_w: usize, cols: usize, max_rows: usize, out: &mut S
             Some((n, item, name))
         })
         .collect();
-    let name_col_w = visible
-        .iter()
-        .map(|(_, _, name)| name.len())
-        .max()
-        .unwrap_or(22)
-        .clamp(20, cols.saturating_sub(35).max(20));
+    let name_col_w = palette_name_col(
+        visible
+            .iter()
+            .map(|(_, _, name)| ansi::width(name))
+            .max()
+            .unwrap_or(22),
+        visible
+            .iter()
+            .map(|(_, item, _)| ansi::width(item.description_text()))
+            .max()
+            .unwrap_or(0),
+        cols,
+    );
 
     for (n, item, name) in visible {
         let (mark, name_ink, what_ink) = if selected == Some(n) {
@@ -5715,7 +5751,7 @@ fn palette(app: &App, _inner_w: usize, cols: usize, max_rows: usize, out: &mut S
         } else {
             ("   ".to_string(), MUTED.to_string(), MUTED)
         };
-        let padded_name = ansi::pad(&name, name_col_w);
+        let padded_name = ansi::pad(&cut_label(&name, name_col_w), name_col_w);
         let avail_desc = cols.saturating_sub(2 + 3 + name_col_w + 2 + 1);
         let desc = ansi::truncate(item.description_text(), avail_desc);
         let line = format!("  {mark}{name_ink}{padded_name}{RESET}  {what_ink}{desc}{RESET}");
@@ -7578,10 +7614,12 @@ mod tests {
             .unwrap();
         let chips = frame
             .lines()
-            .position(|line| line.contains("A photograph"))
+            .position(|line| line.contains("A phot"))
             .unwrap();
         assert!(chips < input);
-        assert!(frame.contains("..."));
+        let chip = frame.lines().nth(chips).unwrap();
+        assert!(chip.contains('…'), "the chip cuts the middle: {chip}");
+        assert!(chip.contains(".png"), "the extension survives: {chip}");
         app.input = "/".into();
         let frame = screen(&mut app, 32, 120);
         assert!(frame.find("/attach path").unwrap() < frame.find("› /").unwrap());
@@ -14205,6 +14243,50 @@ mod tests {
         );
         assert!(truncated.ends_with("draw.rs"));
         assert!(ansi::width(&truncated) <= 25);
+    }
+
+    #[test]
+    fn palette_name_col_shows_a_row_that_fits_whole() {
+        // `/attach <path>` plus the `folder` description on the owner's
+        // 127-column screen: 101 + 6 + 7 fits, so nothing may be cut — the
+        // fixed 35-column reserve used to be an invisible boundary that
+        // trimmed the folder name even here (owner, 2026-12-09).
+        assert_eq!(palette_name_col(101, 6, 127), 101);
+        // Wide descriptions are shown whole too when the row still fits;
+        // the 20-column floor still applies.
+        assert_eq!(palette_name_col(15, 58, 127), 20);
+    }
+
+    #[test]
+    fn palette_name_col_yields_to_the_name_when_the_row_overflows() {
+        // Overflow: the name keeps priority and the description yields to the
+        // 28 columns it had before, with the 20-column floor intact.
+        assert_eq!(palette_name_col(200, 6, 100), 87);
+        assert_eq!(palette_name_col(200, 58, 60), 25);
+        assert_eq!(palette_name_col(5, 58, 40), 20);
+    }
+
+    #[test]
+    fn cut_label_keeps_the_folder_tail_of_a_path_row() {
+        let label = "/attach ~/.data/Atoryn/Cloud/SeaDriveDev/Workspace/Musik";
+        let cut = cut_label(label, 45);
+        assert!(cut.starts_with("/attach "), "verb kept whole: {cut}");
+        assert!(cut.contains("Musik"), "folder tail kept: {cut}");
+        assert!(ansi::width(&cut) <= 45, "fits the column: {cut}");
+    }
+
+    #[test]
+    fn cut_label_keeps_both_ends_of_a_command() {
+        let cut = cut_label("cargo test --workspace --no-fail-fast", 22);
+        assert!(cut.starts_with("cargo"), "verb kept: {cut}");
+        assert!(cut.contains("fail-fast"), "tail kept: {cut}");
+        assert!(ansi::width(&cut) <= 22, "fits the column: {cut}");
+    }
+
+    #[test]
+    fn cut_label_leaves_a_label_that_fits_untouched() {
+        let label = "/attach Workspace/Musik";
+        assert_eq!(cut_label(label, 40), label);
     }
 
     #[test]

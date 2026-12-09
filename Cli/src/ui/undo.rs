@@ -282,6 +282,19 @@ fn list(doc: &mut Document, app: &App, side: Side, width: usize) {
     }
 }
 
+/// The diff's title row: the file names it, the counts qualify it.
+///
+/// Each half is budgeted on its own — cutting the composed title at the panel
+/// edge took the filename and the arithmetic off the end together, and the
+/// filename is the one part that names the change (owner, 2026-12-09).
+fn diff_title(file: &str, counts: &str, width: usize) -> String {
+    let path_w = width.saturating_sub(ansi::width(counts) + 2).max(8);
+    format!(
+        "{ACCENT}{}{RESET}  {counts}",
+        super::draw::truncate_path(&ansi::plain(file), path_w)
+    )
+}
+
 fn diff(doc: &mut Document, shown: &Shown, side: Side, width: usize) {
     let hunks = shown.diff["hunks"]
         .as_array()
@@ -302,7 +315,7 @@ fn diff(doc: &mut Document, shown: &Shown, side: Side, width: usize) {
         "added": added,
         "removed": removed,
     }));
-    let title = format!("{ACCENT}{}{RESET}  {counts}", ansi::plain(&shown.file));
+    let title = diff_title(&shown.file, &counts, width);
     let span = doc.append("diff:path", vec![ansi::truncate(&title, width)]);
     doc.focus = Some(span);
     doc.append("diff:gap", vec![String::new()]);
@@ -676,6 +689,30 @@ mod tests {
             json!({"path": "notes.md", "change": "created", "added": 25, "removed": 0, "last_at": null}),
             json!({"path": "back.rs", "change": "unchanged", "added": 0, "removed": 0}),
         ]
+    }
+
+    /// The title keeps both halves: the filename names the diff and the
+    /// counts qualify it, so neither may fall off the panel's edge together.
+    #[test]
+    fn the_diff_title_keeps_the_filename_and_the_counts_within_the_width() {
+        let file = "docs/Current/Studio/Complete/2026-09/12-RuneTerminalBoxBorderGlitchAndViewportTruncationFix.md";
+        let counts = "+180 −12";
+        // Wide enough: the filename survives whole beside the counts.
+        let wide = ansi::plain(&diff_title(file, counts, 100));
+        assert!(
+            wide.contains("12-RuneTerminalBoxBorderGlitchAndViewportTruncationFix.md"),
+            "filename kept whole: {wide}"
+        );
+        assert!(wide.contains("+180 −12"), "counts kept: {wide}");
+        // Narrow: the counts never fall off, and the path keeps its extension.
+        let narrow = diff_title(file, counts, 48);
+        let plain = ansi::plain(&narrow);
+        assert!(plain.contains("+180 −12"), "counts kept: {plain}");
+        assert!(plain.contains(".md"), "extension kept: {plain}");
+        assert!(ansi::width(&narrow) <= 48, "fits: {plain}");
+
+        let short = ansi::plain(&diff_title("notes.md", counts, 80));
+        assert_eq!(short, "notes.md  +180 −12");
     }
 
     /// The owner's layout: one header, one line of keys, the warning, then

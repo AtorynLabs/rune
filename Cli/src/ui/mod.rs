@@ -4262,6 +4262,13 @@ impl App {
             self.notified.remove(at);
             return;
         }
+        // Drawn means shown for this run, recorded exactly as the live
+        // event's own draw records it (owner, 2026-12-09): a wake that
+        // reaches the view twice — the engine's tail replayed after a
+        // reconnect — then consumes this record instead of drawing a second
+        // identical box. The drain that follows still consumes it, so the
+        // record never outlives the run (`Event::Done` clears it).
+        self.notified.push(text.clone());
         if !Self::is_sub_agent_notification(&text) {
             self.push_block(Block::Notification {
                 text,
@@ -8609,6 +8616,62 @@ mod wave3_tests {
         assert!(
             !busy.notified.iter().any(|t| t.contains("bg_1")),
             "the replayed turn_start must consume the entry recorded from history"
+        );
+    }
+
+    /// One wake, one box — even when the view hears it twice: the engine's
+    /// tail replayed after a reconnect delivered the same wake as a second
+    /// delivery, and the adoption that draws without a prior record used to
+    /// leave nothing for the second one to consume (owner, 2026-12-09).
+    #[test]
+    fn a_notification_that_reaches_the_view_twice_draws_one_box() {
+        let text = "<system_notification>\nShell bg_1 exited 0\n</system_notification>";
+        let mut app = App::for_test();
+        app.session = Some(1);
+        app.stored_turn = 1;
+        let count = |app: &App| {
+            app.blocks
+                .iter()
+                .filter(|b| matches!(b, Block::Notification { .. }))
+                .count()
+        };
+        // The wake opening its own turn draws through adoption, with nothing
+        // recorded yet.
+        app.on_event(Event::TurnStart {
+            session: 1,
+            turn: 1,
+            text: Some(text.into()),
+            notification: true,
+            media: Vec::new(),
+            at: 1000,
+        });
+        assert_eq!(count(&app), 1, "the wake draws its one box");
+        // The same wake heard again as a live event...
+        app.on_event(Event::Notification {
+            session: 1,
+            text: text.into(),
+            at: 1001,
+        });
+        // ...and again as the drain that follows.
+        app.on_event(Event::TurnStart {
+            session: 1,
+            turn: 1,
+            text: Some(text.into()),
+            notification: true,
+            media: Vec::new(),
+            at: 1002,
+        });
+        assert_eq!(count(&app), 1, "one wake, one box");
+        // The record lives exactly as long as the run: after `done` a later
+        // identical wake is new again.
+        app.on_event(Event::Done {
+            session: 1,
+            turn: 1,
+            stop: runeengine::proto::StopReason::End,
+        });
+        assert!(
+            !app.notified.iter().any(|t| t.contains("bg_1")),
+            "done ends the run's records"
         );
     }
 }

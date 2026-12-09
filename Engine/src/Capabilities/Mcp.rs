@@ -727,7 +727,7 @@ impl crate::tools::Tool for RemoteTool {
     fn validate(&self, args: &Value) -> Result<()> {
         self.validator
             .validate(args)
-            .map_err(|e| Error::invalid(crate::tools::correction(&e)))
+            .map_err(|e| Error::invalid(crate::tools::correction(&e, &self.schema)))
     }
     fn run(
         &self,
