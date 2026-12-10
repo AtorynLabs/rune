@@ -186,7 +186,7 @@ jobs:
   linux-release:
     name: Linux release (${{ matrix.libc }}, ${{ matrix.arch }})
     # The release matrix: version tags, `rune/*` archives and manual full runs.
-    if: ${{ (github.event_name == 'workflow_dispatch' && !inputs.probe) || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/rune/') }}
+    if: ${{ (github.event_name == 'workflow_dispatch' && !inputs.probe) || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/rune/') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
@@ -234,7 +234,7 @@ jobs:
   windows:
     name: Windows (x64 gate, arm64 build)
     # The release matrix: version tags, `rune/*` archives and manual full runs.
-    if: ${{ (github.event_name == 'workflow_dispatch' && !inputs.probe) || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/rune/') }}
+    if: ${{ (github.event_name == 'workflow_dispatch' && !inputs.probe) || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/rune/') }}
     runs-on: windows-2025
     # A hung test costs the whole limit, twice over in billed minutes.
     timeout-minutes: 120
@@ -434,7 +434,7 @@ jobs:
   # Linux's, so ordinary pushes do not run it).
   macos:
     name: macOS (arm64 gate, x64 build)
-    if: ${{ (github.event_name == 'workflow_dispatch' && !inputs.probe) || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/rune/') }}
+    if: ${{ (github.event_name == 'workflow_dispatch' && !inputs.probe) || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/rune/') }}
     runs-on: macos-15
     # Billed ten times over: a hung test must not run long (its step stops
     # at 30 minutes; the rest is building).
