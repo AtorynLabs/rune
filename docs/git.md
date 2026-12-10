@@ -3,7 +3,7 @@
 ## Batas repositori
 
 - Root Git: direktori lokal **`Atoryn/Studio/`**, bukan parent Atoryn.
-- Remote `origin`: `https://github.com/TakuyaSeija/RuneCLI.git`.
+- Remote `origin`: `https://github.com/AtorynLabs/rune.git`.
 - Branch utama: `main`, mengikuti `origin/main`.
 - Path repo di GitHub langsung dimulai dari `Engine/`, `Cli/`, dan `Cargo.toml`; tidak ada lapisan `Studio/` di dalam repo.
 - Atoryn hanya folder penampung. Proyek lain memiliki repositori Git dan remote sendiri, bukan bagian dari repo Studio.
@@ -40,6 +40,7 @@ besar, tentukan kebijakannya sebelum commit.
 
 | Berkas/folder | Perlakuan |
 | --- | --- |
+| `Website/`, `WebsiteDev.sh`, `DeployStudio.sh`, `docs/deploy.md`, `docs/website.md` | Internal maintenance (owner, 2026-12-10): source situs dan titik masuk deploy tidak pernah dipublikasikan; tetap di pohon kerja lokal dan dijaga policy agar tak pernah masuk index |
 | `target/` (termasuk bila dibuat di crate) | Build, binary, dependency hasil kompilasi, test-tmp, dan artefak audit |
 | `tmp/` di root repo | Scratch/catatan lokal; jangan digunakan sebagai source atau dependency build |
 | `__pycache__/`, `*.pyc`, cache tes, virtualenv Python | Dibuat ulang secara lokal |
@@ -110,7 +111,7 @@ git diff --cached --check
 git diff --cached
 
 # Jika semua sudah benar:
-git commit -m "Set up Studio and RuneCLI repository"
+git commit -m "Set up Studio repository"
 ```
 
 Untuk membatalkan staging tanpa menghapus perubahan file, gunakan
@@ -143,13 +144,17 @@ git switch -c nama-perubahan
 git push -u origin nama-perubahan
 ```
 
-Buat pull request ke `main`. Workflow Linux berjalan dari root repo Studio
-untuk push/PR ke `main` atau secara manual. Workflow menjalankan pemeriksaan
-file Git beserta regression test-nya, `fmt`, `clippy`, dan tes Cargo dengan
-dependency `--locked` serta `RUNE_HOME` terisolasi. Tes live yang diabaikan
-Cargo dan skrip desktop PTY manual tidak otomatis tercakup. Workflow hanya
-punya permission `contents: read`, checkout dipin ke commit, tidak menyimpan
-credential Git, dan tidak memakai `pull_request_target` atau secret provider.
+Buat pull request ke `main`. **Rune CI** (`.github/workflows/rune-ci.yml`)
+berjalan dari root repo Studio untuk push ke `main`/`rune/*` dan tag `v*`, PR
+ke `main`, atau secara manual (input `probe` menjalankan pengukuran sandbox
+Windows saja). Push biasa hanya menjalankan quality gate; matriks rilis penuh
+jalan untuk tag, branch `rune/*`, dan run manual. Workflow menjalankan
+pemeriksaan file Git beserta regression test-nya, `fmt`, `clippy`, dan tes
+Cargo dengan dependency `--locked` serta `RUNE_HOME` terisolasi. Tes live yang
+diabaikan Cargo dan skrip desktop PTY manual tidak otomatis tercakup. Workflow
+hanya punya permission `contents: read`, checkout dipin ke commit, tidak
+menyimpan credential Git, dan tidak memakai `pull_request_target` atau secret
+provider.
 
 Branch protection/ruleset GitHub memerlukan pengaturan pada akun pemilik.
 Setelah workflow pernah berjalan, pertimbangkan mewajibkan pull request,
@@ -163,7 +168,7 @@ Buat folder sibling di luar Studio, bukan di dalam repo ini. Contoh struktur:
 
 ```text
 Atoryn/                  # bukan repo Git
-├── Studio/              # repo RuneCLI
+├── Studio/              # repo rune
 │   ├── .git/
 │   ├── Engine/
 │   ├── Cli/
