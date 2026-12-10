@@ -62,6 +62,6 @@
 
 ## 5. Git & Known Pitfalls
 
-- **Git Boundary**: `Studio/` is the standalone repo root (`https://github.com/TakuyaSeija/RuneCLI.git`); parent `Atoryn/` must stay free of Studio Git/config. Never silently stash, reset, commit, or push. See `docs/git.md`.
+- **Git Boundary**: `Studio/` is the standalone repo root (`https://github.com/AtorynLabs/rune.git`); parent `Atoryn/` must stay free of Studio Git/config. Never silently stash, reset, commit, or push. See `docs/git.md`.
 - **Known Parallel Flakes**: `store::drafts` and `session_ipc` child-host tests (1s socket wait) — rerun alone before calling a regression. Under high load (≳ 8), `agent.rs` 10s-wait tests may flake.
 - **Engine Project Instructions**: Engine reads `AGENTS.md` (`AGENTS_FILE` in `session/prompt.rs`), not `CLAUDE.md`.

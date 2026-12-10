@@ -16,7 +16,7 @@
 //! # The shape of a frame
 //!
 //! ```text
-//!   RuneCLI                       ┆ context ▉▉▁▁▁▁  content
+//!   RuneAgent                     ┆ context ▉▉▁▁▁▁  content
 //!                           0.1.0 ┆ out · cache · spend
 //!   ─────────────────────────────┆
 //!   ─── you ─────────────────────┆   a rule, a question, a rule

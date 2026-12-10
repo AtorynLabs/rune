@@ -80,6 +80,14 @@ IGNORED = (
     "Thumbs.db",
 )
 
+# Internal maintenance kept out of the public repository: the site source,
+# the deploy entry points and their contracts live only in the owner's tree.
+# These paths must stay ignored and are never project inputs.
+INTERNAL = (
+    "Website/", "WebsiteDev.sh", "DeployStudio.sh",
+    "docs/deploy.md", "docs/website.md",
+)
+
 KEPT = (
     ".gitignore",
     ".gitattributes",
@@ -164,6 +172,9 @@ def main():
 
     missing = set(IGNORED) - ignored(IGNORED)
     errors.extend(f"local/private file is not ignored: {p}" for p in sorted(missing))
+    stray = set(INTERNAL) - ignored(INTERNAL)
+    errors.extend(f"internal maintenance path must stay out of Git: {p}"
+                  for p in sorted(stray))
 
     errors.extend(f"required project file is missing: {p}" for p in REQUIRED
                   if not (ROOT / p).is_file())
@@ -175,13 +186,15 @@ def main():
             errors.append("AGENTS.md exceeds the 32768-character opening-context budget")
     source = set(KEPT) | set(REQUIRED)
     for folder in ("Engine/src", "Engine/tests", "Cli/src", "Cli/tests", "Cli/Assets",
-                   ".github", "docs", "scripts", "Website/Server", "Website/UI"):
+                   ".github", "docs", "scripts"):
         for path in (ROOT / folder).rglob("*"):
             if (path.is_file() and "__pycache__" not in path.parts
                     and path.suffix not in {".pyc", ".pyo", ".swp", ".swo", ".bk"}
                     and not path.name.endswith("~")):
                 source.add(path.relative_to(ROOT).as_posix())
     source.add("Cli/verify_steer_e2e.py")
+    source = {p for p in source if not any(
+        p == entry or p.startswith(entry) for entry in INTERNAL)}
     errors.extend(f"project input is ignored: {p}" for p in sorted(ignored(source)))
     # Do not traverse ignored runtime/build trees or a nested repository itself.
     for directory, folders, files in os.walk(ROOT):

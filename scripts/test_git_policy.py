@@ -106,6 +106,25 @@ class GitPolicyTests(unittest.TestCase):
         self.copy_policy(subproject)
         self.check(False, "repository root must be", repo=subproject)
 
+    def test_internal_maintenance_paths_must_stay_ignored(self):
+        path = self.repo / ".gitignore"
+        path.write_text(path.read_text().replace("\n/Website/\n", "\n"))
+        self.check(False, "internal maintenance path must stay out of Git: Website/")
+
+    def test_site_source_is_not_a_project_input(self):
+        target = self.repo / "Website/Server"
+        target.mkdir(parents=True)
+        (target / "Server.go").write_text("package main\n")
+        self.check(True)
+
+    def test_force_staged_site_source_is_rejected(self):
+        target = self.repo / "Website/UI"
+        target.mkdir(parents=True)
+        (target / "page.html").write_text("<!doctype html>\n")
+        subprocess.run(["git", "add", "-f", "Website/UI/page.html"],
+                       cwd=self.repo, check=True)
+        self.check(False, "ignored file is already tracked: Website/UI/page.html")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
