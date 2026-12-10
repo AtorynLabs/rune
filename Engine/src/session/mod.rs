@@ -99,6 +99,23 @@ pub struct Queued {
     /// The composer entry a steer was committed from, when it came from one.
     pub committed: Option<i64>,
     pub origin: Origin,
+    /// When it entered the queue. A drain merges only what arrived while a
+    /// `!` was executing into that command's answer (owner, 2026-12-10); this
+    /// is what tells those entries apart from one that queued earlier and
+    /// keeps its place in line.
+    pub arrived_at: std::time::Instant,
+}
+
+/// How much of the queue one drain takes, judged at the first manual shell.
+///
+/// One question asked three ways until 2026-12-10: an idle backlog answers
+/// everything, a decision point takes through a `!`, and a drain that must
+/// leave a `!` in line stops before it.
+#[derive(Clone, Copy)]
+pub enum Drain {
+    All,
+    StopBeforeManual,
+    ThroughManual,
 }
 
 /// Who wrote a queued message — which decides the role it is stored under.
@@ -833,33 +850,39 @@ impl SessionState {
     /// Every queued message, in order — the work in progress taking them at a
     /// decision point.
     pub fn take_queued(&self) -> Vec<Queued> {
-        panic::lock(&self.admission).queue.drain(..).collect()
+        self.take_queued_as(Drain::All)
     }
 
-    /// A manual shell is an ordering barrier, never a mid-response steer.
+    /// A manual shell is an ordering barrier, never a mid-response steer:
+    /// this stops before the first `!`, so a message queued behind one keeps
+    /// its place until the model has answered it. The merge that pulls the
+    /// steers typed *while* a `!` runs into its answer takes from here
+    /// (`turn.rs`, owner 2026-12-10).
     pub fn take_steers(&self) -> Vec<Queued> {
-        let mut admission = panic::lock(&self.admission);
-        let count = admission
-            .queue
-            .iter()
-            .position(|queued| queued.manual_shell)
-            .unwrap_or(admission.queue.len());
-        admission.queue.drain(..count).collect()
+        self.take_queued_as(Drain::StopBeforeManual)
     }
 
     /// Take queued entries in strict FIFO order up to and including the first
     /// manual shell command (if any). Anything queued after that manual shell
-    /// stays in the queue until the model has responded to the manual result,
-    /// keeping UI and Engine ordering 1:1.
+    /// stays in the queue until the model has responded to the manual result —
+    /// except a steer that arrived while it was executing, which the merge in
+    /// `turn.rs` stores before that response (owner, 2026-12-10) — keeping UI
+    /// and Engine ordering 1:1.
     pub fn take_queued_through_manual(&self) -> Vec<Queued> {
+        self.take_queued_as(Drain::ThroughManual)
+    }
+
+    /// The one drain: FIFO from the head, counted at the first `!`.
+    fn take_queued_as(&self, take: Drain) -> Vec<Queued> {
         let mut admission = panic::lock(&self.admission);
-        let count = match admission
+        let first_manual = admission
             .queue
             .iter()
-            .position(|queued| queued.manual_shell)
-        {
-            Some(at) => at + 1,
-            None => admission.queue.len(),
+            .position(|queued| queued.manual_shell);
+        let count = match take {
+            Drain::All => admission.queue.len(),
+            Drain::StopBeforeManual => first_manual.unwrap_or(admission.queue.len()),
+            Drain::ThroughManual => first_manual.map_or(admission.queue.len(), |at| at + 1),
         };
         admission.queue.drain(..count).collect()
     }
@@ -1272,6 +1295,7 @@ mod tests {
             media: Vec::new(),
             committed: None,
             origin: Origin::User,
+            arrived_at: std::time::Instant::now(),
         }
     }
 

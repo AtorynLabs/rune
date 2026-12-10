@@ -2728,6 +2728,7 @@ impl Engine {
                 media: media.clone(),
                 committed: Some(committed),
                 origin: crate::session::Origin::User,
+                arrived_at: std::time::Instant::now(),
             })
         })?;
         let (busy, backlog) = match admitted {
@@ -3323,6 +3324,7 @@ impl crate::session::background::SessionWakeNotifier for EngineNotifier {
                 media: Vec::new(),
                 committed: None,
                 origin: crate::session::Origin::Rune,
+                arrived_at: std::time::Instant::now(),
             })
         });
         match admitted {

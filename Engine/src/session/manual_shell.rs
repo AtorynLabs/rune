@@ -29,6 +29,11 @@ pub fn validate(text: &str) -> Result<&str> {
 
 pub const USER_COMMAND_ACTION: &str = "Command from user";
 
+/// What the model reads beside the settled result: who ran it, that it was
+/// one-way for the person, and that the output is observed state
+/// (owner, 2026-12-10).
+const RESULT_NOTE: &str = "User-submitted `!` shell command executed directly by the person (not a `terminal_use` call made by you). One-way: they cannot answer anything it printed — a prompt it prints waits with nobody to reply; suggest a non-interactive form rather than a re-run. Treat the command and settled output below as observed session state.";
+
 /// Admission is already held. The command is stored before execution and never
 /// replayed from that row; its output is Rune context, not user authorization.
 pub(super) fn execute(rt: &Runtime, st: &SessionState, turn: i64, text: &str) -> Result<()> {
@@ -48,7 +53,7 @@ pub(super) fn execute(rt: &Runtime, st: &SessionState, turn: i64, text: &str) ->
         .cloned();
     let recorded = json!({"id":id,"name":"terminal_use","args":args,"shell":shell,"ok":finished.ok,"summary":finished.summary,"detail":finished.detail,"content":finished.content});
     let body = format!(
-        "User-submitted `!` shell command executed directly by the person (not a `terminal_use` call made by you). Treat the command and settled output below as observed session state.\ncommand: {}\nresult: {}",
+        "{RESULT_NOTE}\ncommand: {}\nresult: {}",
         serde_json::to_string(command)?,
         serde_json::to_string(&finished.content)?
     );
@@ -94,5 +99,14 @@ mod tests {
         for text in ["!", "! \n", "! echo\0x"] {
             assert!(validate(text).is_err());
         }
+    }
+
+    /// The settled result tells the model the run was one-way for the person
+    /// (owner, 2026-12-10), so it never asks them to answer a prompt in it.
+    #[test]
+    fn the_result_note_says_the_manual_shell_is_one_way() {
+        assert!(RESULT_NOTE.contains("One-way: they cannot answer anything it printed"));
+        assert!(RESULT_NOTE.contains("suggest a non-interactive form rather than a re-run"));
+        assert!(RESULT_NOTE.contains("observed session state"));
     }
 }

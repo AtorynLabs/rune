@@ -2481,7 +2481,7 @@ fn group(blocks: &[Block]) -> Vec<Group> {
                 | Block::Notification { .. }
                 | Block::Divider { .. }
                 | Block::Notice { .. }
-        ) || matches!(&blocks[i], Block::Tool(t) if t.is_manual_shell());
+        );
         next_rule[i] = if is_boundary { i } else { next_rule[i + 1] };
     }
     let mut out: Vec<Group> = Vec::new();
@@ -2495,10 +2495,9 @@ fn group(blocks: &[Block]) -> Vec<Group> {
     };
     for (i, block) in blocks.iter().enumerate() {
         match block {
-            Block::Tool(t) if t.is_manual_shell() => {
-                flush(&mut run, &mut out);
-                out.push(Group::Steps { indices: vec![i] });
-            }
+            // A manual shell shares the spine with the steps around it
+            // (owner, 2026-12-10): it is one more thing that happened, in
+            // the order it happened, not a lane of its own.
             Block::Tool(_) | Block::Thinking { .. } => run.push(i),
             Block::Text { text, .. } => {
                 let turn_end = next_rule[i + 1];
@@ -3031,7 +3030,7 @@ fn draw_work_text(
             markdown::render_content(clean_text, inner.saturating_sub(6))
         };
         let prefix = if is_last {
-            "     ".to_owned()
+            "      ".to_owned()
         } else {
             format!("  {RULE}│{RESET}   ")
         };
@@ -4248,7 +4247,11 @@ fn output_prefix(row: OutputRow) -> String {
 /// step, or blank under the last one. One definition for every step kind (D9).
 fn spine(is_last: bool) -> String {
     if is_last {
-        "     ".to_string()
+        // The same width as the spine with its rule blanked out: the last
+        // step's body sits in the column every other step's body sits in
+        // (owner, 2026-12-10 — the5-space form shifted every box of the last
+        // step one column left of the boxes above it).
+        "      ".to_string()
     } else {
         format!("  {RULE}│{RESET}   ")
     }
@@ -13728,8 +13731,8 @@ mod tests {
                 continue;
             }
             assert!(
-                plain.starts_with("     "),
-                "last step terminal line should be indented with 5 spaces without spine: {plain}"
+                plain.starts_with("      "),
+                "last step terminal line should be indented with 6 spaces without spine: {plain}"
             );
             assert_ne!(
                 plain.chars().nth(2),
@@ -13821,13 +13824,13 @@ mod tests {
             "line after terminal box should not be a dangling spine: {plain_next}"
         );
 
-        // All box lines must be indented by 5 spaces without left spine │
+        // All box lines must be indented by 6 spaces without left spine │
         for (i, line) in sink.lines.iter().enumerate() {
             let plain = ansi::plain(line);
             if plain.contains("╭─ Bash") || plain.contains("1.jpeg") || (i == bottom_box_idx) {
                 assert!(
-                    plain.starts_with("     "),
-                    "line {i} must be indented with 5 spaces: {plain}"
+                    plain.starts_with("      "),
+                    "line {i} must be indented with 6 spaces: {plain}"
                 );
                 assert_ne!(
                     plain.chars().nth(2),
@@ -13836,6 +13839,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The last step's box starts in the same column as the box above it
+    /// (owner, 2026-12-10 — photographed one column out of line): one spine
+    /// width for every step, last or not.
+    #[test]
+    fn the_last_steps_box_lines_up_with_the_step_above_it() {
+        let mut app = test_app();
+        for id in ["t1", "t2"] {
+            let mut tool = Tool::new(id.into(), "terminal_use".into(), "run".into());
+            tool.settle(&json!({ "command": "echo hi" }));
+            tool.output = "line\n".into();
+            tool.state = ToolState::Ok;
+            app.blocks.push(Block::of(tool));
+        }
+        let mut sink = Sink::default();
+        draw_steps(&app, &[0, 1], 80, &mut sink);
+        let tops: Vec<usize> = sink
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| ansi::plain(line).contains("╭─ "))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(tops.len(), 2, "both boxes drawn: {tops:?}");
+        let column = |line: &String| ansi::plain(line).chars().take_while(|&c| c != '╭').count();
+        let first = column(&sink.lines[tops[0]]);
+        let second = column(&sink.lines[tops[1]]);
+        assert_eq!(
+            first,
+            second,
+            "boxes must share one column: {:?} vs {:?}",
+            ansi::plain(&sink.lines[tops[0]]),
+            ansi::plain(&sink.lines[tops[1]])
+        );
+        assert_eq!(first, 6, "the box column is the spine width");
     }
 
     #[test]
@@ -13918,7 +13957,7 @@ mod tests {
         let open_top = sink_open.lines.first().expect("open top");
         let open_w = ansi::width(open_top);
 
-        assert_eq!(closed_w, 76 + 5); // 76 box_width + 5 spine
+        assert_eq!(closed_w, 76 + 6); // 76 box_width + 6 spine
         assert!(
             open_w >= closed_w,
             "open box must never shrink below closed width: open {open_w} vs closed {closed_w}"
@@ -13941,15 +13980,15 @@ mod tests {
         let mut sink_closed = Sink::default();
         draw_terminal(&tool, false, true, inner, &mut sink_closed, 0);
         let closed_top = sink_closed.lines.first().expect("closed top");
-        assert_eq!(ansi::width(closed_top), 76 + 5);
+        assert_eq!(ansi::width(closed_top), 76 + 6);
 
         let mut sink_open = Sink::default();
         draw_terminal(&tool, true, true, inner, &mut sink_open, 0);
         let open_top = sink_open.lines.first().expect("open top");
-        // 120 content chars + 4 borders + 5 spine = 129 columns (flexing with content)
+        // 120 content chars + 4 borders + 6 spine = 130 columns (flexing with content)
         assert_eq!(
             ansi::width(open_top),
-            120 + 4 + 5,
+            120 + 4 + 6,
             "open box must flex with content width"
         );
 
@@ -13962,7 +14001,7 @@ mod tests {
         let max_avail = inner.saturating_sub(6);
         assert_eq!(
             ansi::width(wall_top),
-            max_avail + 5,
+            max_avail + 6,
             "open box must reach the wall when content exceeds pane width"
         );
 
@@ -15938,7 +15977,7 @@ mod tests {
     }
 
     #[test]
-    fn group_isolates_manual_shell_and_respects_all_turn_boundaries() {
+    fn group_joins_the_manual_shell_with_the_steps_around_it() {
         let mut t_manual = Tool::queued_manual("ls -la", None);
         t_manual.state = ToolState::Ok;
         let blocks = vec![
@@ -15982,33 +16021,32 @@ mod tests {
             Block::of(tool("inspect_file", ToolState::Ok)),
         ];
         let groups = group(&blocks);
-        assert_eq!(groups.len(), 14);
+        assert_eq!(groups.len(), 13);
         assert!(matches!(&groups[0], Group::Steps { indices } if indices == &[0]));
         assert!(matches!(&groups[1], Group::One(1)));
         assert!(matches!(&groups[2], Group::One(2)));
-        assert!(matches!(&groups[3], Group::Steps { indices } if indices == &[3]));
-        assert!(matches!(&groups[4], Group::Steps { indices } if indices == &[4]));
-        assert!(matches!(&groups[5], Group::One(5)));
-        assert!(matches!(&groups[6], Group::One(6)));
-        assert!(matches!(&groups[7], Group::Steps { indices } if indices == &[7]));
-        assert!(matches!(&groups[8], Group::One(8)));
-        assert!(matches!(&groups[9], Group::One(9)));
-        assert!(matches!(&groups[10], Group::Steps { indices } if indices == &[10]));
-        assert!(matches!(&groups[11], Group::One(11)));
-        assert!(matches!(&groups[12], Group::One(12)));
-        assert!(matches!(&groups[13], Group::Steps { indices } if indices == &[13]));
+        // The manual shell shares the spine with the step beside it
+        // (owner, 2026-12-10) — no lane of its own between AI steps.
+        assert!(matches!(&groups[3], Group::Steps { indices } if indices == &[3, 4]));
+        assert!(matches!(&groups[4], Group::One(5)));
+        assert!(matches!(&groups[5], Group::One(6)));
+        assert!(matches!(&groups[6], Group::Steps { indices } if indices == &[7]));
+        assert!(matches!(&groups[7], Group::One(8)));
+        assert!(matches!(&groups[8], Group::One(9)));
+        assert!(matches!(&groups[9], Group::Steps { indices } if indices == &[10]));
+        assert!(matches!(&groups[10], Group::One(11)));
+        assert!(matches!(&groups[11], Group::One(12)));
+        assert!(matches!(&groups[12], Group::Steps { indices } if indices == &[13]));
 
-        // Manual shell between AI tools never shares a spine with AI steps.
+        // A manual shell between AI tools shares their spine.
         let m_between = vec![
             Block::of(tool("inspect_file", ToolState::Ok)),
             Block::of(Tool::queued_manual("pwd", None)),
             Block::of(tool("patch_file", ToolState::Ok)),
         ];
         let between_groups = group(&m_between);
-        assert_eq!(between_groups.len(), 3);
-        assert!(matches!(&between_groups[0], Group::Steps { indices } if indices == &[0]));
-        assert!(matches!(&between_groups[1], Group::Steps { indices } if indices == &[1]));
-        assert!(matches!(&between_groups[2], Group::Steps { indices } if indices == &[2]));
+        assert_eq!(between_groups.len(), 1);
+        assert!(matches!(&between_groups[0], Group::Steps { indices } if indices == &[0, 1, 2]));
     }
 
     #[test]
@@ -16068,6 +16106,30 @@ mod tests {
             "command": "git status"
         }));
         assert_eq!(t.state, ToolState::Running);
+    }
+
+    /// A finished step keeps its frozen elapsed time visible (owner,
+    /// 2026-12-10: "saat selesai N tersebut hilang"). The head shows the
+    /// duration while running and must keep showing the final seconds after
+    /// the result settles, in every `busy` state.
+    #[test]
+    fn finished_tool_step_keeps_its_elapsed_time() {
+        for busy in [true, false] {
+            let mut t = Tool::new("t1".into(), "terminal_use".into(), String::new());
+            t.settle(&json!({"action": "list files", "command": "ls"}));
+            t.started = Some(std::time::Instant::now() - std::time::Duration::from_secs(8));
+            t.state = ToolState::Ok;
+            t.ended = Some(std::time::Instant::now() - std::time::Duration::from_secs(3));
+            let mut app = test_app();
+            app.busy = busy;
+            let mut sink = Sink::default();
+            draw_step(&app, 0, &t, true, 100, &mut sink);
+            let rendered = plain_of(&sink);
+            assert!(
+                rendered.contains("5s"),
+                "finished step lost its elapsed time (busy={busy}): {rendered:?}"
+            );
+        }
     }
 
     #[test]

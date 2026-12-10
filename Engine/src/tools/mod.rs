@@ -1181,6 +1181,13 @@ pub fn canonical_args(tool: &dyn Tool, args: &mut Value) {
     };
     match tool.name() {
         "create_file" => fold_field(map, "content", "text"),
+        // The scoping fields the model reaches for as `path` (owner,
+        // 2026-12-10): both tools lost their `path` on 2026-11-03, and the
+        // spelling kept arriving — folded here the call runs instead of
+        // bouncing off the schema, and the history row stores the declared
+        // name, so later calls read `include`/`pattern` back.
+        "search_text" => fold_field(map, "path", "include"),
+        "find_files" => fold_field(map, "path", "pattern"),
         "track_tasks" => {
             if let Some(tasks) = map.get_mut("tasks").and_then(Value::as_array_mut) {
                 for task in tasks {
@@ -2237,6 +2244,43 @@ mod tests {
             single_obj["questions"][0]["options"][1]["description"],
             json!("macOS ARM64")
         );
+    }
+
+    /// The scoping field spelled `path` (owner, 2026-12-10): both scoping
+    /// tools lost their `path` on 2026-11-03 and the spelling kept arriving.
+    /// Folded before validation the call runs, the history row stores the
+    /// declared name, and a call carrying both keeps the declared field — so
+    /// the model is never offered two names to choose between.
+    #[test]
+    fn the_scoping_field_spelled_path_folds_to_the_declared_one() {
+        let registry = Registry::default();
+        let search = registry.get("search_text").unwrap();
+        let mut args = json!({
+            "action": "find it",
+            "path": "@memory/**/*.md",
+            "pattern": "github"
+        });
+        canonical_args(search.as_ref(), &mut args);
+        assert_eq!(args["include"], json!("@memory/**/*.md"));
+        assert!(args.get("path").is_none(), "{args}");
+        search.validate(&args).unwrap();
+        // Both spelled: the declared one wins, the stray is dropped.
+        let mut both = json!({"action":"find it","path":"src","include":"tests","pattern":"x"});
+        canonical_args(search.as_ref(), &mut both);
+        assert_eq!(both["include"], json!("tests"));
+        assert!(both.get("path").is_none(), "{both}");
+        search.validate(&both).unwrap();
+
+        let find = registry.get("find_files").unwrap();
+        let mut glob = json!({"action": "locate", "path": "src/**/*.rs"});
+        canonical_args(find.as_ref(), &mut glob);
+        assert_eq!(glob["pattern"], json!("src/**/*.rs"));
+        assert!(glob.get("path").is_none(), "{glob}");
+        find.validate(&glob).unwrap();
+        // A name that is nobody's synonym is still refused.
+        let mut invented = json!({"action": "locate", "target": "src/**"});
+        canonical_args(find.as_ref(), &mut invented);
+        assert!(find.validate(&invented).is_err(), "{invented}");
     }
 
     /// The sentence a card shows is a label, not payload: a paragraph is cut to

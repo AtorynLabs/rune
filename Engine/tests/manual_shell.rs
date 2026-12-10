@@ -722,6 +722,91 @@ fn a_manual_submission_waits_behind_an_active_turn_and_preserves_later_prompt_or
     );
 }
 
+/// A steer that arrives while the `!` command is executing joins the model's
+/// answer to it (owner, 2026-12-10): no API call for the result exists yet,
+/// so one request carries both instead of the message waiting a whole turn
+/// behind the reply. A message queued BEFORE the command ran keeps its place.
+#[test]
+fn a_steer_arriving_during_a_manual_run_joins_its_answer_request() {
+    let mut h = harness("merge", false);
+    let marker = h.project.join("merge-marker.txt");
+    h.engine.handle(Command::ShellSubmit {
+        id: 601,
+        session: h.session,
+        text: format!(
+            "! sleep 1; echo MANUAL-MERGE-OUTPUT > '{}'",
+            marker.display()
+        ),
+        submission: "fixture-manual-token-601".into(),
+        branch: None,
+    });
+    // The command is executing (its step announced); type into that window.
+    loop {
+        match h.events.recv_timeout(Duration::from_secs(30)).unwrap() {
+            Event::ToolCall { id, .. } if id.starts_with("manual-") => break,
+            Event::Done { .. } => panic!("the manual command ended before the steer"),
+            _ => {}
+        }
+    }
+    h.engine.handle(Command::Prompt {
+        id: 602,
+        session: h.session,
+        text: "also note the marker".into(),
+        attach: Vec::new(),
+    });
+    let events = until_done(&mut h);
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap().trim(),
+        "MANUAL-MERGE-OUTPUT",
+        "the manual command ran"
+    );
+    // The answer request already carries the steer: one call, not two.
+    let seen = h.probe.seen.lock().unwrap();
+    assert_eq!(
+        seen.len(),
+        1,
+        "the manual result and the steer must share one request"
+    );
+    let wire = seen
+        .iter()
+        .flat_map(|request| request.messages.iter())
+        .map(|message| message.content.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        wire.contains("MANUAL-MERGE-OUTPUT"),
+        "manual result missing: {wire}"
+    );
+    assert!(
+        wire.contains("also note the marker"),
+        "steer missing: {wire}"
+    );
+    drop(seen);
+    // ... and the steer's turn is stored before the answer that covers it.
+    let steer_at = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                Event::TurnStart { text: Some(text), .. } if text == "also note the marker"
+            )
+        })
+        .expect("the steer is stored as its own turn");
+    let answer_at = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                Event::Text { delta, .. } if delta == "I have observed the command result."
+            )
+        })
+        .expect("the model answers");
+    assert!(
+        steer_at < answer_at,
+        "the steer is stored before the answer covering it"
+    );
+}
+
 #[test]
 fn recovered_unexecuted_manual_submission_tells_model_it_was_not_executed() {
     let mut h = harness("recover-prompt-wording", false);

@@ -4329,24 +4329,39 @@ impl App {
     }
 
     pub fn push_block(&mut self, block: Block) {
+        // A `!` waiting in the queue runs after this turn's work, so anything
+        // new lands in front of it and the transcript reads in the engine's
+        // order (owner, 2026-12-10): the queued command trails the steps that
+        // precede it instead of freezing at the position it was typed at. A
+        // user message is not this turn's work and keeps its place.
+        let manual = (!matches!(block, Block::User { .. }))
+            .then(|| self.queued_manual_index())
+            .flatten();
         let limit = self.live_tail_limit();
-        if limit < self.blocks.len() {
-            self.blocks.insert(limit, block);
+        let at = manual.unwrap_or_else(|| limit.min(self.blocks.len()));
+        let shifted = at < self.blocks.len();
+        self.blocks.insert(at, block);
+        if shifted {
             if let Some(queued) = &mut self.queued_prompt {
-                if queued.first_user_block >= limit {
+                if queued.first_user_block >= at {
                     queued.first_user_block += 1;
                 }
             }
             for qn in &mut self.queued_notifications {
-                if qn.block_idx >= limit {
+                if qn.block_idx >= at {
                     qn.block_idx += 1;
                 }
             }
-            self.transcript_dirty = true;
-            return;
         }
-        self.blocks.push(block);
         self.transcript_dirty = true;
+    }
+
+    /// Where a queued `!` sits: the block its steer entry names, so new work
+    /// can be inserted in front of it (owner, 2026-12-10).
+    fn queued_manual_index(&self) -> Option<usize> {
+        let queued = self.queued_prompt.as_ref()?;
+        let k = queued.steers.iter().position(|steer| steer.manual_shell)?;
+        Some((queued.first_user_block + k).min(self.blocks.len()))
     }
 
     fn tool_by_id(&mut self, id: &str) -> Option<&mut Tool> {
@@ -8115,6 +8130,64 @@ mod wave3_tests {
             .any(|b| matches!(b, Block::User { .. })));
         replay.recount();
         assert_eq!(replay.turns, 2);
+        d.shutdown();
+    }
+
+    /// The queued `!` trails the work that precedes it (owner, 2026-12-10):
+    /// steps that arrive while it waits are inserted in front of it, so the
+    /// transcript reads in the engine's order — the command runs after this
+    /// turn's steps — instead of freezing at the position it was typed at.
+    #[test]
+    fn a_queued_manual_shell_trails_the_steps_that_follow_it() {
+        let mut d = test_driver("manual-queued-trails");
+        let mut app = App::for_test_with(json!({
+            "settings": { "provider": "mimo", "model": "mimo-v2.5-pro" }
+        }));
+        app.busy = true;
+        app.input = "! echo hi".into();
+        app.cursor = app.input.len();
+        app.submit(&mut d);
+        let session = app.session.unwrap();
+
+        // Steps of the still-running turn arrive after the command was typed
+        // and land in front of it, not after it.
+        for id in ["call-1", "call-2"] {
+            app.on_event(Event::ToolCall {
+                session,
+                id: id.into(),
+                name: "inspect_file".into(),
+                action: "read a file".into(),
+                args: json!({"action": "read a file", "path": "a.txt"}),
+                at: 10,
+            });
+        }
+        let order: Vec<&str> = app
+            .blocks
+            .iter()
+            .map(|block| match block {
+                Block::Tool(tool) if tool.is_manual_shell() => "manual",
+                Block::Tool(tool) => tool.name.as_str(),
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(order, ["inspect_file", "inspect_file", "manual"]);
+        let queued = app.queued_prompt.as_ref().expect("the command still waits");
+        assert_eq!(queued.first_user_block, 2, "the section moved with it");
+
+        // Adoption still finds it where it now sits, with no duplicate box.
+        app.on_event(Event::TurnStart {
+            session,
+            turn: 7,
+            text: Some("! echo hi".into()),
+            notification: false,
+            media: Vec::new(),
+            at: 1,
+        });
+        assert!(app.queued_prompt.is_none(), "the steer was recognised");
+        assert_eq!(app.blocks.len(), 3, "adopted in place, no duplicate box");
+        let adopted = app.blocks[2].tool().expect("the command's step");
+        assert!(adopted.is_manual_shell());
+        assert_eq!(adopted.id, "manual-1-7");
         d.shutdown();
     }
 

@@ -368,9 +368,22 @@ fn start(
             // is deleted held is collected then (`Checkpoints::collect`).
             let ran_manual_start = manual.is_some();
             if let Some(text) = manual.take() {
+                let executing = std::time::Instant::now();
                 if let Err(error) = super::manual_shell::execute(rt, st, turn, &text) {
                     report_turn_error(rt, st, turn, &error);
                     break (StopReason::Failed, turn);
+                }
+                // Steers typed while it ran join the model's answer to it
+                // (owner, 2026-12-10): no call for the result exists yet, so
+                // one request carries both instead of the message waiting a
+                // whole turn behind the reply.
+                match merge_pending_steers(rt, st, turn, executing) {
+                    Ok(Some(merged)) => turn = merged,
+                    Ok(None) => {}
+                    Err(error) => {
+                        report_turn_error(rt, st, turn, &error);
+                        break (StopReason::Failed, turn);
+                    }
                 }
             }
             let (stop, last) = settle_turn(rt, st, turn, ran_manual_start || awaiting_manual);
@@ -863,11 +876,19 @@ fn take_steer_turn_ex(
         match queued.origin {
             super::Origin::User => {
                 let turn = persist_queued(rt, st, &queued)?;
+                current = turn;
                 if queued.manual_shell {
+                    let executing = std::time::Instant::now();
                     super::manual_shell::execute(rt, st, turn, &queued.text)?;
                     ran_manual = true;
+                    // Steers typed while it ran join the model's answer to it
+                    // (owner, 2026-12-10); one queued before it started keeps
+                    // its place, as the FIFO tests hold.
+                    if let Some(merged) = merge_pending_steers(rt, st, current, executing)? {
+                        current = merged;
+                        took_any = true;
+                    }
                 }
-                current = turn;
             }
             super::Origin::Rune => {
                 persist_notification_in_turn(rt, st, current, &queued.text)?;
@@ -875,6 +896,40 @@ fn take_steer_turn_ex(
         }
     }
     Ok((took_any.then_some(current), ran_manual))
+}
+
+/// Steers that arrived while a manual shell was executing, stored before the
+/// model answers it (owner, 2026-12-10): no API call for the result exists
+/// yet, so one request carries the result and the message together instead
+/// of the message waiting a whole turn behind the reply.
+///
+/// Stops before any queued `!` — a command behind another keeps the barrier —
+/// and a message that queued BEFORE this one started keeps its place
+/// (`arrived_at` is what tells the two apart). Rune's notifications stay
+/// attached to the current turn, as everywhere else.
+fn merge_pending_steers(
+    rt: &Runtime,
+    st: &SessionState,
+    current: i64,
+    since: std::time::Instant,
+) -> Result<Option<i64>> {
+    let taken = speakable(st, st.take_steers());
+    let (fresh, waiting): (Vec<_>, Vec<_>) = taken
+        .into_iter()
+        .partition(|queued| queued.arrived_at >= since);
+    if !waiting.is_empty() {
+        st.requeue_front(waiting);
+    }
+    let mut current = current;
+    let mut took = false;
+    for queued in fresh {
+        took = true;
+        match queued.origin {
+            super::Origin::User => current = persist_queued(rt, st, &queued)?,
+            super::Origin::Rune => persist_notification_in_turn(rt, st, current, &queued.text)?,
+        }
+    }
+    Ok(took.then_some(current))
 }
 
 /// Cadence B for loop warnings:
