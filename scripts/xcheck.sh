@@ -8,7 +8,7 @@
 # The C build scripts (aws-lc-sys, ring, SQLite) get a check-only compiler
 # that creates the files it is asked for and nothing else: `cargo check` and
 # `cargo clippy` never link, so nothing built here ever runs. Building and
-# testing on macOS and Windows themselves is CI's (.github/workflows/studio-ci.yml).
+# testing on macOS and Windows themselves is CI's (.github/workflows/rune-ci.yml).
 # Needs the target installed: rustup target add <target-triple>.
 set -e
 root=$(cd "$(dirname "$0")/.." && pwd)

@@ -7,8 +7,8 @@
 //! own) and what must not (reading or writing elsewhere in the profile,
 //! reaching a pipe of the user's). A table is printed; nothing is asserted.
 //!
-//! Run on a real Windows by CI when a commit names `[ci probe]`:
-//! `cargo test -p runeengine --lib platform::windows::probe -- --ignored --nocapture`.
+//! Run on a real Windows by CI when the `probe` input of a manual Rune CI
+//! run is set: `cargo test -p runeengine --lib platform::windows::probe -- --ignored --nocapture`.
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -754,7 +754,7 @@ fn runner_result(said: &str) -> (String, Option<i32>) {
 }
 
 #[test]
-#[ignore = "a measurement for CI on a real Windows: [ci probe]"]
+#[ignore = "a measurement for CI on a real Windows: Rune CI input probe"]
 fn sandbox_mechanisms_measured() {
     use super::security::{grant, revoke, Token};
     use windows_sys::Win32::Security::TOKEN_QUERY;

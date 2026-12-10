@@ -1,24 +1,30 @@
-name: Studio CI
+name: Rune CI
 
 on:
   push:
-    branches: [main, crossplatform]
+    branches: [main, 'rune/**']
+    tags: ['v*']
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      probe:
+        description: "Run only the Windows sandbox probe"
+        type: boolean
+        default: false
 
 # No write token, deployment, live credentials, or pull_request_target.
 permissions:
   contents: read
 
 concurrency:
-  group: studio-ci-${{ github.workflow }}-${{ github.ref }}
+  group: rune-ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   computer-use-e2e:
     name: Real GUI & Browser computer_use E2E (${{ matrix.label }})
-    if: ${{ !contains(github.event.head_commit.message, '[ci probe]') }}
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.probe }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     strategy:
@@ -119,6 +125,7 @@ jobs:
 
   quality:
     name: Rust quality gate (Linux)
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.probe }}
     runs-on: ubuntu-24.04
     timeout-minutes: 70
     defaults:
@@ -178,6 +185,8 @@ jobs:
   # the run, never published.
   linux-release:
     name: Linux release (${{ matrix.libc }}, ${{ matrix.arch }})
+    # The release matrix: version tags, `rune/*` archives and manual full runs.
+    if: ${{ (github.event_name == 'workflow_dispatch' && !inputs.probe) || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/rune/') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
@@ -224,8 +233,8 @@ jobs:
   # artifacts of the run, never published.
   windows:
     name: Windows (x64 gate, arm64 build)
-    # A commit naming `[ci probe]` runs only the measurement below.
-    if: ${{ !contains(github.event.head_commit.message, '[ci probe]') }}
+    # The release matrix: version tags, `rune/*` archives and manual full runs.
+    if: ${{ (github.event_name == 'workflow_dispatch' && !inputs.probe) || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/rune/') }}
     runs-on: windows-2025
     # A hung test costs the whole limit, twice over in billed minutes.
     timeout-minutes: 120
@@ -349,13 +358,13 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-  # A measurement on a real Windows, asked for by `[ci probe]` in a commit:
-  # how real programs (shells, git, Python, Node, cargo) live under each way
-  # of confining a command (`platform/windows/probe.rs`). Prints a table;
-  # nothing else of the gate runs on Windows for that commit.
+  # A measurement on a real Windows, asked for by the `probe` input of a
+  # manual run: how real programs (shells, git, Python, Node, cargo) live
+  # under each way of confining a command (`platform/windows/probe.rs`).
+  # Prints a table; nothing else runs when the probe is asked for.
   windows-probe:
     name: Windows sandbox probe
-    if: ${{ contains(github.event.head_commit.message, '[ci probe]') }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.probe }}
     runs-on: windows-2025
     timeout-minutes: 45
     defaults:
@@ -420,11 +429,12 @@ jobs:
         run: cargo test -p runeengine --lib --locked platform::windows::probe -- --ignored --nocapture
 
   # The same gate on a real macOS: macOS 14 on Apple silicon; the Intel
-  # build made beside it. A run on the port branch asks for it by naming
-  # `[ci macos]` in its commit (macOS minutes cost ten times Linux's).
+  # build made beside it. It joins the release matrix: version tags,
+  # `rune/*` archives and manual full runs (macOS minutes cost ten times
+  # Linux's, so ordinary pushes do not run it).
   macos:
     name: macOS (arm64 gate, x64 build)
-    if: github.ref != 'refs/heads/crossplatform' || contains(github.event.head_commit.message, '[ci macos]')
+    if: ${{ (github.event_name == 'workflow_dispatch' && !inputs.probe) || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/rune/') }}
     runs-on: macos-15
     # Billed ten times over: a hung test must not run long (its step stops
     # at 30 minutes; the rest is building).

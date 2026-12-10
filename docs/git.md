@@ -144,13 +144,17 @@ git switch -c nama-perubahan
 git push -u origin nama-perubahan
 ```
 
-Buat pull request ke `main`. Workflow Linux berjalan dari root repo Studio
-untuk push/PR ke `main` atau secara manual. Workflow menjalankan pemeriksaan
-file Git beserta regression test-nya, `fmt`, `clippy`, dan tes Cargo dengan
-dependency `--locked` serta `RUNE_HOME` terisolasi. Tes live yang diabaikan
-Cargo dan skrip desktop PTY manual tidak otomatis tercakup. Workflow hanya
-punya permission `contents: read`, checkout dipin ke commit, tidak menyimpan
-credential Git, dan tidak memakai `pull_request_target` atau secret provider.
+Buat pull request ke `main`. **Rune CI** (`.github/workflows/rune-ci.yml`)
+berjalan dari root repo Studio untuk push ke `main`/`rune/*` dan tag `v*`, PR
+ke `main`, atau secara manual (input `probe` menjalankan pengukuran sandbox
+Windows saja). Push biasa hanya menjalankan quality gate; matriks rilis penuh
+jalan untuk tag, branch `rune/*`, dan run manual. Workflow menjalankan
+pemeriksaan file Git beserta regression test-nya, `fmt`, `clippy`, dan tes
+Cargo dengan dependency `--locked` serta `RUNE_HOME` terisolasi. Tes live yang
+diabaikan Cargo dan skrip desktop PTY manual tidak otomatis tercakup. Workflow
+hanya punya permission `contents: read`, checkout dipin ke commit, tidak
+menyimpan credential Git, dan tidak memakai `pull_request_target` atau secret
+provider.
 
 Branch protection/ruleset GitHub memerlukan pengaturan pada akun pemilik.
 Setelah workflow pernah berjalan, pertimbangkan mewajibkan pull request,

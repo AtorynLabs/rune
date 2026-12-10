@@ -42,8 +42,8 @@
 
 1. **Read Memo First**: Check `@memory/MEMORY.md` (and relevant notes) before starting; update it after audits/changes.
 2. **Efficient Release (CI > Local)**:
-   - Never duplicate work: if GitHub Actions (`crossplatform` with `[ci macos]`) already builds/releases version `X`, do **not** rebuild `X` locally.
-   - Flow: green local gate → push `crossplatform` `[ci macos]` (version untouched) → wait for all `studio-ci.yml` jobs green → bump version → publish via `Ops/Release/PublishRune.sh --ci-run <run-id>` → install `~/.local/bin/rune`.
+   - Never duplicate work: if a Rune CI run already builds/releases version `X`, do **not** rebuild `X` locally.
+   - Flow: green local gate → push `main`, prove every platform with one full Rune CI run (version untouched) → wait all green → bump version → tag `v<versi>` → wait for the tag's Rune CI run green → publish via `Ops/Release/PublishRune.sh --ci-run <run-id>` → install `~/.local/bin/rune`.
    - **Owner tests first**: a local release build installed to `~/.local/bin/rune` is allowed, but never publish (DEV or PROD Releases) or deploy the website until the owner has tested it personally and says so.
    - Versioning: `0.Y.Z` (`Z` 0–9, `Y` 0–99). Layered changelog required in all 10 languages.
 3. **Never Edit Profiles**: Installers never modify shell profiles; link/place binary in a writable `PATH` dir.

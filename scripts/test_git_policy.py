@@ -26,7 +26,7 @@ class GitPolicyTests(unittest.TestCase):
         for name in (
             ".gitignore", ".gitattributes", ".editorconfig", "rust-toolchain.toml",
             "README.md", "AGENTS.md", "CLAUDE.md",
-            "docs/git.md", "docs/architecture.md", ".github/workflows/studio-ci.yml",
+            "docs/git.md", "docs/architecture.md", ".github/workflows/rune-ci.yml",
             "scripts/check_git_policy.py", "scripts/test_git_policy.py",
             "Cargo.toml", "Cargo.lock", ".cargo/config.toml",
             "Engine/Cargo.toml", "Engine/Schema.sql", "Engine/src/lib.rs",

@@ -3,7 +3,7 @@
 **AI coding agent for your terminal.** Local-first, bring your own key, runs on
 Linux, macOS and Windows.
 
-[![CI](https://github.com/AtorynLabs/rune/actions/workflows/studio-ci.yml/badge.svg)](https://github.com/AtorynLabs/rune/actions/workflows/studio-ci.yml)
+[![Rune CI](https://github.com/AtorynLabs/rune/actions/workflows/rune-ci.yml/badge.svg)](https://github.com/AtorynLabs/rune/actions/workflows/rune-ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg)](https://atoryn.com/Studio)
 
@@ -129,7 +129,7 @@ is migrated automatically on upgrade.
 | `Cli/` | The `rune` binary: terminal UI, host protocol, bundled assets |
 | `docs/` | Architecture, git policy and provider contracts |
 | `scripts/` | Release builds, smoke tests and repository policy checks |
-| `.github/workflows/studio-ci.yml` | Quality gate and release builds on GitHub Actions |
+| `.github/workflows/rune-ci.yml` | Rune CI: quality gate on every push, release matrix on tags and `rune/*` |
 | `.rune/skills/` | Skills shipped with the project |
 
 ## License
