@@ -1,4 +1,4 @@
-# Studio / RuneCLI repository. Keep source, tests, assets,
+# Studio / rune repository (github.com/AtorynLabs/rune). Keep source, tests, assets,
 # Cargo.lock, .cargo/config.toml, and project instructions in Git.
 
 # Rust build output (includes target/test-tmp and audit artifacts).
