@@ -1031,7 +1031,14 @@ pub fn pick(
 
     if sessions.is_empty() {
         drop(term);
-        println!("No sessions yet in this workspace.");
+        println!(
+            "{}",
+            super::cli_ui::empty_state(
+                "No sessions yet in this workspace.",
+                "Run `rune` to start a new session.",
+                super::cli_ui::is_rich()
+            )
+        );
         return Ok(None);
     }
 
@@ -1188,6 +1195,252 @@ fn release_to_activate(d: &Driver) -> Option<std::path::PathBuf> {
 #[cfg(test)]
 fn release_to_activate(_: &Driver) -> Option<std::path::PathBuf> {
     None
+}
+
+// ---------------------------------------------------------------------------
+// Resuming a session that belongs to another workspace.
+//
+// A session may only be resumed inside its own project (the engine holds that
+// line). Asking the host to resume one from another folder used to surface
+// only "session host exited during startup (exit code 1)" and a log path
+// (owner, 2026-12-11): the person was left to find the folder themselves.
+// The workspace is now asked of the engine before any host starts, and a
+// mismatch is a choice in the app's own vocabulary, not an error.
+// ---------------------------------------------------------------------------
+
+/// The workspace a session belongs to, asked of the engine without starting
+/// the session's host. `None` when no such session exists anywhere.
+pub fn session_project(d: &mut Driver, session: i64) -> Result<Option<String>, String> {
+    let out = d.call(|id| Command::SessionList { id, project: None })?;
+    Ok(out["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|row| row["id"].as_i64() == Some(session))
+        .and_then(|row| row["project"].as_str())
+        .map(String::from))
+}
+
+/// Two folders name the same workspace when their canonical paths agree; a
+/// path that cannot be canonicalized (it is gone) only equals itself.
+fn same_workspace(a: &str, b: &str) -> bool {
+    let canon = |p: &str| {
+        runeengine::platform::canonical(std::path::Path::new(p))
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| p.to_string())
+    };
+    canon(a) == canon(b)
+}
+
+/// Why a cross-workspace resume cannot simply proceed, and the command that
+/// does resume it where it lives.
+fn workspace_mismatch(session: i64, current: &str, belongs: &str) -> String {
+    format!(
+        "Session #{session} belongs to {belongs}, not {current}. Run `rune -project \"{belongs}\" -resume {session}` there, or open it with `rune -session` inside that folder."
+    )
+}
+
+/// What the workspace choice resolves to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkspaceChoice {
+    Switch,
+    Quit,
+}
+
+/// The keyboard of the workspace choice: arrows move between the two rows,
+/// Enter confirms the row under `❯`, Esc — and the person's plain words `y`
+/// and `n` — answer without moving.
+fn workspace_key(selected: &mut usize, key: &Key) -> Option<WorkspaceChoice> {
+    match key {
+        Key::Up => {
+            *selected = selected.saturating_sub(1);
+            None
+        }
+        Key::Down => {
+            *selected = (*selected + 1).min(1);
+            None
+        }
+        Key::Enter => Some(if *selected == 0 {
+            WorkspaceChoice::Switch
+        } else {
+            WorkspaceChoice::Quit
+        }),
+        Key::Esc | Key::Ctrl('c') => Some(WorkspaceChoice::Quit),
+        Key::Char('y') => Some(WorkspaceChoice::Switch),
+        Key::Char('n') | Key::Char('q') => Some(WorkspaceChoice::Quit),
+        _ => None,
+    }
+}
+
+/// One radio row of the choice, drawn with the app's own marks: `❯` is the
+/// keyboard's row, `●` is the answer that would be given, `○` the other.
+fn workspace_row(row: usize, selected: usize, label: &str) -> String {
+    let caret = if row == selected {
+        format!("{ACCENT}❯{RESET}")
+    } else {
+        " ".to_string()
+    };
+    let radio = if row == selected { "●" } else { "○" };
+    if row == selected {
+        format!("  {caret} {ACCENT}{BOLD}{radio} {label}{RESET}")
+    } else {
+        format!("  {caret} {MUTED}{radio} {label}{RESET}")
+    }
+}
+
+/// The choice, as lines: which session, both folders, the two answers, and
+/// the keys — the same header, radio rows and hint line the rest of the app
+/// draws.
+fn workspace_prompt_frame(
+    session: i64,
+    current: &str,
+    wanted: &str,
+    selected: usize,
+    cols: u16,
+) -> Vec<String> {
+    let cols = cols.max(20) as usize;
+    let title = format!("{ACCENT}{BOLD}Another workspace{RESET}");
+    let sub = format!("{MUTED}session #{session}{RESET}");
+    let head_w = "Another workspace".len() + 1 + format!("session #{session}").len();
+    let rule = "─".repeat(cols.saturating_sub(head_w + 2).max(4));
+    let path_w = cols.saturating_sub(15).max(8);
+    vec![
+        format!("{title} {sub} {RULE}{rule}{RESET}"),
+        String::new(),
+        format!(
+            "  {MUTED}Workspace{RESET}  {TEXT}{}{RESET}",
+            truncate(wanted, path_w)
+        ),
+        format!(
+            "  {MUTED}Current{RESET}    {FAINT}{}{RESET}",
+            truncate(current, path_w)
+        ),
+        String::new(),
+        workspace_row(0, selected, "Switch to that workspace and resume"),
+        workspace_row(1, selected, "Stay here and quit"),
+        String::new(),
+        format!("  {FAINT}↑↓ to choose · Enter to confirm · Esc to quit{RESET}"),
+    ]
+}
+
+/// Repaint only the lines that changed, as the picker does, so an arrow key
+/// moves the caret without the screen blinking.
+fn paint_prompt(prev: &mut Vec<String>, frame: &[String]) {
+    let mut out = String::new();
+    if prev.len() != frame.len() {
+        out.push_str(CLEAR_SCREEN);
+        *prev = vec![String::new(); frame.len()];
+    }
+    for (i, line) in frame.iter().enumerate() {
+        if prev.get(i) != Some(line) {
+            out.push_str(&at(i as u16 + 1, 1));
+            out.push_str(CLEAR_LINE);
+            out.push_str(line);
+        }
+    }
+    out.push_str(RESET);
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(out.as_bytes());
+    let _ = stdout.flush();
+    *prev = frame.to_vec();
+}
+
+/// Resolve which workspace `-resume <session>` opens.
+///
+/// Returns `Some((project, term))` when the resume may proceed — the caller
+/// keeps the already-entered terminal, so no second transition flashes — and
+/// `None` when the person chose to stay where they are. A pipe (no terminal)
+/// gets a sentence naming both folders instead of a host that cannot start.
+pub fn resume_workspace(
+    d: &mut Driver,
+    session: i64,
+    current: String,
+) -> Result<Option<(String, Option<term::Term>)>, String> {
+    if !term::is_tty() {
+        let Some(belongs) = session_project(d, session)? else {
+            return Err(format!("No session #{session} exists in any workspace."));
+        };
+        if same_workspace(&belongs, &current) {
+            return Ok(Some((current, None)));
+        }
+        return Err(workspace_mismatch(session, &current, &belongs));
+    }
+
+    super::theme::init();
+    term::guard_panics();
+    let term = term::enter_or_report(true)?;
+    let looked = super::draw::run_with_loading_transition(
+        Some(&term),
+        &format!("Loading session #{session}…"),
+        Duration::ZERO,
+        Duration::from_millis(80),
+        || session_project(d, session),
+    );
+    let belongs = match looked {
+        Ok(found) => found,
+        Err(e) => {
+            drop(term);
+            return Err(e);
+        }
+    };
+    let Some(belongs) = belongs else {
+        drop(term);
+        return Err(format!("No session #{session} exists in any workspace."));
+    };
+    if same_workspace(&belongs, &current) {
+        return Ok(Some((current, Some(term))));
+    }
+    let wanted = match crate::driver::workspace(Some(std::path::PathBuf::from(&belongs))) {
+        Ok(path) => path,
+        Err(e) => {
+            drop(term);
+            return Err(format!(
+                "Session #{session} belongs to {belongs}, which cannot be opened: {e}"
+            ));
+        }
+    };
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    super::input::spawn(tx);
+    let mut selected = 0usize;
+    let mut shown: Vec<String> = Vec::new();
+    loop {
+        let (_, cols) = term.size();
+        let frame = workspace_prompt_frame(session, &current, &wanted, selected, cols);
+        paint_prompt(&mut shown, &frame);
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(key) => match workspace_key(&mut selected, &key) {
+                Some(WorkspaceChoice::Switch) => return Ok(Some((wanted, Some(term)))),
+                Some(WorkspaceChoice::Quit) => {
+                    drop(term);
+                    let rich = super::cli_ui::is_rich();
+                    println!(
+                        "{}",
+                        super::cli_ui::notice(
+                            super::cli_ui::Badge::Inactive,
+                            &format!("Session #{session} was not resumed."),
+                            rich
+                        )
+                    );
+                    println!(
+                        "{}",
+                        super::cli_ui::hint(
+                            &format!(
+                                "Resume it there: rune -project \"{wanted}\" -resume {session}"
+                            ),
+                            rich
+                        )
+                    );
+                    return Ok(None);
+                }
+                None => {}
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    drop(term);
+    Ok(None)
 }
 
 /// `exec` the build at `exe` with this process's own arguments, the terminal
@@ -1790,5 +2043,89 @@ mod tests {
         assert_eq!(picker.sessions[0].branches[1].label, "new label");
         assert_eq!(picker.branch_view, Some(1));
         assert!(!picker.done);
+    }
+
+    #[test]
+    fn the_workspace_choice_is_arrows_enter_and_escape() {
+        let mut selected = 0usize;
+        assert_eq!(workspace_key(&mut selected, &Key::Up), None);
+        assert_eq!(selected, 0, "the first row is already the edge");
+        assert_eq!(workspace_key(&mut selected, &Key::Down), None);
+        assert_eq!(selected, 1);
+        assert_eq!(workspace_key(&mut selected, &Key::Down), None);
+        assert_eq!(selected, 1, "two rows, and the second is the edge");
+        assert_eq!(
+            workspace_key(&mut selected, &Key::Enter),
+            Some(WorkspaceChoice::Quit)
+        );
+
+        let mut selected = 1usize;
+        assert_eq!(workspace_key(&mut selected, &Key::Up), None);
+        assert_eq!(
+            workspace_key(&mut selected, &Key::Enter),
+            Some(WorkspaceChoice::Switch)
+        );
+        assert_eq!(
+            workspace_key(&mut selected, &Key::Esc),
+            Some(WorkspaceChoice::Quit)
+        );
+        // The person's plain answer, without moving the caret.
+        assert_eq!(
+            workspace_key(&mut selected, &Key::Char('y')),
+            Some(WorkspaceChoice::Switch)
+        );
+        assert_eq!(
+            workspace_key(&mut selected, &Key::Char('n')),
+            Some(WorkspaceChoice::Quit)
+        );
+    }
+
+    #[test]
+    fn the_workspace_choice_names_the_session_both_folders_and_the_keys() {
+        let frame = workspace_prompt_frame(
+            854,
+            "/home/noire/Project/Atoryn/Studio",
+            "/home/noire/Project/Atoryn",
+            0,
+            100,
+        );
+        let full = frame.join("\n");
+        assert!(full.contains("Another workspace"));
+        assert!(full.contains("session #854"));
+        assert!(full.contains("Workspace"));
+        assert!(full.contains("/home/noire/Project/Atoryn"));
+        assert!(full.contains("Current"));
+        assert!(full.contains("/home/noire/Project/Atoryn/Studio"));
+        assert!(full.contains('❯'), "the keyboard's row keeps the app caret");
+        assert!(
+            full.contains('●'),
+            "the answer that would be given is filled"
+        );
+        assert!(full.contains('○'), "the other answer is hollow");
+        assert!(full.contains("↑↓ to choose · Enter to confirm · Esc to quit"));
+        assert!(
+            !full.contains('◆')
+                && !full.contains('◇')
+                && !full.contains('✗')
+                && !full.contains('⚠')
+        );
+
+        let moved = workspace_prompt_frame(854, "/a", "/b", 1, 100).join("\n");
+        assert!(
+            moved.matches('❯').count() == 1 && moved.contains("Stay here and quit"),
+            "one caret, and it names the quit row when moved: {moved}"
+        );
+    }
+
+    #[test]
+    fn a_mismatch_says_both_folders_and_the_command_that_resumes_it() {
+        let said = workspace_mismatch(854, "/a/b/c", "/a/b");
+        assert!(said.contains("/a/b"));
+        assert!(said.contains("/a/b/c"));
+        assert!(said.contains("rune -project \"/a/b\" -resume 854"));
+        assert!(same_workspace("/a/b", "/a/b"));
+        assert!(!same_workspace("/a/b", "/a/b/c"));
+        // A path that is gone cannot be canonicalized, so it equals itself.
+        assert!(same_workspace("/definitely/gone", "/definitely/gone"));
     }
 }

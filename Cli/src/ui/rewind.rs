@@ -147,26 +147,25 @@ pub fn document(app: &App, width: usize) -> Document {
         };
         let prompt_clean = super::ansi::plain(&entry.prompt).replace('\n', " ↵ ");
         let prompt_trim = super::ansi::truncate(&prompt_clean, width.saturating_sub(10).max(16));
-        let line1 = format!(
-            "  {mark} {TEXT}Turn {}{RESET}  {MUTED}{dt} · {later_note}{RESET}{tag}",
-            entry.turn
+        let mut turn_sink = super::draw::Sink::default();
+        turn_sink.content(
+            &format!("  {mark} "),
+            &format!(
+                "{TEXT}Turn {}{RESET}  {MUTED}{dt} · {later_note}{RESET}{tag}",
+                entry.turn
+            ),
+            "",
+            Hit::Rewind(i),
         );
-        let line2 = if is_sel {
-            format!("      {TEXT}{prompt_trim}{RESET}")
-        } else {
-            format!("      {MUTED}{prompt_trim}{RESET}")
-        };
-        let range = doc.append_at(
-            format!("turn:{}", entry.turn),
-            vec![line1, line2, String::new()],
-            |line_idx| {
-                if line_idx < 2 {
-                    Hit::Rewind(i)
-                } else {
-                    Hit::None
-                }
-            },
+        let prompt_ink = if is_sel { TEXT } else { MUTED };
+        turn_sink.content(
+            "      ",
+            &format!("{prompt_ink}{prompt_trim}{RESET}"),
+            "",
+            Hit::Rewind(i),
         );
+        turn_sink.chrome(String::new(), Hit::None);
+        let range = doc.append_sink(format!("turn:{}", entry.turn), turn_sink);
         if is_sel {
             doc.focus = Some(range.start..range.start + 2);
         }

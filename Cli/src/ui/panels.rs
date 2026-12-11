@@ -467,12 +467,16 @@ fn sub_agents_document(app: &App, width: usize) -> super::panel_view::Document {
             );
             let md_w = width.saturating_sub(4).max(16);
             let task_md = super::markdown::render_response(&sa.task, md_w);
-            for line in task_md.lines {
-                task_sink.push(if line.is_empty() {
-                    String::new()
+            for (line, mut spans) in task_md.lines.into_iter().zip(task_md.copy) {
+                if line.is_empty() {
+                    task_sink.chrome(String::new(), super::draw::Hit::None);
                 } else {
-                    format!("  {line}")
-                });
+                    for span in &mut spans {
+                        span.columns.start += 2;
+                        span.columns.end += 2;
+                    }
+                    task_sink.push_ranges(format!("  {line}"), super::draw::Hit::None, spans);
+                }
             }
             task_sink.push(String::new());
             doc.append_sink("task", task_sink);
@@ -494,12 +498,16 @@ fn sub_agents_document(app: &App, width: usize) -> super::panel_view::Document {
                 let mut sum_sink = super::draw::Sink::default();
                 heading_into(&mut sum_sink, "  ", "REPORT", width.saturating_sub(4));
                 let sum_md = super::markdown::render_response(sum, md_w);
-                for line in sum_md.lines {
-                    sum_sink.push(if line.is_empty() {
-                        String::new()
+                for (line, mut spans) in sum_md.lines.into_iter().zip(sum_md.copy) {
+                    if line.is_empty() {
+                        sum_sink.chrome(String::new(), super::draw::Hit::None);
                     } else {
-                        format!("  {line}")
-                    });
+                        for span in &mut spans {
+                            span.columns.start += 2;
+                            span.columns.end += 2;
+                        }
+                        sum_sink.push_ranges(format!("  {line}"), super::draw::Hit::None, spans);
+                    }
                 }
                 sum_sink.push(String::new());
                 doc.append_sink("summary", sum_sink);
@@ -584,38 +592,40 @@ fn sub_agents_document(app: &App, width: usize) -> super::panel_view::Document {
             _ => MUTED,
         };
         let elapsed_s = ((sa.finished_at.unwrap_or(now_ms) - sa.started_at).max(0) / 1000) as u64;
-        let line1 = format!(
-            "  {mark} {TEXT}{}{} {FAINT}·{RESET} {MUTED}{}{RESET} {FAINT}·{RESET} {MUTED}{}{RESET} {FAINT}·{RESET} {status_ink}{}{RESET}",
-            sa.name,
-            ansi::RESET,
-            sa.model,
-            sa.mode,
-            sa.status
-        );
         let cost_str = sa
             .cost_micros
             .map(|m| format!(" · ${:.4}", m as f64 / 1_000_000.0))
             .unwrap_or_default();
-        let line2 = format!(
-            "      {FAINT}in {} · out {} · cache {}{} · {} · step {}{RESET}",
-            super::draw::thousands(sa.tok_in),
-            super::draw::thousands(sa.tok_out),
-            super::draw::thousands(sa.cache_in),
-            cost_str,
-            super::draw::format_duration(elapsed_s),
-            sa.step
+        let mut entry_sink = Sink::default();
+        entry_sink.content(
+            &format!("  {mark} "),
+            &format!(
+                "{TEXT}{}{} {FAINT}·{RESET} {MUTED}{}{RESET} {FAINT}·{RESET} {MUTED}{}{RESET} {FAINT}·{RESET} {status_ink}{}{RESET}",
+                sa.name,
+                ansi::RESET,
+                sa.model,
+                sa.mode,
+                sa.status
+            ),
+            "",
+            super::draw::Hit::SubAgent(i),
         );
-        let range = doc.append_at(
-            format!("sa:{}", sa.id),
-            vec![line1, line2, String::new()],
-            |line_idx| {
-                if line_idx < 2 {
-                    super::draw::Hit::SubAgent(i)
-                } else {
-                    super::draw::Hit::None
-                }
-            },
+        entry_sink.content(
+            "      ",
+            &format!(
+                "{FAINT}in {} · out {} · cache {}{} · {} · step {}{RESET}",
+                super::draw::thousands(sa.tok_in),
+                super::draw::thousands(sa.tok_out),
+                super::draw::thousands(sa.cache_in),
+                cost_str,
+                super::draw::format_duration(elapsed_s),
+                sa.step
+            ),
+            "",
+            super::draw::Hit::SubAgent(i),
         );
+        entry_sink.chrome(String::new(), super::draw::Hit::None);
+        let range = doc.append_sink(format!("sa:{}", sa.id), entry_sink);
         if is_sel {
             doc.focus = Some(range.start..range.start + 2);
         }
@@ -1176,24 +1186,35 @@ fn logs_document(app: &App, width: usize) -> super::panel_view::Document {
             LogLevel::Error => ("error", super::ansi::REMOVED),
         };
         let source: String = entry.source.chars().take(SOURCE).collect();
-        let head = format!(
-            "  {cursor} {FAINT}{}{}  {ink}{level:<5}{}  {MUTED}{source:<SOURCE$}{} ",
+        let hit = super::draw::Hit::Log(i);
+        let mut entry_sink = Sink::default();
+        for spacer in out.drain(..) {
+            entry_sink.chrome(spacer, hit);
+        }
+        let meta = format!(
+            "{FAINT}{}{}  {ink}{level:<5}{}  {MUTED}{source:<SOURCE$}{} ",
             super::term::epoch_hms(entry.at),
             ansi::RESET,
             ansi::RESET,
             ansi::RESET
         );
+        let cursor_prefix = format!("  {cursor} ");
         let plain_msg = ansi::plain(&ansi::tame(&entry.message));
         let opened = app.is_log_open(entry);
         if opened {
+            let pad = " ".repeat(indent);
             for (k, line) in ansi::wrap(&plain_msg, text_width).iter().enumerate() {
                 if k == 0 {
-                    out.push(format!("{head}{TEXT}{line}{}", ansi::RESET));
+                    entry_sink.content(
+                        &cursor_prefix,
+                        &format!("{meta}{TEXT}{line}{}", ansi::RESET),
+                        "",
+                        hit,
+                    );
                 } else {
-                    out.push(format!("{}{TEXT}{line}{}", " ".repeat(indent), ansi::RESET));
+                    entry_sink.content(&pad, &format!("{TEXT}{line}{}", ansi::RESET), "", hit);
                 }
             }
-            let pad = " ".repeat(indent);
             if let Some(detail) = &entry.detail {
                 if let Some(raw) = detail["raw"].as_str().filter(|s| !s.trim().is_empty()) {
                     // The verbatim upstream body, wire frame, or provider usage
@@ -1201,7 +1222,12 @@ fn logs_document(app: &App, width: usize) -> super::panel_view::Document {
                     // the endpoint (owner, 2026-12-01).
                     for line in raw.lines() {
                         for wrapped in ansi::wrap(&ansi::plain(&ansi::tame(line)), text_width) {
-                            out.push(format!("{pad}{TEXT}{wrapped}{}", ansi::RESET));
+                            entry_sink.content(
+                                &pad,
+                                &format!("{TEXT}{wrapped}{}", ansi::RESET),
+                                "",
+                                hit,
+                            );
                         }
                     }
                 } else if let Some(text) = detail["text"].as_str() {
@@ -1209,7 +1235,12 @@ fn logs_document(app: &App, width: usize) -> super::panel_view::Document {
                     // given, a status update — shown as the text it is.
                     for line in text.lines() {
                         for wrapped in ansi::wrap(&ansi::plain(&ansi::tame(line)), text_width) {
-                            out.push(format!("{pad}{TEXT}{wrapped}{}", ansi::RESET));
+                            entry_sink.content(
+                                &pad,
+                                &format!("{TEXT}{wrapped}{}", ansi::RESET),
+                                "",
+                                hit,
+                            );
                         }
                     }
                 }
@@ -1218,7 +1249,12 @@ fn logs_document(app: &App, width: usize) -> super::panel_view::Document {
             // Collapsed default: strictly one compact summary line per log entry.
             let one_line = plain_msg.split_whitespace().collect::<Vec<_>>().join(" ");
             let summary = ansi::truncate(&one_line, text_width);
-            out.push(format!("{head}{TEXT}{summary}{}", ansi::RESET));
+            entry_sink.content(
+                &cursor_prefix,
+                &format!("{meta}{TEXT}{summary}{}", ansi::RESET),
+                "",
+                hit,
+            );
         }
         let occ = seen_keys
             .entry((
@@ -1240,12 +1276,7 @@ fn logs_document(app: &App, width: usize) -> super::panel_view::Document {
                 entry.at, entry.source, entry.code, entry.message
             )
         };
-        let range = doc.append_at(span_key, std::mem::take(&mut out), |_| {
-            super::draw::Hit::Log(i)
-        });
-        if title_row > 0 {
-            doc.sink.copy[range.start].clear();
-        }
+        let range = doc.append_sink(span_key, entry_sink);
         if i == selected {
             let start = range.start + title_row;
             let end = if opened { range.end } else { start + 1 };
@@ -1468,18 +1499,22 @@ fn shells_document(app: &App, width: usize) -> super::panel_view::Document {
         .unwrap_or(3)
         .max(8);
 
-    out.push(format!(
-        "    {FAINT}{:<status_w$}   {:<id_w$}   {}   TIME{RESET}",
-        "STATUS",
-        "ID",
-        pad_center("PID", pid_w),
-    ));
+    out.chrome(
+        format!(
+            "    {FAINT}{:<status_w$}   {:<id_w$}   {}   TIME{RESET}",
+            "STATUS",
+            "ID",
+            pad_center("PID", pid_w),
+        ),
+        super::draw::Hit::None,
+    );
     doc.append_sink("header", std::mem::take(&mut out));
 
-    let mut body = Vec::new();
     for (i, (entry, (status_text, status_ink, pid_str, dur_str))) in
         entries.iter().zip(prepared.iter()).enumerate()
     {
+        let mut body = Sink::default();
+        let hit = super::draw::Hit::Shell(i);
         let cursor = if i == selected {
             format!("{ACCENT}›{RESET}")
         } else {
@@ -1490,9 +1525,14 @@ fn shells_document(app: &App, width: usize) -> super::panel_view::Document {
         let id_padded = ansi::pad(&entry.task_id, id_w);
         let pid_centered = pad_center(pid_str, pid_w);
 
-        body.push(format!(
-            "  {cursor} {status_ink}{status_padded}{RESET}   {id_ink}{id_padded}{RESET}   {FAINT}{pid_centered}{RESET}   {FAINT}{dur_str}{RESET}"
-        ));
+        body.content(
+            &format!("  {cursor} "),
+            &format!(
+                "{status_ink}{status_padded}{RESET}   {id_ink}{id_padded}{RESET}   {FAINT}{pid_centered}{RESET}   {FAINT}{dur_str}{RESET}"
+            ),
+            "",
+            hit,
+        );
 
         if app.shell_open.as_deref() == Some(entry.task_id.as_str()) {
             doc.follow_tail = true;
@@ -1522,52 +1562,47 @@ fn shells_document(app: &App, width: usize) -> super::panel_view::Document {
             let box_w = (max_content_w + 4).clamp(closed_width, max_avail);
             let box_inner = box_w.saturating_sub(4);
             let header = ansi::truncate(&entry.shell, box_w.saturating_sub(6));
-            body.push(format!("    {}", super::draw::box_top(&header, box_w)));
+            body.chrome(format!("    {}", super::draw::box_top(&header, box_w)), hit);
             let cmd_lines: Vec<String> =
                 ansi::wrap(&format!("{prompt_prefix}{cmd_plain}"), box_inner.max(8));
-            for line in cmd_lines {
-                body.push(format!(
-                    "    {}",
-                    super::draw::boxed(&format!("{ACCENT}{line}{RESET}"), box_inner)
-                ));
+            for (idx, line) in cmd_lines.into_iter().enumerate() {
+                body.boxed("    ", &format!("{ACCENT}{line}{RESET}"), box_inner, hit);
+                if idx == 0 {
+                    if let Some(span) = body.copy.last_mut().and_then(|spans| spans.first_mut()) {
+                        span.columns.start = (span.columns.start + prompt_w).min(span.columns.end);
+                    }
+                }
             }
-            body.push(format!("    {}", super::draw::box_divider(box_w)));
+            body.chrome(format!("    {}", super::draw::box_divider(box_w)), hit);
             if let Some(note) = &entry.capture_note {
                 for wrapped in ansi::wrap(&ansi::plain(note), box_inner.max(8)) {
-                    body.push(format!(
-                        "    {}",
-                        super::draw::boxed(&format!("{WARN}{wrapped}{RESET}"), box_inner)
-                    ));
+                    body.boxed("    ", &format!("{WARN}{wrapped}{RESET}"), box_inner, hit);
                 }
             }
             if entry.tail.trim().is_empty() {
-                body.push(format!(
-                    "    {}",
-                    super::draw::boxed(
-                        &format!("{MUTED}(no output captured yet){RESET}"),
-                        box_inner
-                    )
-                ));
+                body.chrome(
+                    format!(
+                        "    {}",
+                        super::draw::boxed(
+                            &format!("{MUTED}(no output captured yet){RESET}"),
+                            box_inner
+                        )
+                    ),
+                    hit,
+                );
             } else {
                 for raw_line in entry.tail.lines() {
                     let tamed = ansi::tame(raw_line.trim_end_matches('\r'));
                     let wrapped = ansi::wrap(&tamed, box_inner.max(8));
                     for line in wrapped {
-                        body.push(format!(
-                            "    {}",
-                            super::draw::boxed(&format!("{TEXT}{line}{RESET}"), box_inner)
-                        ));
+                        body.boxed("    ", &format!("{TEXT}{line}{RESET}"), box_inner, hit);
                     }
                 }
             }
-            body.push(format!("    {}", super::draw::box_bottom(box_w)));
+            body.chrome(format!("    {}", super::draw::box_bottom(box_w)), hit);
         }
 
-        let range = doc.append_at(
-            format!("shell:{}", entry.task_id),
-            std::mem::take(&mut body),
-            |_| super::draw::Hit::Shell(i),
-        );
+        let range = doc.append_sink(format!("shell:{}", entry.task_id), body);
         if i == selected {
             doc.focus = Some(range.start..range.start + 1);
         }

@@ -25,6 +25,7 @@
 pub mod ansi;
 pub mod banner;
 pub mod blocks;
+pub mod cli_ui;
 #[path = "Composer.rs"]
 pub mod composer;
 pub mod draw;
@@ -929,20 +930,8 @@ pub fn run_with_term(
         None => Some(term::enter_or_report(initial_limits.mouse())?),
     };
 
-    let startup_label = match (resume, branch.as_deref()) {
-        (Some(id), Some(b)) if b != "main" => format!("Loading session #{id} (branch {b})…"),
-        (Some(id), _) => format!("Loading session #{id}…"),
-        (None, _) => "Starting Rune…".to_string(),
-    };
-    // The spinner is on from millisecond zero for both a resume (which may
-    // wait on the session host) and a fresh start (which may wait on the
-    // engine); a load that finishes before the first frame draws none, and
-    // the dwell is short so a fast startup stays fast (Poin 4).
-    let (show_after, min_dwell) = if resume.is_some() && handed.is_none() {
-        (Duration::ZERO, Duration::from_millis(80))
-    } else {
-        (Duration::ZERO, Duration::ZERO)
-    };
+    let (startup_label, show_after, min_dwell) =
+        startup_loading_spec(resume, branch.as_deref(), handed.is_some());
     let handed_token = handed.as_ref().and_then(|w| w.draft.clone());
     #[cfg(not(test))]
     let is_handover = handed.is_some();
@@ -1213,12 +1202,12 @@ pub fn run_with_term(
             }
             Msg::SessionDetached(_) => false,
             Msg::HostUpgrade(id) => {
-                start_reconnect(&mut app, &mut d, &tx, id);
+                start_reconnect(&mut app, &mut d, &tx, id, true);
                 true
             }
             Msg::HostGone(id, stream) => {
                 if stream == EVENT_STREAM.load(std::sync::atomic::Ordering::Relaxed) && !app.quit {
-                    start_reconnect(&mut app, &mut d, &tx, id);
+                    start_reconnect(&mut app, &mut d, &tx, id, false);
                 }
                 true
             }
@@ -1290,14 +1279,14 @@ pub fn run_with_term(
                 }
                 Msg::SessionDetached(_) => {}
                 Msg::HostUpgrade(id) => {
-                    start_reconnect(&mut app, &mut d, &tx, id);
+                    start_reconnect(&mut app, &mut d, &tx, id, true);
                     repaint = true;
                 }
                 Msg::HostGone(id, stream) => {
                     if stream == EVENT_STREAM.load(std::sync::atomic::Ordering::Relaxed)
                         && !app.quit
                     {
-                        start_reconnect(&mut app, &mut d, &tx, id);
+                        start_reconnect(&mut app, &mut d, &tx, id, false);
                     }
                     repaint = true;
                 }
@@ -1750,12 +1739,45 @@ impl App {
 /// command for its successor, and find that successor on a worker thread — the
 /// screen keeps painting and taking keys meanwhile, and nothing typed is routed
 /// anywhere but the next host.
-fn start_reconnect(app: &mut App, d: &mut Driver, tx: &Sender<Msg>, session: i64) {
+fn startup_loading_spec(
+    resume: Option<i64>,
+    branch: Option<&str>,
+    is_handover: bool,
+) -> (String, Duration, Duration) {
+    if is_handover {
+        // Post-upgrade exec handover reattaches to the session the user is
+        // already in. Avoid flashing "Loading session #id…" by keeping a brief
+        // grace window and an update-consistent label if reconnect takes longer.
+        return (
+            "Finishing update…".to_string(),
+            Duration::from_millis(120),
+            Duration::ZERO,
+        );
+    }
+    let label = match (resume, branch) {
+        (Some(id), Some(b)) if b != "main" => format!("Loading session #{id} (branch {b})…"),
+        (Some(id), _) => format!("Loading session #{id}…"),
+        (None, _) => "Starting Rune…".to_string(),
+    };
+    let min_dwell = if resume.is_some() {
+        Duration::from_millis(80)
+    } else {
+        Duration::ZERO
+    };
+    (label, Duration::ZERO, min_dwell)
+}
+
+fn start_reconnect(app: &mut App, d: &mut Driver, tx: &Sender<Msg>, session: i64, upgrading: bool) {
     if Some(session) != app.session || d.reconnecting {
         return;
     }
     d.begin_reconnect();
-    app.begin_transition("Reconnecting session…", Duration::from_millis(260));
+    let label = if upgrading {
+        "Updating Rune…"
+    } else {
+        "Reconnecting session…"
+    };
+    app.begin_transition(label, Duration::from_millis(260));
     app.note("Activating the installed Rune release; reconnecting…");
     #[cfg(not(test))]
     let launcher = d.launcher(session, &app.project).ok();
@@ -8746,5 +8768,30 @@ mod wave3_tests {
             !app.notified.iter().any(|t| t.contains("bg_1")),
             "done ends the run's records"
         );
+    }
+
+    #[test]
+    fn startup_loading_spec_uses_handover_label_and_grace_delay_during_auto_update() {
+        let (label, show_after, min_dwell) = startup_loading_spec(Some(42), None, true);
+        assert_eq!(label, "Finishing update…");
+        assert!(
+            !label.contains("Loading session"),
+            "handover must not flash 'Loading session': {label}"
+        );
+        assert_eq!(show_after, Duration::from_millis(120));
+        assert_eq!(min_dwell, Duration::ZERO);
+
+        let (label_resume, show_resume, dwell_resume) = startup_loading_spec(Some(42), None, false);
+        assert_eq!(label_resume, "Loading session #42…");
+        assert_eq!(show_resume, Duration::ZERO);
+        assert_eq!(dwell_resume, Duration::from_millis(80));
+
+        let (label_branch, _, _) = startup_loading_spec(Some(42), Some("exp"), false);
+        assert_eq!(label_branch, "Loading session #42 (branch exp)…");
+
+        let (label_fresh, show_fresh, dwell_fresh) = startup_loading_spec(None, None, false);
+        assert_eq!(label_fresh, "Starting Rune…");
+        assert_eq!(show_fresh, Duration::ZERO);
+        assert_eq!(dwell_fresh, Duration::ZERO);
     }
 }

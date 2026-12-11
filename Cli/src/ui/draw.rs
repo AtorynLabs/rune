@@ -1191,16 +1191,16 @@ fn jump_hint(app: &App, text_w: usize) -> Option<(String, u16)> {
     Some((label, first as u16))
 }
 
-pub(crate) fn paint_loading_frame(
+pub(crate) fn format_loading_frame(
     rows: u16,
     cols: u16,
     frame_idx: usize,
     label: &str,
     clear: bool,
-) {
+) -> String {
     let rows = rows.max(6) as usize;
     let cols = cols.max(20) as usize;
-    let mid_row = (rows.saturating_sub(2) / 2).max(1) + 1;
+    let mid_row = (rows / 2) + 1;
     let spin = pulse::spinner(frame_idx);
     let msg = format!("{ACCENT}{BOLD}{spin}{RESET}  {MUTED}{label}{RESET}");
     let msg_w = ansi::width(&msg);
@@ -1211,19 +1211,21 @@ pub(crate) fn paint_loading_frame(
     out.push_str("\x1b[?2026h\x1b[?25l");
     if clear {
         out.push_str(ansi::CLEAR_SCREEN);
-        let ver = runeengine::DISPLAY_VERSION;
-        let ver_w = ansi::width(ver);
-        if cols > ver_w + 2 {
-            let ver_pad = cols.saturating_sub(ver_w + 1);
-            out.push_str(&format!(
-                "\x1b[{rows};1H\x1b[2K{}{FAINT}{ver}{RESET}",
-                " ".repeat(ver_pad)
-            ));
-        }
     }
     out.push_str(&format!(
         "\x1b[{mid_row};1H\x1b[2K{centered}{RESET}\x1b[?2026l"
     ));
+    out
+}
+
+pub(crate) fn paint_loading_frame(
+    rows: u16,
+    cols: u16,
+    frame_idx: usize,
+    label: &str,
+    clear: bool,
+) {
+    let out = format_loading_frame(rows, cols, frame_idx, label, clear);
     let mut stdout = std::io::stdout();
     let _ = stdout.write_all(out.as_bytes());
     let _ = stdout.flush();
@@ -15853,6 +15855,24 @@ mod tests {
         assert!(
             app.sidebar_cols.is_some(),
             "panel loading must keep sidebar visible when split is active"
+        );
+    }
+
+    #[test]
+    fn loading_frame_omits_version_footer_and_centers_spinner() {
+        let frame = format_loading_frame(24, 120, 0, "Loading sessions…", true);
+        let plain = ansi::plain(&frame);
+        assert!(
+            plain.contains("Loading sessions…"),
+            "loading frame must contain the centered label: {plain:?}"
+        );
+        assert!(
+            !plain.contains(runeengine::DISPLAY_VERSION),
+            "loading frame must not render the version footer: {plain:?}"
+        );
+        assert!(
+            frame.contains("\x1b[13;1H"),
+            "loading frame should center on row (rows / 2) + 1: {frame:?}"
         );
     }
 

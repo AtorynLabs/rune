@@ -350,13 +350,20 @@ fn diff(doc: &mut Document, shown: &Shown, side: Side, width: usize) {
         }
         _ => {}
     }
-    doc.append("diff:body", hunk_rows(hunks, width));
+    doc.append_sink("diff:body", hunk_sink(hunks, width));
 }
 
 /// The hunks GitHub's way: the old line number, the new one, then the line —
 /// a removed line has only the old number, an added one only the new — and a
-/// rule across between hunks. A long line wraps under its own text.
+/// rule across between hunks. A long line wraps under its own text. The
+/// document itself publishes `hunk_sink` so drag-copy can exclude the
+/// furniture; the plain rows remain the tests' oracle.
+#[cfg(test)]
 pub fn hunk_rows(hunks: &[Value], width: usize) -> Vec<String> {
+    hunk_sink(hunks, width).lines
+}
+
+fn hunk_sink(hunks: &[Value], width: usize) -> super::draw::Sink {
     let last = hunks
         .iter()
         .map(|h| {
@@ -370,14 +377,17 @@ pub fn hunk_rows(hunks: &[Value], width: usize) -> Vec<String> {
     let w = last.to_string().len().max(3);
     let gutter = 2 * w + 2;
     let text_w = width.saturating_sub(gutter + 4).max(8);
-    let mut out = Vec::new();
+    let mut out = super::draw::Sink::default();
     for (n, hunk) in hunks.iter().enumerate() {
         if n > 0 {
-            out.push(format!(
-                "{RULE}{}┼{}{RESET}",
-                "─".repeat(gutter),
-                "─".repeat(width.saturating_sub(gutter + 1))
-            ));
+            out.chrome(
+                format!(
+                    "{RULE}{}┼{}{RESET}",
+                    "─".repeat(gutter),
+                    "─".repeat(width.saturating_sub(gutter + 1))
+                ),
+                Hit::None,
+            );
         }
         let mut old = hunk["old_start"].as_u64().unwrap_or(1);
         let mut new = hunk["new_start"].as_u64().unwrap_or(1);
@@ -405,18 +415,28 @@ pub fn hunk_rows(hunks: &[Value], width: usize) -> Vec<String> {
             let parts = ansi::wrap(&text, text_w);
             for (k, part) in parts.iter().enumerate() {
                 if k == 0 {
-                    out.push(format!(
-                        "{numbers} {RULE}│{RESET} {ink}{mark} {part}{RESET}"
-                    ));
+                    out.content(
+                        &format!("{numbers} {RULE}│{RESET} "),
+                        &format!("{ink}{mark} {part}{RESET}"),
+                        "",
+                        Hit::None,
+                    );
                 } else {
-                    out.push(format!(
-                        "{} {RULE}│{RESET} {ink}  {part}{RESET}",
-                        " ".repeat(gutter - 1)
-                    ));
+                    out.content(
+                        &format!("{} {RULE}│{RESET} ", " ".repeat(gutter - 1)),
+                        &format!("{ink}  {part}{RESET}"),
+                        "",
+                        Hit::None,
+                    );
                 }
             }
             if parts.is_empty() {
-                out.push(format!("{numbers} {RULE}│{RESET} {ink}{mark}{RESET}"));
+                out.content(
+                    &format!("{numbers} {RULE}│{RESET} "),
+                    &format!("{ink}{mark}{RESET}"),
+                    "",
+                    Hit::None,
+                );
             }
         }
     }

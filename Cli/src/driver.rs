@@ -657,10 +657,7 @@ impl HostLauncher {
             if !elsewhere {
                 if let Some(code) = child.try_wait().map_err(|e| e.to_string())? {
                     if code != crate::session_ipc::OWNED_ELSEWHERE {
-                        return Err(format!(
-                            "session host exited during startup (exit code {code}); diagnostic log: {}",
-                            log_path.display()
-                        ));
+                        return Err(startup_failure(&log_path, code));
                     }
                     elsewhere = true;
                 }
@@ -692,6 +689,30 @@ impl HostLauncher {
             runeengine::panic::lock(&launched).retain(|p| *p != pid);
             forget_quiet_log(&log);
         });
+    }
+}
+
+/// Why a host that never answered stopped, told in its own words.
+///
+/// The host writes the reason it refused to start ("rune: invalid: Cannot
+/// resume session #854: it belongs to project …") to its log before exiting.
+/// Reporting only "exit code 1" and a path left the person to open the file
+/// and read it themselves (owner, 2026-12-11): the last line it wrote is the
+/// sentence they can act on, and it is used when it is there.
+fn startup_failure(log: &std::path::Path, code: i32) -> String {
+    let told = std::fs::read_to_string(log).ok().and_then(|text| {
+        text.lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(|line| line.strip_prefix("rune: ").unwrap_or(line).to_string())
+    });
+    match told {
+        Some(reason) => format!("session host stopped during startup: {reason}"),
+        None => format!(
+            "session host exited during startup (exit code {code}); diagnostic log: {}",
+            log.display()
+        ),
     }
 }
 
@@ -1153,5 +1174,37 @@ mod tests {
         };
         assert!(d.observe(&accepted));
         assert!(d.inflight.is_empty());
+    }
+
+    #[test]
+    fn a_host_that_refused_says_why_in_stead_of_naming_a_log() {
+        let dir = std::env::temp_dir().join(format!("rune-host-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("session_1.host.log");
+        std::fs::write(
+            &log,
+            "rune: invalid: Cannot resume session #854: it belongs to project '/a/b', but current project is '/a/b/c'.\n",
+        )
+        .unwrap();
+        let reason = startup_failure(&log, 1);
+        assert!(
+            reason.contains("belongs to project '/a/b'"),
+            "the host's own sentence is carried: {reason}"
+        );
+        assert!(
+            !reason.contains("exit code"),
+            "no bare exit code when the host named a reason: {reason}"
+        );
+        assert!(
+            !reason.starts_with("session host stopped during startup: rune: "),
+            "the tool prefix is not doubled: {reason}"
+        );
+
+        let quiet = dir.join("session_2.host.log");
+        std::fs::write(&quiet, "").unwrap();
+        let fallback = startup_failure(&quiet, 7);
+        assert!(fallback.contains("exit code 7"));
+        assert!(fallback.contains(&quiet.display().to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

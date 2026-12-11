@@ -24,6 +24,8 @@ pub struct Args {
     /// environment does the same thing; this is the version you can put in an
     /// alias.
     pub no_color: bool,
+    /// Print raw JSON for capability commands (`-skills`, `-mcp`) even on a TTY.
+    pub json: bool,
     /// Replay a recorded script instead of calling a model. What the protocol
     /// tests drive the host with, and the only way to reproduce a session
     /// exactly.
@@ -171,11 +173,6 @@ pub enum SettingsCmd {
 pub const USAGE: &str = "\
 rune — a local coding agent that runs on this machine
 
-CAPABILITIES
-    rune -skills [list|show|enable|disable|install|reload] [arguments]
-    rune -mcp [list|add|approve|validate|test|token] [arguments]
-    Add --scope user|project|private-project to configuration changes
-
 USAGE
     rune [dir]                         open the workspace here (or in dir)
     rune -p \"fix the login bug\"        run one prompt and exit
@@ -185,13 +182,6 @@ SESSIONS
     rune -resume <id>                  resume a session by id
     rune -session rename <id> <title>  rename a session
     rune -session delete <id>          permanently delete a session
-
-STORAGE
-    rune -storage                      every project folder: path, size, sessions
-    rune -storage prune                delete what belonged to projects that are gone
-    rune -sandbox                      access entries the sandbox wrote (Windows only)
-    rune -sandbox reset                take every one of them back
-    rune -sandbox setup                set up Rune's own sandbox account (Windows only)
 
 PROVIDER & MODEL
     rune -provider list                list connections (models, search, fetch) and presets
@@ -211,6 +201,18 @@ PROVIDER & MODEL
     rune -settings                     what is in force for this workspace
     rune -set <key>=<value>            temperature, top_p, max_output, thinking, …
 
+CAPABILITIES
+    rune -skills [list|show|enable|disable|install|reload] [arguments]
+    rune -mcp [list|add|approve|validate|test|token] [arguments]
+    Add --scope user|project|private-project to configuration changes
+
+STORAGE
+    rune -storage                      every project folder: path, size, sessions
+    rune -storage prune                delete what belonged to projects that are gone
+    rune -sandbox                      access entries the sandbox wrote (Windows only)
+    rune -sandbox reset                take every one of them back
+    rune -sandbox setup                set up Rune's own sandbox account (Windows only)
+
 OTHER
     rune -tools                        the tools the agent is offered
     rune -config [show|check|defaults]   inspect or validate rune.toml
@@ -227,6 +229,7 @@ GLOBAL FLAGS (ANYWHERE)
     -db <path>                         use another engine database
     -read-only                         offer no tool that can change anything
     --no-color                         print without colour (or set NO_COLOR)
+    --json                             print raw JSON for -skills and -mcp
     -script <file>                     replay a recorded model script
 
 KEYS, once running
@@ -242,6 +245,7 @@ pub fn parse(argv: &[String]) -> Result<Args, String> {
         db: None,
         read_only: false,
         no_color: false,
+        json: false,
         script: None,
     };
     let mut words: Vec<&str> = Vec::new();
@@ -267,6 +271,7 @@ pub fn parse(argv: &[String]) -> Result<Args, String> {
             "-db" | "--db" => out.db = Some(PathBuf::from(value("-db", &mut i)?)),
             "-read-only" | "--read-only" => out.read_only = true,
             "-no-color" | "--no-color" => out.no_color = true,
+            "-json" | "--json" => out.json = true,
             "-script" | "--script" => out.script = Some(PathBuf::from(value("-script", &mut i)?)),
             "-h" | "-help" | "--help" => {
                 return Ok(Args {
@@ -690,6 +695,29 @@ mod tests {
             Cmd::Resume {
                 session: 67,
                 branch: Some("b1".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn json_flag_works_with_skills_and_mcp() {
+        let a = parse(&["-skills", "list", "--json"].map(String::from)).unwrap();
+        assert!(a.json);
+        assert_eq!(
+            a.cmd,
+            Cmd::Capabilities {
+                group: "skills".into(),
+                words: vec!["list".into()],
+            }
+        );
+
+        let b = parse(&["--json", "-mcp", "status"].map(String::from)).unwrap();
+        assert!(b.json);
+        assert_eq!(
+            b.cmd,
+            Cmd::Capabilities {
+                group: "mcp".into(),
+                words: vec!["status".into()],
             }
         );
     }

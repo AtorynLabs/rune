@@ -47,7 +47,7 @@ fn main() {
 fn run(args: args::Args) -> Result<(), String> {
     match args.cmd {
         Cmd::Help => {
-            print!("{}", args::USAGE);
+            report::help();
             return Ok(());
         }
         // Asked of this build by a running one before it hands over: answered
@@ -57,7 +57,7 @@ fn run(args: args::Args) -> Result<(), String> {
             // What a person reads everywhere else: the release label. The
             // machine identifier (archives, URLs, RUNE_VERSION, the API's
             // `version`) stays the bare semver inside `VERSION`.
-            println!("rune {}", runeengine::DISPLAY_VERSION);
+            report::version();
             return Ok(());
         }
         Cmd::SandboxRunner { ref pipe } => {
@@ -159,17 +159,37 @@ fn run(args: args::Args) -> Result<(), String> {
             &|_, _| Ok(()),
         )
         .map_err(|e| e.to_string())?;
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
-        );
+        report::capabilities(group, &request.operation, &result, args.json)?;
         if group == "mcp" && request.operation == "login" {
             let server = request.arguments.first().ok_or("Missing MCP server")?;
+            let sp =
+                ui::cli_ui::InlineSpinner::start(&format!("Waiting for {server} authentication…"));
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 let status = cap.login_status(server);
                 if status["status"] != "auth-pending" {
-                    println!("{}", status);
+                    sp.stop();
+                    if args.json || !ui::cli_ui::is_rich() {
+                        println!("{}", status);
+                    } else if status["status"] == "authenticated" {
+                        println!(
+                            "{}",
+                            ui::cli_ui::notice(
+                                ui::cli_ui::Badge::Ok,
+                                &format!("Authenticated MCP server {server}."),
+                                true
+                            )
+                        );
+                    } else {
+                        println!(
+                            "{}",
+                            ui::cli_ui::notice(
+                                ui::cli_ui::Badge::Fail,
+                                &format!("MCP login status for {server}: {}", status["status"]),
+                                true
+                            )
+                        );
+                    }
                     if status["status"] != "authenticated" {
                         return Err("MCP login did not complete".into());
                     }
@@ -230,7 +250,27 @@ fn run(args: args::Args) -> Result<(), String> {
 
         Cmd::Resume { session, branch } => {
             let project = driver::workspace(args.project)?;
-            ui::run(d, project, Some(session), branch, handed.window, refused)
+            // A session belongs to its own workspace; asking its host to open
+            // it from another folder only ends in "session host exited during
+            // startup". The engine is asked first, and a mismatch becomes a
+            // choice: switch to that workspace, or stay here (owner,
+            // 2026-12-11).
+            let Some((project, term)) = ui::picker::resume_workspace(&mut d, session, project)?
+            else {
+                return Ok(());
+            };
+            match term {
+                Some(term) => ui::run_with_term(
+                    d,
+                    project,
+                    Some(session),
+                    branch,
+                    handed.window,
+                    refused,
+                    Some(term),
+                ),
+                None => ui::run(d, project, Some(session), branch, handed.window, refused),
+            }
         }
 
         Cmd::Once { text } => {
@@ -254,12 +294,24 @@ fn run(args: args::Args) -> Result<(), String> {
                         // frame the resume draws (0ms spinner), so
                         // `rune -session` never sits on a frozen terminal
                         // while the path is canonicalised (Poin 4).
+                        // A picked session opens in its own workspace — the
+                        // list may span them when the current folder could
+                        // not be resolved, and resuming it anywhere else is
+                        // the same host-startup failure (owner, 2026-12-11).
                         let project = ui::draw::run_with_loading_transition(
                             Some(&term),
                             "Loading workspace…",
                             std::time::Duration::ZERO,
                             std::time::Duration::from_millis(80),
-                            || driver::workspace(args.project),
+                            || match ui::picker::session_project(&mut d, session_id)
+                                .ok()
+                                .flatten()
+                            {
+                                Some(belongs) => {
+                                    driver::workspace(Some(std::path::PathBuf::from(belongs)))
+                                }
+                                None => driver::workspace(args.project),
+                            },
                         )?;
                         return ui::run_with_term(
                             d,
@@ -294,8 +346,13 @@ fn run(args: args::Args) -> Result<(), String> {
                     key,
                     model,
                 } => {
-                    eprintln!("Testing {name} before storing anything…");
-                    let out = d.call(|id| Command::ProviderAdd {
+                    if !ui::cli_ui::is_rich() {
+                        eprintln!("Testing {name} before storing anything…");
+                    }
+                    let sp = ui::cli_ui::InlineSpinner::start(&format!(
+                        "Testing {name} before storing…"
+                    ));
+                    let res = d.call(|id| Command::ProviderAdd {
                         id,
                         name,
                         preset,
@@ -307,15 +364,16 @@ fn run(args: args::Args) -> Result<(), String> {
                         // custom endpoint's wire is asked on the settings
                         // screen, never inferred here.
                         dialect: None,
-                    })?;
-                    report::provider_added(&out);
+                    });
+                    sp.stop();
+                    report::provider_added(&res?);
                 }
                 Provider::Remove { name } => {
                     d.call(|id| Command::ProviderRemove {
                         id,
                         name: name.clone(),
                     })?;
-                    println!("Removed {name}. Its key is still stored — `rune -provider key` replaces it.");
+                    report::provider_removed(&name);
                 }
                 Provider::Key { name, key } => {
                     let out = d.call(|id| Command::ProviderKey {
@@ -324,14 +382,7 @@ fn run(args: args::Args) -> Result<(), String> {
                         key_name: None,
                         key,
                     })?;
-                    let held = out["keys"].as_u64().unwrap_or(1);
-                    println!("Stored the key for {name} encrypted in ~/.rune/secrets.vault (0600, key in ~/.rune/master.key).");
-                    if held > 1 {
-                        println!(
-                            "{name} now holds {held} keys. A rate-limited one moves to the back \
-                             and the next is used automatically."
-                        );
-                    }
+                    report::provider_key_stored(&name, out["keys"].as_u64().unwrap_or(1));
                 }
                 Provider::Timeout { name, seconds } => {
                     d.call(|id| Command::ProviderTimeout {
@@ -339,47 +390,18 @@ fn run(args: args::Args) -> Result<(), String> {
                         name: name.clone(),
                         seconds,
                     })?;
-                    match seconds {
-                        Some(s) => println!("{name} calls may now take up to {s}s."),
-                        None => println!("{name} is back to the default timeout."),
-                    }
+                    report::provider_timeout(&name, seconds);
                 }
                 Provider::DryRun { name, model } => {
                     let out = d.call(|id| Command::ProviderDryRun { id, name, model })?;
-                    println!("POST {}", out["url"].as_str().unwrap_or("?"));
-                    for h in out["headers"].as_array().into_iter().flatten() {
-                        println!(
-                            "  {}: {}",
-                            h["header"].as_str().unwrap_or("?"),
-                            h["value"].as_str().unwrap_or("?")
-                        );
-                    }
-                    println!(
-                        "\n{}",
-                        serde_json::to_string_pretty(&out["body"]).unwrap_or_default()
-                    );
-                    match out["timeout"].as_u64() {
-                        Some(s) => println!("\nTime allowed: {s}s. Nothing was sent."),
-                        None => println!("\nTime allowed: the default. Nothing was sent."),
-                    }
+                    report::provider_dryrun(&out);
                 }
                 Provider::Keys { name } => {
                     let out = d.call(|id| Command::ProviderKeys {
                         id,
                         name: name.clone(),
                     })?;
-                    println!(
-                        "{name} — {} key(s), {} usable now",
-                        out["total"].as_u64().unwrap_or(0),
-                        out["ready"].as_u64().unwrap_or(0)
-                    );
-                    for k in out["keys"].as_array().into_iter().flatten() {
-                        println!(
-                            "  {}. {}",
-                            k["position"].as_u64().unwrap_or(0),
-                            k["masked"].as_str().unwrap_or("?")
-                        );
-                    }
+                    report::provider_keys(&name, &out);
                 }
                 Provider::NewStore { confirmed: false } => {
                     return Err(
@@ -392,9 +414,8 @@ fn run(args: args::Args) -> Result<(), String> {
                 }
                 Provider::NewStore { confirmed: true } => {
                     let out = d.call(|id| Command::CredentialsNew { id })?;
-                    println!(
-                        "The old credential store was set aside in {}. Add keys again in Settings › Connections or with rune -provider key <name> <key>.",
-                        out["set_aside"].as_str().unwrap_or("the backups folder")
+                    report::provider_new_store(
+                        out["set_aside"].as_str().unwrap_or("the backups folder"),
                     );
                 }
                 Provider::DropKey { name, position } => {
@@ -403,9 +424,10 @@ fn run(args: args::Args) -> Result<(), String> {
                         name: name.clone(),
                         position,
                     })?;
-                    println!(
-                        "Removed key {position}. {name} now holds {} key(s).",
-                        out["keys"].as_u64().unwrap_or(0)
+                    report::provider_key_dropped(
+                        &name,
+                        position,
+                        out["keys"].as_u64().unwrap_or(0),
                     );
                 }
                 Provider::Default { name } => {
@@ -413,23 +435,20 @@ fn run(args: args::Args) -> Result<(), String> {
                         id,
                         name: name.clone(),
                     })?;
-                    println!("New sessions will use {name}.");
+                    report::provider_default(&name);
                 }
                 Provider::Test { name, model } => {
-                    let out = d.call(|id| Command::ProviderTest { id, name, model })?;
-                    if let Some(m) = out["model"].as_str() {
-                        println!("{} · {m} — works.", out["provider"].as_str().unwrap_or("?"),);
-                    } else {
-                        let count = out["models_count"].as_u64().unwrap_or(0);
-                        println!(
-                            "{} — connection verified ({count} models available).",
-                            out["provider"].as_str().unwrap_or("?"),
-                        );
-                    }
+                    let sp = ui::cli_ui::InlineSpinner::start(&format!("Testing {name}…"));
+                    let res = d.call(|id| Command::ProviderTest { id, name, model });
+                    sp.stop();
+                    report::provider_test(&res?);
                 }
                 Provider::Models { name } => {
-                    let out = d.call(|id| Command::ProviderModels { id, name })?;
-                    report::models(&out);
+                    let sp =
+                        ui::cli_ui::InlineSpinner::start(&format!("Fetching models from {name}…"));
+                    let res = d.call(|id| Command::ProviderModels { id, name });
+                    sp.stop();
+                    report::models(&res?, None);
                 }
             }
             Ok(())
@@ -489,9 +508,16 @@ fn run(args: args::Args) -> Result<(), String> {
                 out
             };
             if list_models {
+                let active = out["settings"]["model"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
                 let provider = out["provider"].as_str().unwrap_or_default().to_string();
-                let out = d.call(|id| Command::ProviderModels { id, name: provider })?;
-                report::models(&out);
+                let sp =
+                    ui::cli_ui::InlineSpinner::start(&format!("Fetching models from {provider}…"));
+                let res = d.call(|id| Command::ProviderModels { id, name: provider });
+                sp.stop();
+                report::models(&res?, active.as_deref());
             } else {
                 report::settings(&out);
             }

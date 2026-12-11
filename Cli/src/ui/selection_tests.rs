@@ -281,6 +281,9 @@ fn all_readers_publish_content_ranges_and_never_copy_renderer_rules() {
         Panel::Undo,
         Panel::Redo,
         Panel::Capabilities,
+        Panel::Shells,
+        Panel::SubAgents,
+        Panel::Drafts,
     ] {
         let mut app = App::for_test();
         app.panel = panel;
@@ -355,5 +358,161 @@ fn dragging_blank_chrome_does_not_open_a_tool() {
     assert!(matches!(&app.blocks[0], Block::Tool(tool) if !tool.open));
     assert!(app.selection.is_none());
     assert!(app.hits.iter().any(|hit| matches!(hit, Hit::Block(0))));
+    driver.engine.shutdown();
+}
+
+#[test]
+fn shells_panel_drag_copy_excludes_box_borders_and_keeps_output_verbatim() {
+    let mut driver = super::test_driver("shells-copy");
+    let mut app = App::for_test();
+    app.panel = Panel::Shells;
+    app.running_shells = 1;
+    app.shell_open = Some("sh_1".into());
+    app.shells_detail = vec![serde_json::json!({
+        "task_id": "sh_1",
+        "command": "echo hello | cat",
+        "shell": "bash",
+        "prompt": "$",
+        "status": "running",
+        "pid": 4242,
+        "started_at": 1_700_000_000_000i64,
+        "tail": "line one | pipe\nline two │ boxchar"
+    })];
+    let frame = draw::compose_for_test(&mut app, 40, 120);
+    let first = point(&frame, "echo hello | cat");
+    let bottom = point(&frame, "╰───");
+    let copies = drag(
+        &mut app,
+        &mut driver,
+        first,
+        Point {
+            row: bottom.row,
+            col: 120,
+        },
+        40,
+        120,
+    );
+    assert_eq!(copies.len(), 1, "expected one clipboard copy: {copies:?}");
+    let copied = &copies[0];
+    assert_eq!(
+        copied,
+        "echo hello | cat\nline one | pipe\nline two │ boxchar",
+        "shells copy must exclude box borders and prompt while preserving literal pipes: {copied:?}"
+    );
+    for forbidden in ['╭', '╮', '╰', '╯', '├', '┤'] {
+        assert!(
+            !copied.contains(forbidden),
+            "box furniture {forbidden:?} leaked into /shells copy: {copied:?}"
+        );
+    }
+    driver.engine.shutdown();
+}
+
+#[test]
+fn undo_diff_drag_copy_excludes_gutter_bar_and_hunk_separator() {
+    let mut driver = super::test_driver("undo-diff-copy");
+    let mut app = App::for_test();
+    app.panel = Panel::Undo;
+    app.undo_diff = Some(super::undo::Shown {
+        file: "src/lib.rs".into(),
+        diff: serde_json::json!({
+            "change": "modified",
+            "hunks": [
+                {
+                    "old_start": 1,
+                    "old_count": 1,
+                    "new_start": 1,
+                    "new_count": 1,
+                    "lines": [
+                        {"op": "del", "text": "let old = 1;"},
+                        {"op": "add", "text": "let new = 2;"}
+                    ]
+                },
+                {
+                    "old_start": 10,
+                    "old_count": 1,
+                    "new_start": 10,
+                    "new_count": 1,
+                    "lines": [
+                        {"op": "ctx", "text": "keep_me();"}
+                    ]
+                }
+            ]
+        }),
+    });
+    let frame = draw::compose_for_test(&mut app, 34, 100);
+    let first = point(&frame, "− let old = 1;");
+    let last = point(&frame, "keep_me();");
+    let copies = drag(
+        &mut app,
+        &mut driver,
+        first,
+        Point {
+            row: last.row,
+            col: 100,
+        },
+        34,
+        100,
+    );
+    assert_eq!(copies.len(), 1, "expected one clipboard copy: {copies:?}");
+    let copied = &copies[0];
+    assert_eq!(
+        copied, "− let old = 1;\n+ let new = 2;\n  keep_me();",
+        "undo diff copy must exclude gutter │, line numbers, and hunk rule: {copied:?}"
+    );
+    for forbidden in ['│', '┼', '─'] {
+        assert!(
+            !copied.contains(forbidden),
+            "diff chrome {forbidden:?} leaked into /undo copy: {copied:?}"
+        );
+    }
+    driver.engine.shutdown();
+}
+
+#[test]
+fn sub_agent_markdown_copy_excludes_code_box_borders() {
+    let mut driver = super::test_driver("sa-md-copy");
+    let mut app = App::for_test();
+    app.panel = Panel::SubAgents;
+    app.sub_agent_open = Some("sa_1".into());
+    app.sub_agents.push(runeengine::proto::SubAgentSummary {
+        id: "sa_1".into(),
+        name: "worker".into(),
+        task: "```rust\nlet x = 1;\nlet y = 2;\n```".into(),
+        model: "model".into(),
+        mode: "edit".into(),
+        status: "done".into(),
+        step: 1,
+        step_warning: None,
+        tok_in: 0,
+        tok_out: 0,
+        cache_in: 0,
+        cost_micros: None,
+        started_at: 0,
+        finished_at: Some(1000),
+        path: None,
+        summary: None,
+        error: None,
+        files_modified: Vec::new(),
+        log_path: String::new(),
+        tasks: Vec::new(),
+        pending_permission: None,
+    });
+    let frame = draw::compose_for_test(&mut app, 40, 100);
+    let first = point(&frame, "let x = 1;");
+    let last = point(&frame, "let y = 2;");
+    let copies = drag(
+        &mut app,
+        &mut driver,
+        first,
+        Point {
+            row: last.row,
+            col: 100,
+        },
+        40,
+        100,
+    );
+    assert_eq!(copies.len(), 1, "expected one clipboard copy: {copies:?}");
+    assert_eq!(copies[0], "let x = 1;\nlet y = 2;");
     driver.engine.shutdown();
 }

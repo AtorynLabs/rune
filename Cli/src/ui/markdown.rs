@@ -89,7 +89,6 @@ struct Span {
 /// Render markdown to styled, wrapped terminal lines.
 ///
 /// `width` is the number of columns the caller has; every returned line fits.
-#[cfg(test)]
 pub fn render(text: &str, width: usize) -> Vec<String> {
     render_content(text, width).lines
 }
