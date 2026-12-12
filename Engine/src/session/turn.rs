@@ -348,7 +348,9 @@ fn start(
                 },
             );
         }
-        if rt.provider.name() == "live" {
+        // A one-shot run is one API call: a background title generation would
+        // be a second one for a session nobody sits in.
+        if rt.provider.name() == "live" && !st.registry.is_one_shot() {
             super::title::generate_background(rt.clone(), st.id, text.to_string(), st.settings());
         }
     }
@@ -999,9 +1001,10 @@ fn drive(
                 super::call::authorize_mcp_roots(rt, st, server, roots)
             })?,
     );
-    // The cached prefix: the same bytes for every request of every session.
+    // The cached prefix: the same bytes for every request of every session —
+    // a one-shot run's constant note rides after it (`prompt::system_text`).
     // Everything that moves is told through `super::context`.
-    let system = super::prompt::SYSTEM.to_string();
+    let system = super::prompt::system_text(&st.registry);
     // Validate the initial selection; each subsequent API request takes its own
     // complete session snapshot so switching models never interrupts a stream.
     if rt.provider.name() == "live" && st.settings().model.trim().is_empty() {

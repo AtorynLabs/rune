@@ -48,6 +48,17 @@ impl ConsoleMode {
         ConsoleMode(raw)
     }
 
+    /// This mode with the echo off, everything else the shell's own: what is
+    /// typed is buffered for whoever reads it next, but the terminal writes
+    /// none of it back, so typed keys never land inside a screen the program
+    /// redraws in place. Line buffering and signals stay — Ctrl-C still
+    /// interrupts a run this only keeps tidy.
+    pub fn without_echo(&self) -> ConsoleMode {
+        let mut quiet = self.0;
+        quiet.c_lflag &= !libc::ECHO;
+        ConsoleMode(quiet)
+    }
+
     /// Set this mode on stdin's terminal, once what was written has been
     /// sent; `typed` says what becomes of keys typed and not yet read.
     pub fn apply(&self, typed: Typed) -> io::Result<()> {
@@ -125,6 +136,21 @@ mod tests {
         assert_eq!(raw.c_iflag & (libc::IXON | libc::ICRNL), 0);
         assert_eq!(raw.c_oflag & libc::OPOST, 0);
         assert_eq!((raw.c_cc[libc::VMIN], raw.c_cc[libc::VTIME]), (1, 0));
+    }
+
+    /// Without echo, only the echo goes: line buffering and signals stay the
+    /// shell's own, so Ctrl-C still interrupts and a typed line stays a line.
+    #[test]
+    fn without_echo_silences_only_the_echo() {
+        let cooked: libc::termios = unsafe { std::mem::zeroed() };
+        let mut cooked = cooked;
+        cooked.c_lflag = libc::ECHO | libc::ICANON | libc::ISIG | libc::IEXTEN;
+        let quiet = ConsoleMode(cooked).without_echo().0;
+        assert_eq!(quiet.c_lflag & libc::ECHO, 0);
+        assert_eq!(
+            quiet.c_lflag & (libc::ICANON | libc::ISIG | libc::IEXTEN),
+            libc::ICANON | libc::ISIG | libc::IEXTEN
+        );
     }
 
     #[test]

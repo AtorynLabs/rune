@@ -144,6 +144,7 @@ fn real_sanitizer_hierarchy_permission_and_compact_cases() {
         settings,
         provider: measured.clone(),
         read_only: false,
+        one_shot: false,
     })
     .unwrap();
     let session = engine.open(project.to_str().unwrap()).unwrap().id();

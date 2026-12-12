@@ -122,6 +122,7 @@ fn real_classifier_and_compact_use_cases() {
         settings,
         provider: live,
         read_only: false,
+        one_shot: false,
     })
     .unwrap();
     let session = engine.open(project.to_str().unwrap()).unwrap().id();

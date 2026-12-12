@@ -130,6 +130,17 @@ impl ConsoleMode {
         }
     }
 
+    /// These modes with the echo off, everything else the console's own: what
+    /// is typed is buffered for whoever reads it next, but the console writes
+    /// none of it back, so typed keys never land inside a screen the program
+    /// redraws in place. Line input and Ctrl+C processing stay.
+    pub fn without_echo(&self) -> ConsoleMode {
+        ConsoleMode {
+            input: self.input & !ENABLE_ECHO_INPUT,
+            output: self.output,
+        }
+    }
+
     /// Set these modes; `typed` says what becomes of keys typed and not yet
     /// read.
     pub fn apply(&self, typed: Typed) -> io::Result<()> {

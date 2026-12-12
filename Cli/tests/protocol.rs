@@ -632,7 +632,10 @@ fn question_forms_use_the_host_protocol_in_every_mode_and_cancel_cleanly() {
 }
 
 #[test]
-fn one_shot_questions_report_unavailable_without_waiting_for_stdin() {
+fn one_shot_refuses_a_stray_tool_call_and_never_waits_for_stdin() {
+    // One-shot offers no tools (owner, 2026-12-11): a scripted model that
+    // reaches for one is refused in text, the answer still lands, and the
+    // process leaves without ever waiting on a stdin nobody will feed.
     let form: Value = serde_json::from_str(include_str!("Questions.json")).unwrap();
     let fixture = json!({"responses":[{"chunks":[{"tool_call":{"id":"q1","name":"ask_user_questions","args":form}}]},{"chunks":[{"text":"No user answer was provided."}]}]});
     let h = start("questions-once", Some(fixture));
@@ -669,7 +672,19 @@ fn one_shot_questions_report_unavailable_without_waiting_for_stdin() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("User input unavailable"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("ask_user_questions"),
+        "the stray call is named on the rail: {stdout}"
+    );
+    assert!(
+        stdout.contains("no tools are offered"),
+        "the refusal is what the run reports: {stdout}"
+    );
+    assert!(
+        stdout.contains("No user answer was provided."),
+        "the answer still lands after the refusal: {stdout}"
+    );
 }
 
 #[test]

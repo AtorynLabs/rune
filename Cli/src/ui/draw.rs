@@ -2726,6 +2726,7 @@ fn draw_block(block: &Block, at: usize, inner: usize, running_shells: usize, sin
                 status,
                 *completed_at_ms,
                 running_shells,
+                "Worked for",
             );
             sink.push(line);
         }
@@ -2758,7 +2759,12 @@ fn format_tokens(n: u64) -> String {
     }
 }
 
-fn render_turn_metrics(
+/// The one metrics row under a finished turn: `✾ Worked for …` in the main
+/// screen, `✾ Response for …` under a one-shot answer (`rune -p`). The verb is
+/// the only difference: the same duration shape, the same token shape, the same
+/// stamp.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_turn_metrics(
     duration_ms: u64,
     tok_in: u64,
     tok_out: u64,
@@ -2766,6 +2772,7 @@ fn render_turn_metrics(
     _status: &str,
     completed_at_ms: i64,
     running_shells: usize,
+    verb: &str,
 ) -> String {
     let secs = (duration_ms / 1000).max(1);
     let dur_str = if secs < 60 {
@@ -2828,7 +2835,7 @@ fn render_turn_metrics(
         String::new()
     };
 
-    format!("  {CODE}✾ Worked for {dur_str}{CODE} · {tok_str}{time_str}{shells_str}{RESET}")
+    format!("  {CODE}✾ {verb} {dur_str}{CODE} · {tok_str}{time_str}{shells_str}{RESET}")
 }
 
 fn civil_weekday(y: i32, m: u32, d: u32) -> usize {
@@ -5281,12 +5288,12 @@ fn answers_row(ask: &super::blocks::Ask, choice: usize) -> String {
 }
 
 /// The top edge of a box, with its name set into it.
-pub(super) fn box_top(label: &str, cols: usize) -> String {
+pub(crate) fn box_top(label: &str, cols: usize) -> String {
     edge_top(&RULE.to_string(), &TEXT.to_string(), label, cols)
 }
 
 /// One row inside a box, padded so the right edge is straight whatever is in it.
-pub(super) fn boxed(body: &str, inner: usize) -> String {
+pub(crate) fn boxed(body: &str, inner: usize) -> String {
     edge_row(&RULE.to_string(), body, inner)
 }
 
@@ -5323,7 +5330,7 @@ pub(super) fn box_divider(cols: usize) -> String {
     )
 }
 
-pub(super) fn box_bottom(cols: usize) -> String {
+pub(crate) fn box_bottom(cols: usize) -> String {
     edge_bottom(&RULE.to_string(), cols)
 }
 
@@ -15073,7 +15080,16 @@ mod tests {
         assert_eq!(format_tokens(1_050_000), "1.05m");
 
         // Render turn metrics string
-        let rendered = render_turn_metrics(45_000, 12_400, 450, 3, "done", 1_700_000_000_000, 0);
+        let rendered = render_turn_metrics(
+            45_000,
+            12_400,
+            450,
+            3,
+            "done",
+            1_700_000_000_000,
+            0,
+            "Worked for",
+        );
         let plain = ansi::plain(&rendered);
         assert!(plain.contains("✾"), "must use florette marker");
         assert!(!plain.contains("●"), "must not use bullet marker");
@@ -15090,7 +15106,16 @@ mod tests {
             "must use pure 24h format"
         );
 
-        let with_one = render_turn_metrics(45_000, 12_400, 450, 3, "done", 1_700_000_000_000, 1);
+        let with_one = render_turn_metrics(
+            45_000,
+            12_400,
+            450,
+            3,
+            "done",
+            1_700_000_000_000,
+            1,
+            "Worked for",
+        );
         let plain_one = ansi::plain(&with_one);
         assert!(
             plain_one.contains("· 1 shell running (/shells)"),
@@ -15099,7 +15124,16 @@ mod tests {
         assert!(with_one.contains(&WARN.to_string()));
         assert!(with_one.contains(&CODE_KEYWORD.to_string()));
 
-        let with_many = render_turn_metrics(45_000, 12_400, 450, 3, "done", 1_700_000_000_000, 5);
+        let with_many = render_turn_metrics(
+            45_000,
+            12_400,
+            450,
+            3,
+            "done",
+            1_700_000_000_000,
+            5,
+            "Worked for",
+        );
         assert!(ansi::plain(&with_many).contains("· 5 shells running (/shells)"));
     }
 

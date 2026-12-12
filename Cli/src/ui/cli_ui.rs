@@ -325,23 +325,27 @@ pub fn highlight_code(lang: &str, text: &str, rich: bool) -> String {
 /// RAII inline spinner on stderr (or stdout) that clears its line cleanly on stop/drop.
 pub struct InlineSpinner {
     stop: Arc<AtomicBool>,
-    label: Arc<Mutex<String>>,
     handle: Option<JoinHandle<()>>,
+    /// Echo off while the spinner redraws its row; restored on stop/drop.
+    _quiet: Option<crate::ui::term::Quiet>,
 }
 
 impl InlineSpinner {
     pub fn start(label: &str) -> Self {
-        let label = Arc::new(Mutex::new(label.to_string()));
+        let text = Arc::new(Mutex::new(label.to_string()));
         if !is_rich() {
             return Self {
                 stop: Arc::new(AtomicBool::new(true)),
-                label,
                 handle: None,
+                _quiet: None,
             };
         }
+        // The row is redrawn in place: the person's typing must not land
+        // inside it, so the echo is off for as long as the spinner lives
+        // (restored on stop/drop).
+        let _quiet = crate::ui::term::Quiet::enter().ok();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
-        let text = Arc::clone(&label);
         let handle = std::thread::Builder::new()
             .name("rune-cli-spinner".into())
             .spawn(move || {
@@ -376,16 +380,8 @@ impl InlineSpinner {
             .ok();
         Self {
             stop,
-            label,
             handle,
-        }
-    }
-
-    /// Replace what the spinner says from its next frame on. `-p` uses it to
-    /// carry the thinking's word or token count, as the main screen does.
-    pub fn set_label(&self, label: &str) {
-        if let Ok(mut slot) = self.label.lock() {
-            *slot = label.to_string();
+            _quiet,
         }
     }
 

@@ -183,9 +183,84 @@ pub const SYSTEM: &str = r##"<instruction>
  </tone_and_formatting>
 </instruction>"##;
 
+const NOTE_HEAD: &str = r##"
+
+<one_shot>
+ This run is `rune -p`: one prompt, answered as it is printed, then the process leaves. It is not the full interface: no tools are offered with this request, none can run, and there is no next turn. The tools this Rune carries in a full session, named for context only, are:
+"##;
+
+const NOTE_TAIL: &str = r##"
+ Work from what the request itself carries. Think first when it needs it, then answer directly, completely, and once: a tool call, a wait for files, or a promise to act later is impossible here. If the request truly needs one, say so plainly and give the best answer the request supports.
+</one_shot>"##;
+
+/// The note a one-shot run (`rune -p`) opens with, after [`SYSTEM`].
+///
+/// `-p` is not the full interface: its request carries no tool declarations and
+/// nothing it names can run. The note says so honestly, and lists what this
+/// Rune could do in a full session, so the model answers from the request
+/// instead of reaching for a tool. It rides only in the request's system text —
+/// never stored with the session, never sent for a full-session request — so it
+/// cannot reach a main model's prompt (owner, 2026-12-11).
+pub fn one_shot_suffix(inventory: &[String]) -> String {
+    let mut note = String::from(NOTE_HEAD);
+    for line in inventory {
+        note.push_str("  - ");
+        note.push_str(line);
+        note.push('\n');
+    }
+    note.push_str(NOTE_TAIL);
+    note
+}
+
+/// The system text a request opens with: the constant, byte for byte, for a
+/// full session; the constant plus the one-shot note for `rune -p`.
+pub fn system_text(registry: &crate::tools::Registry) -> String {
+    let mut system = SYSTEM.to_string();
+    if registry.is_one_shot() {
+        system.push_str(&one_shot_suffix(&registry.inventory()));
+    }
+    system
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A full session's system text is the constant, byte for byte: the
+    /// one-shot note belongs to `rune -p` alone and must never reach a main
+    /// model's prompt (owner, 2026-12-11).
+    #[test]
+    fn a_full_session_system_is_the_constant_with_no_one_shot_note() {
+        let registry = crate::tools::Registry::default();
+        assert_eq!(system_text(&registry), SYSTEM);
+    }
+
+    /// The one-shot note names only tools this Rune really has, carries no
+    /// schema, and says plainly that nothing can run.
+    #[test]
+    fn the_one_shot_note_names_real_tools_and_promises_no_tools() {
+        let registry = crate::tools::Registry::one_shot(
+            std::sync::Arc::new(crate::limits::Limits::default()),
+            std::sync::Arc::new(std::sync::Mutex::new(crate::settings::Settings::empty())),
+        );
+        assert!(
+            registry.declarations().is_empty(),
+            "a one-shot registry offers no schemas"
+        );
+        let note = system_text(&registry);
+        assert!(
+            note.starts_with(SYSTEM),
+            "the note rides after the constant"
+        );
+        assert!(note.contains("<one_shot>"));
+        assert!(!note.contains("\"parameters\""), "no schema rides with it");
+        for name in ["inspect_file", "search_text", "terminal_use"] {
+            assert!(note.contains(name), "{name} is missing from the note");
+        }
+        for line in registry.inventory() {
+            assert!(note.contains(&line), "inventory line missing: {line}");
+        }
+    }
 
     /// The prompt is the cached prefix: no value that could differ between two
     /// requests, sessions or projects may appear in it.

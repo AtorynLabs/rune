@@ -51,6 +51,8 @@ pub struct Config {
     pub settings: Arc<Mutex<Settings>>,
     /// Offer only the tools that cannot change anything.
     pub read_only: bool,
+    /// One prompt, one answer, no tools on the wire (`rune -p`).
+    pub one_shot: bool,
 }
 
 impl Config {
@@ -67,6 +69,7 @@ impl Config {
             provider,
             settings,
             read_only: false,
+            one_shot: false,
         })
     }
 
@@ -129,6 +132,8 @@ impl Engine {
         // stop the engine here, with the reason, rather than take effect halfway.
         let registry = Arc::new(if cfg.read_only {
             Registry::read_only(Arc::clone(&limits), Arc::clone(&cfg.settings))
+        } else if cfg.one_shot {
+            Registry::one_shot(Arc::clone(&limits), Arc::clone(&cfg.settings))
         } else {
             Registry::new(Arc::clone(&limits), Arc::clone(&cfg.settings))
         });

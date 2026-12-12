@@ -62,7 +62,7 @@ mod terminal_preview;
 pub mod theme;
 mod thinking_count;
 mod undo;
-mod viewport;
+pub(crate) mod viewport;
 
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -820,6 +820,7 @@ pub fn test_driver(name: &str) -> Driver {
     Driver::start(crate::driver::Options {
         db: Some(base.join("rune.db")),
         read_only: false,
+        one_shot: false,
         script: None,
         request_next: None,
     })
@@ -2382,6 +2383,7 @@ impl App {
                             db: Some(d.db_path.clone()),
                             script: d.script.clone(),
                             read_only: d.read_only,
+                            one_shot: false,
                             request_next: None,
                         })
                         .and_then(|mut staged| {

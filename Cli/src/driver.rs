@@ -97,6 +97,8 @@ pub struct Driver {
 pub struct Options {
     pub db: Option<std::path::PathBuf>,
     pub read_only: bool,
+    /// One prompt, one answer, no tools on the wire (`rune -p`).
+    pub one_shot: bool,
     /// A recorded script to replay instead of calling a model.
     pub script: Option<std::path::PathBuf>,
     /// The next request id a window handed over (`crate::handover`).
@@ -134,6 +136,7 @@ impl Driver {
             provider,
             settings: Arc::clone(&settings),
             read_only: options.read_only,
+            one_shot: options.one_shot,
         };
         let (engine, events) = Engine::start(cfg).map_err(|e| e.to_string())?;
         Ok(Driver {

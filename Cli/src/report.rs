@@ -1997,9 +1997,47 @@ pub fn config(words: &[String]) -> Result<(), String> {
     }
 }
 
+/// A reachable container-daemon socket is a conditional warning: nothing is
+/// wrong while no command of this run reaches it, and the note says exactly
+/// what would change that (owner, 2026-12-12). Every other escape — a sandbox
+/// that did not engage, a run as root, a confinement gap — is a problem
+/// wherever it appears, and is never softened.
+fn escape_is_problem(escape: &runeengine::proto::Escape) -> bool {
+    escape.id != "container_daemon"
+}
+
+#[cfg(test)]
+mod doctor_escapes {
+    use super::*;
+
+    fn escape(id: &str) -> runeengine::proto::Escape {
+        runeengine::proto::Escape {
+            id: id.into(),
+            detail: "detail".into(),
+            fix: "fix".into(),
+        }
+    }
+
+    /// The daemon socket is the one conditional finding — a warning that stays
+    /// on screen in full, never counted as a fault while its note holds.
+    #[test]
+    fn a_reachable_daemon_socket_is_a_warning_and_never_a_problem() {
+        assert!(!escape_is_problem(&escape("container_daemon")));
+        assert!(escape_is_problem(&escape("elevated")));
+        assert!(escape_is_problem(&escape("confinement-gap")));
+    }
+}
+
 /// Everything that could be wrong with an install, checked in order.
 pub fn doctor(d: &mut Driver, project: &str) -> Result<(), String> {
+    // A batch report that redraws its own lines: the person's typing must not
+    // land inside them from the first section to the last — echo off for the
+    // whole run, and what was never read is discarded when it returns, so the
+    // shell does not inherit it (owner, 2026-12-12). There is no prompt to
+    // answer here, so nothing needs the echo back.
+    let _quiet = crate::ui::term::Quiet::enter_discarding().ok();
     let mut problems = 0;
+    let mut warnings = 0;
     let rich = cli_ui::is_rich();
     let width = cli_ui::cols();
 
@@ -2056,11 +2094,21 @@ pub fn doctor(d: &mut Driver, project: &str) -> Result<(), String> {
         }
     }
     for escape in &report.escapes {
-        problems += 1;
+        // A reachable daemon socket is a conditional warning, not a fault:
+        // nothing is wrong while no command reaches it, and the note says so
+        // in full (owner, 2026-12-12). A sandbox that did not engage, or a run
+        // as root, is a problem wherever it appears — never softened.
+        let problem = escape_is_problem(escape);
+        if problem {
+            problems += 1;
+        } else {
+            warnings += 1;
+        }
+        let badge = if problem { Badge::Fail } else { Badge::Warn };
         if rich {
             println!(
                 "{}",
-                cli_ui::status_row(Badge::Fail, "way out", &escape.detail, 14, true)
+                cli_ui::status_row(badge, "way out", &escape.detail, 14, true)
             );
             println!("    {:<14} {FAINT}{}{RESET}", "", escape.fix);
         } else {
@@ -2221,7 +2269,7 @@ pub fn doctor(d: &mut Driver, project: &str) -> Result<(), String> {
     }
 
     println!();
-    if problems == 0 {
+    if problems == 0 && warnings == 0 {
         if rich {
             println!(
                 "{}",
@@ -2231,8 +2279,22 @@ pub fn doctor(d: &mut Driver, project: &str) -> Result<(), String> {
         } else {
             println!("Everything checks out.");
         }
+    } else if problems == 0 {
+        // The conditional notes are on screen above in full; the line here
+        // only keeps the summary from claiming nothing was found.
+        let msg = format!("{warnings} conditional warning(s) below — fine while their note holds.");
+        if rich {
+            println!("{}", cli_ui::notice(Badge::Warn, &msg, true));
+            println!();
+        } else {
+            println!("{msg}");
+        }
     } else {
-        let msg = format!("{problems} thing(s) to look at.");
+        let msg = if warnings == 0 {
+            format!("{problems} thing(s) to look at.")
+        } else {
+            format!("{problems} thing(s) to look at, plus {warnings} conditional warning(s).")
+        };
         if rich {
             println!("{}", cli_ui::notice(Badge::Warn, &msg, true));
             println!();

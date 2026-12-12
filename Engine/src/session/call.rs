@@ -468,6 +468,14 @@ fn run_as(
         }
     }
     let called = called?;
+    // A one-shot run offers no schemas, so a call here is a model reaching for
+    // what it was never given. Refused, never executed — and the refusal is
+    // what the model reads, so the answer still lands in this response.
+    if st.registry.is_one_shot() {
+        return Err(Error::invalid(
+            "one-shot run (`rune -p`): no tools are offered and none can run. Answer the request directly in text, completely, in this response.",
+        ));
+    }
     if args.to_string().len() > crate::limits::MAX_TOOL_ARG_BYTES {
         return Err(Error::invalid("tool arguments exceed configured limit"));
     }

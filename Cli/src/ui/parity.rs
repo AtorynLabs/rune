@@ -733,6 +733,7 @@ fn a_window_that_opens_after_a_real_run_shows_what_one_that_watched_it_shows() {
     let mut d = Driver::start(crate::driver::Options {
         db: Some(base_dir.join("rune.db")),
         read_only: false,
+        one_shot: false,
         script: Some(fixture),
         request_next: None,
     })

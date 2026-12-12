@@ -699,6 +699,8 @@ pub struct Registry {
     /// is fixed when the registry is built.
     declared: Mutex<Option<Arc<Declared>>>,
     read_only: bool,
+    /// A one-shot run (`rune -p`): every tool stays known, nothing is offered.
+    one_shot: bool,
     limits: Arc<Limits>,
     tools: Vec<Arc<dyn Tool>>,
 }
@@ -723,6 +725,7 @@ impl Registry {
             external: Mutex::new(Default::default()),
             declared: Mutex::new(None),
             read_only: false,
+            one_shot: false,
             limits: Arc::clone(&limits),
             tools: vec![
                 Arc::new(discovery::DiscoverCapabilities),
@@ -764,11 +767,23 @@ impl Registry {
         registry
     }
 
+    /// One prompt, one answer, no tools on the wire. `rune -p` keeps every tool
+    /// known — the note it opens with names what this Rune could do in a full
+    /// session — but a request built from this registry carries no declarations
+    /// ([`Registry::declarations`]), and a call that slips through anyway is
+    /// refused by the session (`super::session::call`), never executed.
+    pub fn one_shot(limits: Arc<Limits>, settings: Arc<Mutex<Settings>>) -> Registry {
+        let mut registry = Self::new(limits, settings);
+        registry.one_shot = true;
+        registry
+    }
+
     pub fn fork(&self) -> Registry {
         Registry {
             tools: self.tools.clone(),
             limits: Arc::clone(&self.limits),
             read_only: self.read_only,
+            one_shot: self.one_shot,
             external: Mutex::new(Default::default()),
             declared: Mutex::new(None),
         }
@@ -870,7 +885,38 @@ impl Registry {
     }
 
     pub fn declarations(&self) -> Vec<ToolDecl> {
+        // One-shot offers nothing: a model with no schemas has nothing to call.
+        if self.one_shot {
+            return Vec::new();
+        }
         self.tools.iter().map(|t| t.declaration()).collect()
+    }
+
+    /// Whether this registry serves a one-shot run (`rune -p`).
+    pub fn is_one_shot(&self) -> bool {
+        self.one_shot
+    }
+
+    /// One line per tool this Rune knows, `- name — first line`: what the
+    /// one-shot note names as the work a full session could do. No schema rides
+    /// with it, and the lines are byte-stable per build — declarations never
+    /// quote a configured value — so the note they make stays cacheable for the
+    /// whole run.
+    pub fn inventory(&self) -> Vec<String> {
+        const BRIEF_MAX: usize = 110;
+        self.tools
+            .iter()
+            .map(|t| {
+                let d = t.declaration();
+                let brief = d.description.lines().next().unwrap_or("").trim();
+                let brief = if brief.chars().count() > BRIEF_MAX {
+                    format!("{}…", brief.chars().take(BRIEF_MAX).collect::<String>())
+                } else {
+                    brief.to_string()
+                };
+                format!("- {} — {brief}", d.name)
+            })
+            .collect()
     }
 
     /// Every tool, for discovery and the frontend's catalogue. An MCP tool is
@@ -1842,6 +1888,37 @@ mod tests {
         for name in r.names() {
             assert!(!r.get(name).unwrap().mutates(), "{name} mutates");
         }
+    }
+
+    /// One-shot (`rune -p`): no schema reaches the model, yet the note it
+    /// opens with still names every tool a full session could carry.
+    #[test]
+    fn one_shot_registry_offers_nothing_but_knows_everything() {
+        let r = Registry::one_shot(
+            Arc::new(Limits::default()),
+            Arc::new(Mutex::new(Settings::empty())),
+        );
+        assert!(r.declarations().is_empty(), "no schema reaches the model");
+        let inventory = r.inventory();
+        let names = r.names();
+        assert_eq!(inventory.len(), names.len());
+        for (line, name) in inventory.iter().zip(names.iter()) {
+            assert!(line.starts_with(&format!("- {name} — ")), "{line}");
+        }
+        assert!(r.is_one_shot());
+    }
+
+    /// A session forks the engine's registry (`engine.rs`); the flag rides.
+    #[test]
+    fn a_fork_of_a_one_shot_registry_stays_one_shot() {
+        let r = Registry::one_shot(
+            Arc::new(Limits::default()),
+            Arc::new(Mutex::new(Settings::empty())),
+        );
+        let forked = r.fork();
+        assert!(forked.is_one_shot());
+        assert!(forked.declarations().is_empty());
+        assert_eq!(forked.inventory().len(), r.names().len());
     }
 
     /// Only what reads and nothing else may run alongside other calls

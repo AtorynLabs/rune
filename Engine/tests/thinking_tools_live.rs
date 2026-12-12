@@ -153,6 +153,7 @@ fn thinking_survives_tool_rounds_and_the_next_turn_through_the_engine() {
         settings: settings.clone(),
         provider: Arc::new(Live::new(settings)),
         read_only: false,
+        one_shot: false,
     })
     .unwrap();
 

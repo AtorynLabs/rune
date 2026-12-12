@@ -202,6 +202,7 @@ fn run(args: args::Args) -> Result<(), String> {
     let options = driver::Options {
         db: args.db.clone(),
         read_only: args.read_only,
+        one_shot: matches!(args.cmd, Cmd::Once { .. }),
         script: args.script.clone(),
         request_next: handed.window.as_ref().map(|w| w.request_next),
     };

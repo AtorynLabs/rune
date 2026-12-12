@@ -243,9 +243,83 @@ pub fn guard_panics() {
     }));
 }
 
+/// Keep the person's typing out of a screen the program redraws in place
+/// (`rune -p`, the spinners, `-doctor`): echo off for as long as this lives,
+/// everything else the shell's own. Typed keys stay in the buffer, and Ctrl-C
+/// still interrupts. Restoring is the `Drop`, so a panic gives the shell its
+/// echo back.
+///
+/// Two ways back, matching the full screen's own two moments:
+/// [`Quiet::enter`] restores with `Keep` — an in-program pause (a spinner
+/// ending) leaves typed keys for whoever reads next; [`Quiet::enter_discarding`]
+/// ends the run (`-p`, `-doctor`) and discards what was never read, exactly as
+/// `ui::term::Term` hands its terminal back: keys typed at a batch report are
+/// not the shell's to run.
+pub struct Quiet {
+    original: ConsoleMode,
+    discard: bool,
+}
+
+impl Quiet {
+    /// Echo off; on drop, typed keys stay for the next reader.
+    pub fn enter() -> std::io::Result<Quiet> {
+        let original = ConsoleMode::current()?;
+        original.without_echo().apply(Typed::Keep)?;
+        Ok(Quiet {
+            original,
+            discard: false,
+        })
+    }
+
+    /// Echo off; on drop, typed keys nobody read are discarded — the end of a
+    /// batch run, where the shell must not inherit them.
+    pub fn enter_discarding() -> std::io::Result<Quiet> {
+        let mut quiet = Quiet::enter()?;
+        quiet.discard = true;
+        Ok(quiet)
+    }
+}
+
+impl Drop for Quiet {
+    fn drop(&mut self) {
+        let typed = if self.discard {
+            Typed::Discard
+        } else {
+            Typed::Keep
+        };
+        let _ = self.original.apply(typed);
+    }
+}
+
 /// Take the terminal, or say plainly why it could not be taken.
 pub fn enter_or_report(mouse: bool) -> Result<Term, String> {
     Term::enter(mouse).map_err(|e| format!("could not take the terminal: {e}"))
+}
+
+/// Hold a finished one-shot screen (`rune -p`) until the person lets it go.
+///
+/// Raw mode without the alternate screen: the answer above stays exactly where
+/// it is, only the keys stop echoing. `q`, `esc` or `ctrl-c` ends the wait;
+/// every other key is ignored, and a terminal that cannot go raw ends it at
+/// once — a screen nobody can dismiss must not trap a shell.
+pub fn wait_close_key() {
+    use std::io::Read;
+    let Ok(original) = ConsoleMode::current() else {
+        return;
+    };
+    if original.raw().apply(Typed::Keep).is_err() {
+        return;
+    }
+    let mut key = [0u8; 1];
+    let mut input = std::io::stdin();
+    loop {
+        match input.read(&mut key) {
+            Ok(0) | Err(_) => break,
+            Ok(_) if matches!(key[0], b'q' | 0x1b | 0x03) => break,
+            Ok(_) => {}
+        }
+    }
+    let _ = original.apply(Typed::Keep);
 }
 
 /// Whether stdin and stdout are both a terminal. A pipe gets the protocol host,

@@ -10294,6 +10294,7 @@ fn real_http_tool_rounds_preserve_content_and_use_only_legal_cache_carriers() {
                 provider: live,
                 settings: shared,
                 read_only: false,
+                one_shot: false,
             })
             .unwrap();
             let session = engine.open(project.to_str().unwrap()).unwrap().id();
@@ -10462,6 +10463,7 @@ fn switching_back_during_http_retry_rebuilds_the_actual_request() {
         provider: live,
         settings: shared,
         read_only: false,
+        one_shot: false,
     };
     let (mut engine, events) = Engine::start(cfg).unwrap();
     let session = engine.open(project.to_str().unwrap()).unwrap().id();
@@ -14086,6 +14088,7 @@ fn a_9router_entry_speaking_anthropic_reports_the_cache_exactly() {
         provider: live,
         settings: shared,
         read_only: false,
+        one_shot: false,
     };
     let (mut engine, events) = Engine::start(cfg).unwrap();
     let session = engine.open(project.to_str().unwrap()).unwrap().id();
@@ -14519,6 +14522,127 @@ fn auto_mode(h: &mut Harness) {
         session: h.session,
         mode: "auto".into(),
     });
+}
+
+/// A provider that keeps every main request's system text and tool count, so a
+/// test can read what the model was actually sent.
+struct RequestKeeper {
+    main: std::sync::Mutex<std::collections::VecDeque<Vec<Chunk>>>,
+    seen: std::sync::Mutex<Vec<(String, usize)>>,
+}
+
+impl RequestKeeper {
+    fn new(main: Vec<Vec<Chunk>>) -> Arc<RequestKeeper> {
+        Arc::new(RequestKeeper {
+            main: std::sync::Mutex::new(main.into()),
+            seen: Default::default(),
+        })
+    }
+}
+
+impl Provider for RequestKeeper {
+    fn name(&self) -> &str {
+        "request-keeper"
+    }
+    fn stream(
+        &self,
+        request: &Request,
+        sink: &mut dyn FnMut(Chunk) -> Flow,
+    ) -> runeengine::Result<()> {
+        // Auxiliary jobs (title, compact, classifier) carry their own text.
+        if request.control.role.is_some() {
+            sink(Chunk::Text("aux".into()));
+            return Ok(());
+        }
+        self.seen
+            .lock()
+            .unwrap()
+            .push((request.system.clone(), request.tools.len()));
+        let next = self.main.lock().unwrap().pop_front();
+        for chunk in next.unwrap_or_else(|| vec![Chunk::Text("done".into())]) {
+            sink(chunk);
+        }
+        Ok(())
+    }
+}
+
+/// A one-shot harness: `rune -p`'s engine, one prompt, no tools on the wire.
+fn one_shot_harness(name: &str, provider: Arc<dyn Provider>) -> Harness {
+    let base = temp(name);
+    let project = base.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    runeengine::testing::posix_shell_for_tests(&base.join("data"));
+    let cfg = Config {
+        one_shot: true,
+        ..Config::at(base.join("rune.db"), base.join("data"), provider).unwrap()
+    };
+    let (mut engine, events) = Engine::start(cfg).unwrap();
+    let session = engine.open(project.to_str().unwrap()).unwrap().id();
+    Harness {
+        engine,
+        events,
+        project,
+        session,
+        db_path: base.join("rune.db"),
+        _cleanup: Cleanup(base),
+    }
+}
+
+#[test]
+fn a_one_shot_run_sends_no_tools_the_note_and_refuses_a_stray_call() {
+    let provider = RequestKeeper::new(vec![
+        vec![Chunk::ToolCall {
+            id: "stray".into(),
+            name: "create_file".into(),
+            args: json!({"action": "Write a file", "path": "stray.txt", "text": "x"}),
+        }],
+        vec![Chunk::Text("answered in text".into())],
+    ]);
+    let mut h = one_shot_harness("oneshotnote", provider.clone());
+    let events = prompt(&mut h, "Say hi", Decision::AllowOnce);
+    assert_eq!(stop_of(&events), StopReason::End, "{events:?}");
+
+    let seen = provider.seen.lock().unwrap();
+    assert_eq!(
+        seen.len(),
+        2,
+        "the refusal round is the second request: {seen:?}"
+    );
+    for (system, tools) in seen.iter() {
+        assert_eq!(*tools, 0, "no declarations on the wire");
+        assert!(system.starts_with(runeengine::session::prompt::SYSTEM));
+        assert!(
+            system.contains("<one_shot>"),
+            "the note rides after the constant"
+        );
+    }
+    // The stray call never ran.
+    assert!(!h.project.join("stray.txt").exists());
+
+    // The note lives in the request only: nothing stored carries it.
+    let db = runeengine::store::Db::open(&h.db_path, std::time::Duration::from_secs(5)).unwrap();
+    let history = db.history(h.session).unwrap();
+    assert!(
+        history.iter().all(|m| !m.content.contains("<one_shot>")),
+        "the one-shot note leaked into the stored history"
+    );
+}
+
+#[test]
+fn a_full_session_is_sent_the_constant_system_without_the_one_shot_note() {
+    let provider = RequestKeeper::new(vec![vec![Chunk::Text("ok".into())]]);
+    let mut h = harness_with("fullsession-system-constant", provider.clone());
+    let events = prompt(&mut h, "hello", Decision::AllowOnce);
+    assert_eq!(stop_of(&events), StopReason::End, "{events:?}");
+
+    let seen = provider.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(
+        seen[0].0,
+        runeengine::session::prompt::SYSTEM,
+        "the constant, byte for byte"
+    );
+    assert!(seen[0].1 > 0, "a full session is offered its tools");
 }
 
 #[test]
@@ -16132,6 +16256,7 @@ fn a_repetition_over_a_real_sse_stream_is_cut_at_the_socket() {
         provider: live,
         settings: shared,
         read_only: false,
+        one_shot: false,
     })
     .unwrap();
     let session = engine.open(project.to_str().unwrap()).unwrap().id();
@@ -16412,6 +16537,7 @@ fn a_rate_limited_key_hands_over_to_the_next_over_a_real_socket() {
         provider: live,
         settings: shared,
         read_only: false,
+        one_shot: false,
     };
     let (mut engine, events) = Engine::start(cfg).unwrap();
     let session = engine.open(project.to_str().unwrap()).unwrap().id();
@@ -16563,6 +16689,7 @@ fn a_custom_provider_speaks_the_anthropic_wire_over_a_real_socket() {
         provider: live,
         settings: shared,
         read_only: false,
+        one_shot: false,
     };
     let (mut engine, events) = Engine::start(cfg).unwrap();
     let session = engine.open(project.to_str().unwrap()).unwrap().id();
@@ -16725,6 +16852,7 @@ fn a_provider_output_limit_lowers_the_agent_ceiling_over_a_real_socket() {
         provider: live,
         settings: shared,
         read_only: false,
+        one_shot: false,
     };
     let (mut engine, events) = Engine::start(cfg).unwrap();
     let session = engine.open(project.to_str().unwrap()).unwrap().id();
@@ -16899,6 +17027,7 @@ fn an_image_reaches_a_catalogue_that_names_vision_only_as_a_parameter_over_a_rea
         provider: live,
         settings: shared,
         read_only: false,
+        one_shot: false,
     };
     let (mut engine, events) = Engine::start(cfg).unwrap();
     let session = engine.open(project.to_str().unwrap()).unwrap().id();
@@ -17601,6 +17730,7 @@ fn steer_during_retry_then_switch_model_delivers_steer_before_next_tool() {
         provider: live,
         settings: shared,
         read_only: false,
+        one_shot: false,
     };
     let (mut engine, events) = Engine::start(cfg).unwrap();
     let session = engine.open(project.to_str().unwrap()).unwrap().id();
@@ -17827,6 +17957,7 @@ fn steer_during_retry_same_model_preserves_backoff_and_attempt_budget() {
         provider: live,
         settings: shared,
         read_only: false,
+        one_shot: false,
     };
     let (mut engine, events) = Engine::start(cfg).unwrap();
     let session = engine.open(project.to_str().unwrap()).unwrap().id();
