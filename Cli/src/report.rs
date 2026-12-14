@@ -2274,14 +2274,18 @@ pub fn storage(d: &mut Driver, what: Storage, force_json: bool) -> Result<(), St
 fn credentials(out: &Value) {
     if out["credentials"]["state"] == "unavailable" {
         let note = out["credentials"]["note"].as_str().unwrap_or("");
-        println!(
-            "{}\n",
-            cli_ui::notice(
-                Badge::Fail,
-                &format!("Credentials unavailable — {note}"),
-                cli_ui::is_rich()
-            )
-        );
+        if cli_ui::is_rich() {
+            println!(
+                "{}\n",
+                cli_ui::notice(
+                    Badge::Fail,
+                    &format!("Credentials unavailable — {note}"),
+                    true
+                )
+            );
+        } else {
+            println!("CREDENTIALS UNAVAILABLE {note}\n");
+        }
     }
 }
 
