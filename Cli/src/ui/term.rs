@@ -113,6 +113,17 @@ pub fn cols() -> usize {
     COLS.load(Ordering::Relaxed) as usize
 }
 
+/// Query the live console dimensions `(rows, cols)`, updating the cached
+/// atomics when the OS reports them. Non-fullscreen CLI commands never call
+/// `Term::enter`, so without this they stayed stuck at the 80×24 default.
+pub fn query_size() -> (usize, usize) {
+    refresh_size();
+    (
+        ROWS.load(Ordering::Relaxed).max(1) as usize,
+        COLS.load(Ordering::Relaxed).max(1) as usize,
+    )
+}
+
 /// Ask for the mouse, or hand it back.
 ///
 /// # The two states, and what each one costs

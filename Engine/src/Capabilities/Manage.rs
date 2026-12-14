@@ -27,6 +27,40 @@ impl std::fmt::Debug for Request {
     }
 }
 
+pub const SKILLS_OPS: &[&str] = &[
+    "list",
+    "show",
+    "enable",
+    "disable",
+    "install",
+    "update",
+    "activate",
+    "deactivate",
+    "reload",
+];
+
+pub const MCP_OPS: &[&str] = &[
+    "list",
+    "status",
+    "add",
+    "import",
+    "approve",
+    "remove",
+    "enable",
+    "disable",
+    "validate",
+    "connect",
+    "test",
+    "disconnect",
+    "login",
+    "login-status",
+    "prompts",
+    "prompt",
+    "token",
+    "secret",
+    "reload",
+];
+
 pub fn execute(
     cap: &Capabilities,
     registry: &crate::tools::Registry,
@@ -75,6 +109,18 @@ pub fn execute(
     let id = arguments.first().map(String::as_str).unwrap_or("");
     if !["skills", "mcp"].contains(&group) {
         return Err(Error::invalid("Unknown capability group"));
+    }
+    if group == "skills" && !SKILLS_OPS.contains(&op) {
+        return Err(Error::invalid(format!(
+            "Unknown skills operation `{op}`. Valid: {}",
+            SKILLS_OPS.join(", ")
+        )));
+    }
+    if group == "mcp" && !MCP_OPS.contains(&op) {
+        return Err(Error::invalid(format!(
+            "Unknown MCP operation `{op}`. Valid: {}",
+            MCP_OPS.join(", ")
+        )));
     }
     let (minimum, maximum) = match (group, op) {
         (_, "list" | "status" | "validate" | "reload") => (0, 0),
@@ -245,9 +291,18 @@ pub fn execute(
             ..Project::default()
         });
         match op {
-            "disable"=>{if !project.disabled_skills.contains(&skill.id){project.disabled_skills.push(skill.id.clone());}},
-            "enable"=>project.disabled_skills.retain(|s|s!=&skill.id),
-            _=>return Err(Error::invalid("Skills commands: list, show, enable, disable, install, activate, deactivate, reload")),
+            "disable" => {
+                if !project.disabled_skills.contains(&skill.id) {
+                    project.disabled_skills.push(skill.id.clone());
+                }
+            }
+            "enable" => project.disabled_skills.retain(|s| s != &skill.id),
+            _ => {
+                return Err(Error::invalid(format!(
+                    "Unknown skills operation `{op}`. Valid: {}",
+                    SKILLS_OPS.join(", ")
+                )))
+            }
         }
     } else {
         if op == "import" {
@@ -315,10 +370,25 @@ pub fn execute(
                     .servers
             };
             match op {
-                "add"=>{let server=parse_server(&arguments)?;servers.insert(id.into(),server);},
-                "remove"=>{servers.remove(id);},
-                "enable"|"disable"=>{let server=servers.get_mut(id).ok_or_else(||Error::NotFound("MCP server in selected scope".into()))?;server.enabled=op=="enable";},
-                _=>return Err(Error::invalid("MCP commands: list, status, add, approve, remove, enable, disable, validate, connect, disconnect, token, prompts, prompt")),
+                "add" => {
+                    let server = parse_server(&arguments)?;
+                    servers.insert(id.into(), server);
+                }
+                "remove" => {
+                    servers.remove(id);
+                }
+                "enable" | "disable" => {
+                    let server = servers
+                        .get_mut(id)
+                        .ok_or_else(|| Error::NotFound("MCP server in selected scope".into()))?;
+                    server.enabled = op == "enable";
+                }
+                _ => {
+                    return Err(Error::invalid(format!(
+                        "Unknown MCP operation `{op}`. Valid: {}",
+                        MCP_OPS.join(", ")
+                    )))
+                }
             }
         }
     }
@@ -535,4 +605,77 @@ fn import_servers(path: &str, max: usize) -> Result<std::collections::BTreeMap<S
         servers.insert(id.clone(), server);
     }
     Ok(servers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_skills_and_mcp_ops_fail_before_item_lookup_and_list_all_valid_ops() {
+        let dir = std::env::temp_dir().join(format!("rune-cap-manage-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        let project = dir.join("proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+
+        let cfg = Configuration::default();
+        let limits = std::sync::Arc::new(crate::limits::Limits::default());
+        let reg = crate::tools::Registry::new(
+            limits,
+            std::sync::Arc::new(std::sync::Mutex::new(crate::settings::Settings::empty())),
+        );
+        let rt = crate::capabilities::mcp::Runtime::new().unwrap();
+        let cap = Capabilities::open(&cfg, &project, 0, home.join("cap.json"), rt, None).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        let err_skill = execute(
+            &cap,
+            &reg,
+            &Request {
+                group: "skills".into(),
+                operation: "ngawur-op".into(),
+                arguments: vec!["x".into()],
+            },
+            &cancel,
+            &|_, _| Ok(()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_skill.contains("Unknown skills operation"),
+            "{err_skill}"
+        );
+        assert!(err_skill.contains("update"), "{err_skill}");
+
+        let err_mcp = execute(
+            &cap,
+            &reg,
+            &Request {
+                group: "mcp".into(),
+                operation: "ngawur-op".into(),
+                arguments: vec!["x".into()],
+            },
+            &cancel,
+            &|_, _| Ok(()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_mcp.contains("Unknown MCP operation"), "{err_mcp}");
+        for expected in [
+            "import",
+            "login",
+            "login-status",
+            "secret",
+            "reload",
+            "test",
+        ] {
+            assert!(
+                err_mcp.contains(expected),
+                "{expected} missing in {err_mcp}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -763,7 +763,7 @@ impl SessionPicker {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or(p),
-            None => "Clode",
+            None => "Rune",
         };
         lines.push(format!("{indent}{MUTED}{ws_label}{RESET}"));
         lines.push(String::new());
@@ -777,7 +777,10 @@ impl SessionPicker {
                 lines.push(format!(
                     "{indent}{ACCENT}{BOLD}Session #{}{RESET} {TEXT}{}{RESET}{MUTED}{active_info}{RESET}",
                     s.id,
-                    truncate(&s.title, cols.saturating_sub(24 + active_info.len()))
+                    truncate(
+                        &s.title,
+                        cols.saturating_sub(14 + super::ansi::width(&s.id.to_string()) + super::ansi::width(&active_info))
+                    )
                 ));
                 lines.push(String::new());
                 for (bi, b) in s.branches.iter().enumerate() {
@@ -892,13 +895,16 @@ impl SessionPicker {
                     }
                     None => String::new(),
                 };
-                let meta_content = format!(
-                    "#{id} · {size} · {dt} · {model} · {act}{branch_note}",
-                    id = s.id,
-                    size = size_str,
-                    dt = dt,
-                    model = model_str,
-                    act = act_str
+                let meta_content = truncate(
+                    &format!(
+                        "#{id} · {size} · {dt} · {model} · {act}{branch_note}",
+                        id = s.id,
+                        size = size_str,
+                        dt = dt,
+                        model = model_str,
+                        act = act_str
+                    ),
+                    cols.saturating_sub(6).max(12),
                 );
                 let meta_line = if is_selected {
                     format!("{indent}  {MUTED}{meta_content}{RESET}")

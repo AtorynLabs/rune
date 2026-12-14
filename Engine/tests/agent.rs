@@ -13857,10 +13857,10 @@ fn a_kill_the_model_makes_is_told_by_its_result_and_no_wake_follows() {
     quiet_after(&mut h, "a wake after the kill");
 }
 
-/// A stop that finds its task already ended says so — how it ended, read now,
-/// and the path its output is in — never a state read before the call, nor a
-/// bare "already finished"; what the task printed reached the model with the
-/// wake that told its end.
+/// A stop that finds its task already ended, its wake already settled, says
+/// only that — never the status or the log's path again: the wake carries
+/// both, and repeating either here would teach the model to read the log a
+/// second time for what it was just given.
 #[test]
 fn a_kill_of_an_ended_task_is_its_report() {
     let steps = Steps::new(vec![
@@ -13883,11 +13883,21 @@ fn a_kill_of_an_ended_task_is_its_report() {
     let events = run_steps(&mut h, &steps, "run it");
     let report = result_of(&events, "stop");
     assert!(report.contains("had already ended"), "{report}");
-    assert!(report.contains("Failed (exit code 3)"), "{report}");
+    assert!(
+        report.contains("its notification carries the report"),
+        "{report}"
+    );
+    assert!(!report.contains("Failed (exit code 3)"), "{report}");
+    assert!(!report.contains("tools_result"), "{report}");
+    assert!(!report.contains("read it with inspect_file"), "{report}");
     assert!(!report.contains("Killed"), "{report}");
     // What it printed is the log's, and the wake that told its end carried it.
     let told = notifications(&h);
-    assert!(told.iter().any(|w| w.contains("bye")), "{told:?}");
+    assert!(
+        told.iter()
+            .any(|w| w.contains("bye") && w.contains("Failed (exit code 3)")),
+        "{told:?}"
+    );
 }
 
 /// A call a person makes directly (`tool.invoke`) is read by the person

@@ -38,6 +38,7 @@ pub mod input;
 mod keys;
 mod links;
 pub mod markdown;
+pub mod model_picker;
 mod multiplexer;
 mod panel_view;
 pub mod panels;

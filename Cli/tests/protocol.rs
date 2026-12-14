@@ -2032,3 +2032,98 @@ fn a_one_shot_answer_that_repeats_itself_is_printed_once_and_clean() {
         "the stream was read to its end: {stdout}"
     );
 }
+
+#[test]
+fn storage_prune_dry_run_previews_and_yes_skips_prompt() {
+    let mut h = start("storage-flags", None);
+    h.next();
+    let base = h.project.parent().unwrap().to_path_buf();
+    let gone = base.join("gone");
+    std::fs::create_dir_all(&gone).unwrap();
+    for (id, project) in [(1, h.project.clone()), (2, gone.clone())] {
+        h.send(json!({ "cmd": "session.open", "id": id,
+                       "project": project.to_string_lossy() }));
+        assert_eq!(h.until("ack")["ok"], true);
+    }
+    h.finish();
+    std::fs::remove_dir_all(&gone).unwrap();
+
+    let run = |args: &[&str]| -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_rune"))
+            .env("RUNE_HOME", &base)
+            .arg("-db")
+            .arg(base.join("rune.db"))
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap()
+    };
+
+    let folders = base.join("projects");
+    let dry = run(&["-storage", "prune", "--dry-run"]);
+    assert!(dry.status.success());
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry_out.contains("Would free"), "{dry_out}");
+    assert_eq!(std::fs::read_dir(&folders).unwrap().count(), 2);
+
+    let yes = run(&["-storage", "prune", "--yes"]);
+    assert!(yes.status.success());
+    let yes_out = String::from_utf8_lossy(&yes.stdout);
+    assert!(yes_out.contains("Deleted 1 folder"), "{yes_out}");
+    assert_eq!(std::fs::read_dir(&folders).unwrap().count(), 1);
+}
+
+#[test]
+fn cli_json_tools_single_and_doctor_exit_code_work_end_to_end() {
+    let h = start("cli-new-flags", None);
+    let base = h.project.parent().unwrap().to_path_buf();
+    let project = h.project.clone();
+    h.finish();
+
+    let run = |args: &[&str]| -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_rune"))
+            .env("RUNE_HOME", &base)
+            .arg("-db")
+            .arg(base.join("rune.db"))
+            .arg("-project")
+            .arg(&project)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap()
+    };
+
+    let ver = run(&["-version", "--json"]);
+    assert!(ver.status.success());
+    let ver_json: Value = serde_json::from_slice(&ver.stdout).unwrap();
+    assert_eq!(ver_json["version"], env!("CARGO_PKG_VERSION"));
+    assert!(!ver_json["target"].as_str().unwrap_or("").is_empty());
+
+    let tool_one = run(&["-tools", "inspect_file"]);
+    assert!(tool_one.status.success());
+    assert!(String::from_utf8_lossy(&tool_one.stdout).contains("inspect_file"));
+
+    let tool_bad = run(&["-tools", "inspect_fil"]);
+    assert!(!tool_bad.status.success());
+    assert!(String::from_utf8_lossy(&tool_bad.stderr).contains("inspect_file"));
+
+    // Isolated home has no configured providers → -doctor reports healthy=false and exits non-zero.
+    let doc_json = run(&["-doctor", "--json"]);
+    assert!(
+        !doc_json.status.success(),
+        "doctor with failed check must exit non-zero"
+    );
+    let dj: Value = serde_json::from_slice(&doc_json.stdout).unwrap();
+    assert_eq!(dj["healthy"], false);
+
+    // Invalid skills operation exits 2 with structured error instead of `not found: skill`.
+    let bad_skill = run(&["-skills", "ngawur-op", "x"]);
+    assert_eq!(bad_skill.status.code(), Some(2));
+    let bse = String::from_utf8_lossy(&bad_skill.stderr);
+    assert!(bse.contains("unknown operation"), "{bse}");
+    assert!(bse.contains("update"), "{bse}");
+}

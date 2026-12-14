@@ -1,15 +1,10 @@
 //! The command surface: `rune`, and `rune -<command> …`.
 //!
-//! Hand-rolled, as before, and now for a better reason than saving a
-//! dependency: the shape is unusual on purpose. The owner wanted single-dash
-//! commands (`rune -provider add`) rather than the git-style bare subcommands an
-//! argument crate assumes, and bending a crate into a shape it dislikes costs
-//! more than eighty lines of matching.
-//!
-//! Everything is a **command word after a flag**, so `-provider add mimo` reads
-//! as one thought. Modifiers (`-project`, `-db`, `-read-only`) may appear with
-//! any command, because "which workspace" is a different question from "what to
-//! do".
+//! Hand-rolled, keeping the single-dash command style (`rune -provider add`).
+//! Modifiers (`-project`, `-db`, `-read-only`, `--no-color`, `--json`,
+//! `-script`) may appear anywhere. Help is layered: `rune -h` fits one screen,
+//! `rune -<command> -h` explains one command with examples, and `rune -h all`
+//! renders the full reference (`USAGE`).
 
 use std::path::PathBuf;
 
@@ -20,15 +15,11 @@ pub struct Args {
     pub project: Option<PathBuf>,
     pub db: Option<PathBuf>,
     pub read_only: bool,
-    /// Print without colour, whatever the terminal claims. `NO_COLOR` in the
-    /// environment does the same thing; this is the version you can put in an
-    /// alias.
+    /// Print without colour, whatever the terminal claims.
     pub no_color: bool,
-    /// Print raw JSON for capability commands (`-skills`, `-mcp`) even on a TTY.
+    /// Print raw JSON for inspection commands even on a TTY.
     pub json: bool,
-    /// Replay a recorded script instead of calling a model. What the protocol
-    /// tests drive the host with, and the only way to reproduce a session
-    /// exactly.
+    /// Replay a recorded script instead of calling a model.
     pub script: Option<PathBuf>,
 }
 
@@ -64,7 +55,9 @@ pub enum Cmd {
     Provider(Provider),
     Model(Model),
     Settings(SettingsCmd),
-    Tools,
+    Tools {
+        name: Option<String>,
+    },
     /// Where configuration lives, and what is in it.
     Config {
         words: Vec<String>,
@@ -74,12 +67,19 @@ pub enum Cmd {
         words: Vec<String>,
     },
     /// Everything that could be wrong, checked and reported.
-    Doctor,
-    /// Whether this build could take the home over, without changing it —
-    /// what a running build asks of a newly installed one.
+    Doctor {
+        verbose: bool,
+    },
+    /// Internal handover probe: whether this build could take the home over
+    /// without changing it.
     UpgradeCheck,
-    Version,
-    Help,
+    Version {
+        check_update: bool,
+    },
+    /// `None` = compact overview, `Some("all")` = full reference, else one command.
+    Help {
+        topic: Option<String>,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -92,14 +92,14 @@ pub enum Session {
 #[derive(Debug, PartialEq)]
 pub enum Storage {
     List,
-    Prune,
+    Prune { dry_run: bool, yes: bool },
 }
 
 #[derive(Debug, PartialEq)]
 pub enum SandboxCmd {
-    /// Every access entry it recorded (Windows; nothing elsewhere).
+    /// Kernel status (Linux/macOS) or recorded access entries (Windows).
     List,
-    /// Take every one back (and remove the local sandbox account on Windows).
+    /// Take every access entry back (and remove the local sandbox account on Windows).
     Reset,
     /// Set up Rune's own sandbox account (Windows; nothing elsewhere).
     Setup,
@@ -141,8 +141,6 @@ pub enum Provider {
         name: String,
         position: usize,
     },
-    /// Set an unreadable credential store aside and start a new one; only
-    /// with `--yes`, the person's explicit choice.
     NewStore {
         confirmed: bool,
     },
@@ -160,7 +158,7 @@ pub enum Provider {
 
 #[derive(Debug, PartialEq)]
 pub enum Model {
-    List,
+    List { filter: Option<String> },
     Set { id: String },
 }
 
@@ -170,6 +168,110 @@ pub enum SettingsCmd {
     Set { key: String, value: String },
 }
 
+/// Structured CLI argument parse error so `main.rs` can render rich themed
+/// errors on stderr (TTY) or crisp plain errors (pipe / `--no-color`), always
+/// exiting with code 2.
+#[derive(Debug, PartialEq)]
+pub struct ParseError {
+    pub title: String,
+    pub subject: String,
+    pub did_you_mean: Vec<&'static str>,
+    pub valid: Option<String>,
+    pub usage: Option<String>,
+    pub extra: Option<(&'static str, String)>,
+    pub more: Option<String>,
+    pub no_color: bool,
+}
+
+impl ParseError {
+    fn simple(
+        title: impl Into<String>,
+        subject: impl Into<String>,
+        usage: Option<&str>,
+        more: Option<&str>,
+        no_color: bool,
+    ) -> Self {
+        Self {
+            title: title.into(),
+            subject: subject.into(),
+            did_you_mean: Vec::new(),
+            valid: None,
+            usage: usage.map(String::from),
+            extra: None,
+            more: more.map(String::from),
+            no_color,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn plain(&self) -> String {
+        self.render(false)
+    }
+
+    pub fn render(&self, rich: bool) -> String {
+        let dym: Vec<&str> = self.did_you_mean.clone();
+        let extra = self.extra.as_ref().map(|(k, v)| (*k, v.as_str()));
+        crate::ui::cli_ui::error_block(
+            &self.title,
+            &self.subject,
+            &dym,
+            self.valid.as_deref(),
+            self.usage.as_deref(),
+            extra,
+            self.more.as_deref(),
+            rich,
+        )
+    }
+}
+
+/// Top-level command names for "Did you mean" suggestions.
+pub const TOP_COMMANDS: &[&str] = &[
+    "-p",
+    "-session",
+    "-resume",
+    "-provider",
+    "-model",
+    "-settings",
+    "-set",
+    "-config",
+    "-skills",
+    "-mcp",
+    "-tools",
+    "-storage",
+    "-sandbox",
+    "-doctor",
+    "-version",
+    "-host",
+    "-help",
+];
+
+pub const PROVIDER_SUBS: &[&str] = &[
+    "list",
+    "models",
+    "test",
+    "dryrun",
+    "add",
+    "default",
+    "timeout",
+    "key",
+    "keys",
+    "dropkey",
+    "remove",
+    "rm",
+    "delete",
+    "new-store",
+];
+
+pub const SESSION_SUBS: &[&str] = &["list", "rename", "remove", "rm", "delete"];
+pub const STORAGE_SUBS: &[&str] = &["list", "prune"];
+pub const SANDBOX_SUBS: &[&str] = &["list", "reset", "setup"];
+pub const MODEL_SUBS: &[&str] = &["list", "set"];
+pub const CONFIG_SUBS: &[&str] = &[
+    "show", "check", "defaults", "format", "explain", "set", "reset",
+];
+
+/// Full plain-text CLI reference (`rune -h all` when piped / `--no-color`, and
+/// the single source parsed by `Website/Server/DocsFacts_test.go`).
 pub const USAGE: &str = "\
 rune — a local coding agent that runs on this machine
 
@@ -178,67 +280,91 @@ USAGE
     rune -p \"fix the login bug\"        run one prompt and exit
 
 SESSIONS
-    rune -session                      interactive session picker (or list in pipe)
-    rune -resume <id>                  resume a session by id
+    rune -session [list]               interactive session picker (or list in pipe)
+    rune -resume <id> [-branch <id>]   resume a session by id
     rune -session rename <id> <title>  rename a session
-    rune -session delete <id>          permanently delete a session
+    rune -session delete <id>          permanently delete a session (alias: remove, rm)
 
 PROVIDER & MODEL
     rune -provider list                list connections (models, search, fetch) and presets
     rune -provider add <name> -key <key> [-preset <p>] [-base <url>] [-model <m>]
-    rune -provider key <name> <key>    add an API key to a connection's ring
-    rune -provider keys <name>         list that provider's keys, masked
-    rune -provider dropkey <name> <n>  remove key number <n>
+    rune -provider key add <name> <key>   add an API key (alias: key <name> <key>)
+    rune -provider key list <name>     list that provider's keys, masked (alias: keys)
+    rune -provider key rm <name> <n>   remove key number <n> (alias: dropkey)
     rune -provider new-store --yes     set an unreadable key store aside, start anew
     rune -provider default <name>      set active default provider
-    rune -provider remove <name>       remove provider configuration
+    rune -provider remove <name>       remove provider configuration (alias: rm, delete)
     rune -provider test <name>         send a test request to verify it works
     rune -provider models <name>       query provider for available models
     rune -provider dryrun <name> [m]   show request payload without sending
     rune -provider timeout <n> <secs>  call timeout in seconds (`default` to clear)
-    rune -model list                   list available models for current provider
+    rune -model [list [filter]]        interactive model picker (or list in pipe)
     rune -model set <id>               set active model for workspace
     rune -settings                     what is in force for this workspace
     rune -set <key>=<value>            temperature, top_p, max_output, thinking, …
 
 CAPABILITIES
-    rune -skills [list|show|enable|disable|install|reload] [arguments]
-    rune -mcp [list|add|approve|validate|test|token] [arguments]
+    rune -skills [list|show|enable|disable|install|update|activate|deactivate|reload] [args]
+    rune -mcp [list|status|add|import|approve|remove|enable|disable|validate|connect|test|disconnect|login|login-status|prompts|prompt|token|secret|reload] [args]
     Add --scope user|project|private-project to configuration changes
 
-STORAGE
-    rune -storage                      every project folder: path, size, sessions
-    rune -storage prune                delete what belonged to projects that are gone
-    rune -sandbox                      access entries the sandbox wrote (Windows only)
-    rune -sandbox reset                take every one of them back
+STORAGE & SANDBOX
+    rune -storage [list]               every project folder: path, size, sessions
+    rune -storage prune [--dry-run] [--yes]   delete what belonged to projects that are gone
+    rune -sandbox [list]               sandbox status (or Windows access entries)
+    rune -sandbox reset                take every Windows sandbox entry back
     rune -sandbox setup                set up Rune's own sandbox account (Windows only)
 
-OTHER
-    rune -tools                        the tools the agent is offered
+TOOLS, CONFIG & DIAGNOSTICS
+    rune -tools [<name>]               tools the agent is offered (or full text of one)
     rune -config [show|check|defaults]   inspect or validate rune.toml
-    rune -config set <key> <value>      edit one global setting
-    rune -config reset <key>            restore default/inheritance
-    rune -config explain <key>          explain an effective setting
-    rune -config format                 expand grouped settings without losing values
-    rune -doctor                       check keys, sandbox and connectivity
+    rune -config set <key> <value>     edit one global setting
+    rune -config reset <key>           restore default/inheritance
+    rune -config explain <key>         explain an effective setting
+    rune -config format                expand grouped settings without losing values
+    rune -doctor [-v]                  check keys, sandbox and connectivity (-v for all)
     rune -host                         line-delimited JSON, for a GUI frontend
-    rune -version | -help              show version or help screen
+    rune -version [--check-update]     show version, platform, commit (and update status)
+    rune -help [all]                   compact help, -<command> -h, or full reference
 
 GLOBAL FLAGS (ANYWHERE)
     -project <dir>                     act on this workspace
     -db <path>                         use another engine database
     -read-only                         offer no tool that can change anything
     --no-color                         print without colour (or set NO_COLOR)
-    --json                             print raw JSON for -skills and -mcp
+    --json                             print raw JSON for inspection commands
     -script <file>                     replay a recorded model script
 
 KEYS, once running
     ctrl+o  session panel     ctrl+r  everything expanded    tab        permission mode
-    ctrl+g  settings          ctrl+t  plan                   /undo   undo history
-    ctrl+c  stop / quit       esc     close                  /help    commands
+    ctrl+g  settings          ctrl+t  plan                   /undo      undo history
+    ctrl+c  stop / quit       esc     close                  /help      commands
 ";
 
-pub fn parse(argv: &[String]) -> Result<Args, String> {
+fn canonical_topic(raw: &str) -> String {
+    match raw.trim_start_matches('-') {
+        "p" | "prompt" => "p",
+        "session" | "sessions" => "session",
+        "resume" => "resume",
+        "provider" | "providers" => "provider",
+        "model" | "models" => "model",
+        "settings" | "set" => "settings",
+        "config" => "config",
+        "skills" => "skills",
+        "mcp" => "mcp",
+        "tools" => "tools",
+        "storage" => "storage",
+        "sandbox" => "sandbox",
+        "doctor" => "doctor",
+        "version" | "v" => "version",
+        "host" => "host",
+        "all" => "all",
+        other => other,
+    }
+    .to_string()
+}
+
+pub fn parse(argv: &[String]) -> Result<Args, Box<ParseError>> {
     let mut out = Args {
         cmd: Cmd::Ui,
         project: None,
@@ -250,15 +376,30 @@ pub fn parse(argv: &[String]) -> Result<Args, String> {
     };
     let mut words: Vec<&str> = Vec::new();
     let mut cmd: Option<&str> = None;
+    let mut verbose = false;
+    let mut yes = false;
+    let mut dry_run = false;
+    let mut check_update = false;
     let mut i = 0;
+
+    // Pre-scan `--no-color` so even early parse errors respect it.
+    let no_color_hint = argv
+        .iter()
+        .any(|a| matches!(a.as_str(), "-no-color" | "--no-color"));
 
     while i < argv.len() {
         let a = argv[i].as_str();
-        let value = |name: &str, i: &mut usize| -> Result<String, String> {
+        let value = |name: &str, i: &mut usize| -> Result<String, Box<ParseError>> {
             *i += 1;
-            argv.get(*i)
-                .cloned()
-                .ok_or_else(|| format!("{name} needs a value"))
+            argv.get(*i).cloned().ok_or_else(|| {
+                Box::new(ParseError::simple(
+                    "missing value",
+                    name,
+                    Some(&format!("{name} <value>")),
+                    Some("rune -h"),
+                    no_color_hint,
+                ))
+            })
         };
         if cmd == Some("mcp") && a == "--" {
             words.extend(argv[i..].iter().map(String::as_str));
@@ -273,20 +414,65 @@ pub fn parse(argv: &[String]) -> Result<Args, String> {
             "-no-color" | "--no-color" => out.no_color = true,
             "-json" | "--json" => out.json = true,
             "-script" | "--script" => out.script = Some(PathBuf::from(value("-script", &mut i)?)),
-            "-h" | "-help" | "--help" => {
-                return Ok(Args {
-                    cmd: Cmd::Help,
-                    ..out
-                })
+            "-yes" | "--yes" | "-y" => {
+                if matches!(cmd, Some("provider" | "providers" | "storage")) {
+                    yes = true;
+                    if matches!(cmd, Some("provider" | "providers")) {
+                        words.push("--yes");
+                    }
+                } else {
+                    words.push(a);
+                }
             }
-            "-v" | "-version" | "--version" => {
+            "-dry-run" | "--dry-run" => {
+                if cmd == Some("storage") {
+                    dry_run = true;
+                } else {
+                    words.push(a);
+                }
+            }
+            "-check-update" | "--check-update" => {
+                if matches!(cmd, Some("version" | "v")) {
+                    check_update = true;
+                } else {
+                    words.push(a);
+                }
+            }
+            "-v" | "--verbose" | "-verbose" if cmd == Some("doctor") => {
+                verbose = true;
+            }
+            "-h" | "-help" | "--help"
+                if !matches!(cmd, Some("p" | "prompt")) || words.is_empty() =>
+            {
+                // Keep reading only when `-h` precedes `all` (e.g. `rune -h all`).
+                if cmd.is_none() {
+                    let topic = argv
+                        .get(i + 1)
+                        .filter(|next| next.eq_ignore_ascii_case("all"))
+                        .map(|_| "all".to_string());
+                    return Ok(Args {
+                        cmd: Cmd::Help { topic },
+                        ..out
+                    });
+                }
+                // `rune -<cmd> -h` shows help for that command.
                 return Ok(Args {
-                    cmd: Cmd::Version,
+                    cmd: Cmd::Help {
+                        topic: cmd.map(canonical_topic),
+                    },
                     ..out
-                })
+                });
+            }
+            "-v" | "-version" | "--version" if cmd.is_none() => {
+                cmd = Some("version");
+            }
+            "-version" | "--version" => {
+                return Ok(Args {
+                    cmd: Cmd::Version { check_update },
+                    ..out
+                });
             }
             _ if a.starts_with('-') && cmd.is_none() => cmd = Some(a.trim_start_matches('-')),
-            // A bare word before any command is the workspace: `rune ~/code/app`.
             _ if cmd.is_none() && out.project.is_none() && !a.starts_with('-') => {
                 out.project = Some(PathBuf::from(a))
             }
@@ -295,66 +481,120 @@ pub fn parse(argv: &[String]) -> Result<Args, String> {
         i += 1;
     }
 
+    let nc = out.no_color;
     out.cmd = match cmd {
         None => Cmd::Ui,
+        Some("version" | "v") => Cmd::Version { check_update },
         Some("p" | "prompt") => {
             let text = words.join(" ");
             if text.trim().is_empty() {
-                return Err("-p needs something to ask".into());
+                return Err(Box::new(ParseError::simple(
+                    "missing",
+                    "prompt",
+                    Some("rune -p \"what to do\""),
+                    Some("rune -p -h"),
+                    nc,
+                )));
             }
             Cmd::Once { text }
         }
         Some("host") => Cmd::Host,
         Some("detached-host") => Cmd::Detached {
-            session: id(need(&words, 0, "detached-host needs a session ID")?)?,
+            session: id(
+                need(
+                    &words,
+                    0,
+                    "session ID",
+                    "rune -detached-host <session>",
+                    None,
+                    nc,
+                )?,
+                "rune -detached-host <session>",
+                None,
+                nc,
+            )?,
         },
         Some("resume") => {
-            let raw = need(
+            let raw = need_with_extra(
                 &words,
                 0,
-                "-resume <session_id> [-branch <branch_id>] (or run `rune -session` to browse interactively)",
+                "<id>",
+                "rune -resume <id> [-branch <id>]",
+                ("Find an id", "rune -session"),
+                nc,
             )?;
             let mut branch = None;
             let mut wi = 1;
             while wi < words.len() {
                 if matches!(words[wi], "-branch" | "--branch") {
-                    let b = words
-                        .get(wi + 1)
-                        .ok_or_else(|| "-branch needs a branch ID".to_string())?;
+                    let b = words.get(wi + 1).ok_or_else(|| {
+                        ParseError::simple(
+                            "missing",
+                            "<branch_id>",
+                            Some("rune -resume <id> -branch <branch_id>"),
+                            Some("rune -resume -h"),
+                            nc,
+                        )
+                    })?;
                     if b.trim().is_empty() {
-                        return Err("-branch needs a branch ID".into());
+                        return Err(Box::new(ParseError::simple(
+                            "missing",
+                            "<branch_id>",
+                            Some("rune -resume <id> -branch <branch_id>"),
+                            Some("rune -resume -h"),
+                            nc,
+                        )));
                     }
                     branch = Some(b.trim().to_string());
                     wi += 2;
                 } else {
-                    return Err(format!("unexpected argument `{}` for -resume", words[wi]));
+                    return Err(Box::new(ParseError::simple(
+                        "unexpected argument",
+                        words[wi],
+                        Some("rune -resume <id> [-branch <id>]"),
+                        Some("rune -resume -h"),
+                        nc,
+                    )));
                 }
             }
             Cmd::Resume {
-                session: id(raw)?,
+                session: id(
+                    raw,
+                    "rune -resume <id> [-branch <id>]",
+                    Some(("Find an id", "rune -session")),
+                    nc,
+                )?,
                 branch,
             }
         }
-        Some("session" | "sessions") => Cmd::Session(session(&words)?),
-        Some("storage") => Cmd::Storage(storage(&words)?),
-        Some("sandbox") => Cmd::Sandbox(sandbox(&words)?),
+        Some("session" | "sessions") => Cmd::Session(session(&words, nc)?),
+        Some("storage") => Cmd::Storage(storage(&words, dry_run, yes, nc)?),
+        Some("sandbox") => Cmd::Sandbox(sandbox(&words, nc)?),
         Some("sandbox-runner") => Cmd::SandboxRunner {
-            pipe: need(&words, 0, "-sandbox-runner <pipe>")?.to_string(),
+            pipe: need(&words, 0, "<pipe>", "rune -sandbox-runner <pipe>", None, nc)?.to_string(),
         },
-        Some("provider" | "providers") => Cmd::Provider(provider(&words, argv)?),
-        Some("model" | "models") => Cmd::Model(model(&words)?),
+        Some("provider" | "providers") => Cmd::Provider(provider(&words, argv, yes, nc)?),
+        Some("model" | "models") => Cmd::Model(model(&words, nc)?),
         Some("set") => {
             let pair = words.join(" ");
-            let (k, v) = pair
-                .split_once('=')
-                .ok_or("-set takes key=value, e.g. -set temperature=0.2")?;
+            let (k, v) = pair.split_once('=').ok_or_else(|| {
+                ParseError::simple(
+                    "expected key=value",
+                    if pair.is_empty() { "(empty)" } else { &pair },
+                    Some("rune -set temperature=0.2"),
+                    Some("rune -settings"),
+                    nc,
+                )
+            })?;
             Cmd::Settings(SettingsCmd::Set {
                 key: k.trim().to_string(),
                 value: v.trim().to_string(),
             })
         }
         Some("settings") => Cmd::Settings(SettingsCmd::Show),
-        Some("tools") => Cmd::Tools,
+        Some("tools") => Cmd::Tools {
+            name: words.first().map(|s| (*s).to_string()),
+        },
         Some(group @ ("skills" | "mcp")) => Cmd::Capabilities {
             group: group.into(),
             words: words.iter().map(|s| s.to_string()).collect(),
@@ -362,37 +602,121 @@ pub fn parse(argv: &[String]) -> Result<Args, String> {
         Some("config") => Cmd::Config {
             words: words.iter().map(|w| w.to_string()).collect(),
         },
-        Some("doctor") => Cmd::Doctor,
+        Some("doctor") => Cmd::Doctor { verbose },
         Some("upgrade-check") => Cmd::UpgradeCheck,
-        Some(other) => return Err(format!("unknown command -{other}\n\n{USAGE}")),
+        Some(other) => {
+            let subject = format!("-{other}");
+            let dym = crate::ui::cli_ui::suggest(&subject, TOP_COMMANDS, 3);
+            return Err(Box::new(ParseError {
+                title: "unknown command".into(),
+                subject,
+                did_you_mean: dym,
+                valid: None,
+                usage: None,
+                extra: None,
+                more: Some("rune -h".into()),
+                no_color: nc,
+            }));
+        }
     };
     Ok(out)
 }
 
-fn session(words: &[&str]) -> Result<Session, String> {
+fn unknown_sub(
+    cmd_label: &str,
+    sub: &str,
+    valid: &[&'static str],
+    more: &str,
+    no_color: bool,
+) -> Box<ParseError> {
+    Box::new(ParseError {
+        title: "unknown sub-command".into(),
+        subject: format!("{cmd_label} {sub}"),
+        did_you_mean: crate::ui::cli_ui::suggest(sub, valid, 3),
+        valid: Some(valid.join(" ")),
+        usage: None,
+        extra: None,
+        more: Some(more.into()),
+        no_color,
+    })
+}
+
+fn session(words: &[&str], nc: bool) -> Result<Session, Box<ParseError>> {
     match words.first().copied() {
-        None => Ok(Session::List),
-        Some("delete" | "rm") => Ok(Session::Delete {
-            id: id(need(words, 1, "-session delete <id>")?)?,
-        }),
+        None | Some("list") => Ok(Session::List),
+        Some("delete" | "rm" | "remove") => {
+            let raw = need_with_extra(
+                words,
+                1,
+                "<id>",
+                "rune -session remove <id>",
+                ("Find an id", "rune -session"),
+                nc,
+            )?;
+            Ok(Session::Delete {
+                id: id(
+                    raw,
+                    "rune -session remove <id>",
+                    Some(("Find an id", "rune -session")),
+                    nc,
+                )?,
+            })
+        }
         Some("rename") => {
-            let id = id(need(words, 1, "-session rename <id> <title>")?)?;
+            let raw = need_with_extra(
+                words,
+                1,
+                "<id>",
+                "rune -session rename <id> <title>",
+                ("Find an id", "rune -session"),
+                nc,
+            )?;
+            let sid = id(
+                raw,
+                "rune -session rename <id> <title>",
+                Some(("Find an id", "rune -session")),
+                nc,
+            )?;
             let title = words[2..].join(" ");
             if title.trim().is_empty() {
-                return Err("-session rename <id> <title>".into());
+                return Err(Box::new(ParseError::simple(
+                    "missing",
+                    "<title>",
+                    Some("rune -session rename <id> <title>"),
+                    Some("rune -session -h"),
+                    nc,
+                )));
             }
-            Ok(Session::Rename { id, title })
+            Ok(Session::Rename { id: sid, title })
         }
-        Some("list") => Err("unknown: -session list (use `rune -session` to view sessions)".into()),
-        Some(other) => Err(format!("unknown: -session {other}")),
+        Some(other) => Err(unknown_sub(
+            "-session",
+            other,
+            SESSION_SUBS,
+            "rune -session -h",
+            nc,
+        )),
     }
 }
 
-fn provider(words: &[&str], argv: &[String]) -> Result<Provider, String> {
+fn provider(
+    words: &[&str],
+    argv: &[String],
+    yes: bool,
+    nc: bool,
+) -> Result<Provider, Box<ParseError>> {
     match words.first().copied() {
         None | Some("list") => Ok(Provider::List),
         Some("add") => {
-            let name = need(words, 1, "-provider add <name> -key <key>")?.to_string();
+            let name = need(
+                words,
+                1,
+                "<name>",
+                "rune -provider add <name> -key <key> [-preset <p>] [-base <url>] [-model <m>]",
+                Some("rune -provider -h"),
+                nc,
+            )?
+            .to_string();
             Ok(Provider::Add {
                 preset: opt(argv, "-preset"),
                 base_url: opt(argv, "-base").or_else(|| opt(argv, "-base-url")),
@@ -402,62 +726,249 @@ fn provider(words: &[&str], argv: &[String]) -> Result<Provider, String> {
                 name,
             })
         }
-        Some("remove" | "rm") => Ok(Provider::Remove {
-            name: need(words, 1, "-provider remove <name>")?.to_string(),
+        Some("remove" | "rm" | "delete") => Ok(Provider::Remove {
+            name: need(
+                words,
+                1,
+                "<name>",
+                "rune -provider remove <name>",
+                Some("rune -provider -h"),
+                nc,
+            )?
+            .to_string(),
         }),
-        Some("timeout") => Ok(Provider::Timeout {
-            name: need(words, 1, "-provider timeout <name> <seconds|default>")?.to_string(),
-            seconds: match need(words, 2, "-provider timeout <name> <seconds|default>")? {
+        Some("timeout") => {
+            let name = need(
+                words,
+                1,
+                "<name>",
+                "rune -provider timeout <name> <seconds|default>",
+                Some("rune -provider -h"),
+                nc,
+            )?
+            .to_string();
+            let raw = need(
+                words,
+                2,
+                "<seconds|default>",
+                "rune -provider timeout <name> <seconds|default>",
+                Some("rune -provider -h"),
+                nc,
+            )?;
+            let seconds = match raw {
                 "default" | "none" => None,
-                n => Some(
-                    n.parse()
-                        .map_err(|_| "the timeout is a whole number of seconds".to_string())?,
-                ),
-            },
-        }),
+                n => Some(n.parse().map_err(|_| {
+                    Box::new(ParseError::simple(
+                        "not a whole number of seconds",
+                        raw,
+                        Some("rune -provider timeout <name> <seconds|default>"),
+                        Some("rune -provider -h"),
+                        nc,
+                    ))
+                })?),
+            };
+            Ok(Provider::Timeout { name, seconds })
+        }
         Some("dryrun") => Ok(Provider::DryRun {
-            name: need(words, 1, "-provider dryrun <name> [model]")?.to_string(),
+            name: need(
+                words,
+                1,
+                "<name>",
+                "rune -provider dryrun <name> [model]",
+                Some("rune -provider -h"),
+                nc,
+            )?
+            .to_string(),
             model: words.get(2).map(|s| s.to_string()),
         }),
         Some("keys") => Ok(Provider::Keys {
-            name: need(words, 1, "-provider keys <name>")?.to_string(),
+            name: need(
+                words,
+                1,
+                "<name>",
+                "rune -provider key list <name>",
+                Some("rune -provider -h"),
+                nc,
+            )?
+            .to_string(),
         }),
         Some("new-store") => Ok(Provider::NewStore {
-            confirmed: words.get(1).is_some_and(|w| *w == "--yes"),
+            confirmed: yes || words.get(1).is_some_and(|w| *w == "--yes"),
         }),
-        Some("dropkey") => Ok(Provider::DropKey {
-            name: need(words, 1, "-provider dropkey <name> <position>")?.to_string(),
-            position: need(words, 2, "-provider dropkey <name> <position>")?
-                .parse()
-                .map_err(|_| "the position is the number `-provider keys` printed".to_string())?,
-        }),
-        Some("key") => Ok(Provider::Key {
-            name: need(words, 1, "-provider key <name> <key>")?.to_string(),
-            key: need(words, 2, "-provider key <name> <key>")?.to_string(),
-        }),
+        Some("dropkey") => {
+            let name = need(
+                words,
+                1,
+                "<name>",
+                "rune -provider key rm <name> <n>",
+                Some("rune -provider -h"),
+                nc,
+            )?
+            .to_string();
+            let pos = need(
+                words,
+                2,
+                "<n>",
+                "rune -provider key rm <name> <n>",
+                Some("rune -provider -h"),
+                nc,
+            )?;
+            Ok(Provider::DropKey {
+                name,
+                position: pos.parse().map_err(|_| {
+                    Box::new(ParseError::simple(
+                        "not a key position",
+                        pos,
+                        Some("rune -provider key rm <name> <n>"),
+                        Some("rune -provider key list <name>"),
+                        nc,
+                    ))
+                })?,
+            })
+        }
+        Some("key") => match words.get(1).copied() {
+            Some("add") => Ok(Provider::Key {
+                name: need(
+                    words,
+                    2,
+                    "<name>",
+                    "rune -provider key add <name> <key>",
+                    Some("rune -provider -h"),
+                    nc,
+                )?
+                .to_string(),
+                key: need(
+                    words,
+                    3,
+                    "<key>",
+                    "rune -provider key add <name> <key>",
+                    Some("rune -provider -h"),
+                    nc,
+                )?
+                .to_string(),
+            }),
+            Some("list") => Ok(Provider::Keys {
+                name: need(
+                    words,
+                    2,
+                    "<name>",
+                    "rune -provider key list <name>",
+                    Some("rune -provider -h"),
+                    nc,
+                )?
+                .to_string(),
+            }),
+            Some("rm" | "remove" | "delete") => {
+                let name = need(
+                    words,
+                    2,
+                    "<name>",
+                    "rune -provider key rm <name> <n>",
+                    Some("rune -provider -h"),
+                    nc,
+                )?
+                .to_string();
+                let pos = need(
+                    words,
+                    3,
+                    "<n>",
+                    "rune -provider key rm <name> <n>",
+                    Some("rune -provider -h"),
+                    nc,
+                )?;
+                Ok(Provider::DropKey {
+                    name,
+                    position: pos.parse().map_err(|_| {
+                        Box::new(ParseError::simple(
+                            "not a key position",
+                            pos,
+                            Some("rune -provider key rm <name> <n>"),
+                            Some("rune -provider key list <name>"),
+                            nc,
+                        ))
+                    })?,
+                })
+            }
+            _ => Ok(Provider::Key {
+                name: need(
+                    words,
+                    1,
+                    "<name>",
+                    "rune -provider key add <name> <key>",
+                    Some("rune -provider -h"),
+                    nc,
+                )?
+                .to_string(),
+                key: need(
+                    words,
+                    2,
+                    "<key>",
+                    "rune -provider key add <name> <key>",
+                    Some("rune -provider -h"),
+                    nc,
+                )?
+                .to_string(),
+            }),
+        },
         Some("default") => Ok(Provider::Default {
-            name: need(words, 1, "-provider default <name>")?.to_string(),
+            name: need(
+                words,
+                1,
+                "<name>",
+                "rune -provider default <name>",
+                Some("rune -provider -h"),
+                nc,
+            )?
+            .to_string(),
         }),
         Some("test") => Ok(Provider::Test {
-            name: need(words, 1, "-provider test <name>")?.to_string(),
+            name: need(
+                words,
+                1,
+                "<name>",
+                "rune -provider test <name> [-model <m>]",
+                Some("rune -provider -h"),
+                nc,
+            )?
+            .to_string(),
             model: opt(argv, "-model"),
         }),
         Some("models") => Ok(Provider::Models {
-            name: need(words, 1, "-provider models <name>")?.to_string(),
+            name: need(
+                words,
+                1,
+                "<name>",
+                "rune -provider models <name>",
+                Some("rune -provider -h"),
+                nc,
+            )?
+            .to_string(),
         }),
-        Some(other) => Err(format!("unknown: -provider {other}")),
+        Some(other) => Err(unknown_sub(
+            "-provider",
+            other,
+            PROVIDER_SUBS,
+            "rune -provider -h",
+            nc,
+        )),
     }
 }
 
-fn storage(words: &[&str]) -> Result<Storage, String> {
+fn storage(words: &[&str], dry_run: bool, yes: bool, nc: bool) -> Result<Storage, Box<ParseError>> {
     match words.first().copied() {
         None | Some("list") => Ok(Storage::List),
-        Some("prune") => Ok(Storage::Prune),
-        Some(other) => Err(format!("unknown: -storage {other}")),
+        Some("prune") => Ok(Storage::Prune { dry_run, yes }),
+        Some(other) => Err(unknown_sub(
+            "-storage",
+            other,
+            STORAGE_SUBS,
+            "rune -storage -h",
+            nc,
+        )),
     }
 }
 
-fn sandbox(words: &[&str]) -> Result<SandboxCmd, String> {
+fn sandbox(words: &[&str], nc: bool) -> Result<SandboxCmd, Box<ParseError>> {
     match words {
         [] | ["list"] => Ok(SandboxCmd::List),
         ["reset"] => Ok(SandboxCmd::Reset),
@@ -465,26 +976,50 @@ fn sandbox(words: &[&str]) -> Result<SandboxCmd, String> {
         ["account-setup", path] if !path.is_empty() => Ok(SandboxCmd::AccountSetup {
             path: PathBuf::from(path),
         }),
-        ["account-setup"] => Err("-sandbox account-setup <path>".into()),
-        _ => Err(format!("unknown: -sandbox {}", words.join(" "))),
+        ["account-setup"] => Err(Box::new(ParseError::simple(
+            "missing",
+            "<path>",
+            Some("rune -sandbox account-setup <path>"),
+            Some("rune -sandbox -h"),
+            nc,
+        ))),
+        _ => Err(unknown_sub(
+            "-sandbox",
+            &words.join(" "),
+            SANDBOX_SUBS,
+            "rune -sandbox -h",
+            nc,
+        )),
     }
 }
 
-fn model(words: &[&str]) -> Result<Model, String> {
+fn model(words: &[&str], nc: bool) -> Result<Model, Box<ParseError>> {
     match words.first().copied() {
-        None | Some("list") => Ok(Model::List),
-        Some("set") => Ok(Model::Set {
-            id: need(words, 1, "-model set <id>")?.to_string(),
+        None => Ok(Model::List { filter: None }),
+        Some("list") => Ok(Model::List {
+            filter: (words.len() > 1).then(|| words[1..].join(" ")),
         }),
-        Some(other) => Err(format!("unknown: -model {other}")),
+        Some("set") => Ok(Model::Set {
+            id: need(
+                words,
+                1,
+                "<id>",
+                "rune -model set <id>",
+                Some("rune -model -h"),
+                nc,
+            )?
+            .to_string(),
+        }),
+        Some(other) => Err(unknown_sub(
+            "-model",
+            other,
+            MODEL_SUBS,
+            "rune -model -h",
+            nc,
+        )),
     }
 }
 
-/// A flag with a value, taken from the raw argv so it can appear anywhere.
-///
-/// `-key` is read here rather than from the command words because a key is a
-/// value, not a word: `-provider add mimo -key sk-…` reads naturally, and
-/// positional parsing would make the key's place in the line load-bearing.
 fn opt(argv: &[String], flag: &str) -> Option<String> {
     argv.iter()
         .position(|a| a == flag)
@@ -492,17 +1027,65 @@ fn opt(argv: &[String], flag: &str) -> Option<String> {
         .cloned()
 }
 
-fn need<'a>(words: &'a [&'a str], at: usize, usage: &str) -> Result<&'a str, String> {
+fn need<'a>(
+    words: &'a [&'a str],
+    at: usize,
+    what: &str,
+    usage: &str,
+    more: Option<&str>,
+    nc: bool,
+) -> Result<&'a str, Box<ParseError>> {
     words
         .get(at)
         .copied()
         .filter(|w| !w.is_empty())
-        .ok_or_else(|| usage.to_string())
+        .ok_or_else(|| Box::new(ParseError::simple("missing", what, Some(usage), more, nc)))
 }
 
-fn id(text: &str) -> Result<i64, String> {
-    text.parse()
-        .map_err(|_| format!("`{text}` is not a number"))
+fn need_with_extra<'a>(
+    words: &'a [&'a str],
+    at: usize,
+    what: &str,
+    usage: &str,
+    extra: (&'static str, &'static str),
+    nc: bool,
+) -> Result<&'a str, Box<ParseError>> {
+    words
+        .get(at)
+        .copied()
+        .filter(|w| !w.is_empty())
+        .ok_or_else(|| {
+            Box::new(ParseError {
+                title: "missing".into(),
+                subject: what.into(),
+                did_you_mean: Vec::new(),
+                valid: None,
+                usage: Some(usage.into()),
+                extra: Some((extra.0, extra.1.into())),
+                more: None,
+                no_color: nc,
+            })
+        })
+}
+
+fn id(
+    text: &str,
+    usage: &str,
+    extra: Option<(&'static str, &'static str)>,
+    nc: bool,
+) -> Result<i64, Box<ParseError>> {
+    text.parse().map_err(|_| {
+        Box::new(ParseError {
+            title: "not a session id".into(),
+            subject: format!("{text} (expected a number)"),
+            did_you_mean: Vec::new(),
+            valid: None,
+            usage: Some(usage.into()),
+            extra: extra.map(|(k, v)| (k, v.into())),
+            more: None,
+            no_color: nc,
+        })
+    })
 }
 
 #[cfg(test)]
@@ -540,6 +1123,118 @@ mod tests {
     }
 
     #[test]
+    fn layered_help_topics_and_all_parse_cleanly() {
+        assert_eq!(parse_of("-h").cmd, Cmd::Help { topic: None });
+        assert_eq!(parse_of("-help").cmd, Cmd::Help { topic: None });
+        assert_eq!(parse_of("--help").cmd, Cmd::Help { topic: None });
+        assert_eq!(
+            parse_of("-h all").cmd,
+            Cmd::Help {
+                topic: Some("all".into())
+            }
+        );
+        assert_eq!(
+            parse_of("-provider -h").cmd,
+            Cmd::Help {
+                topic: Some("provider".into())
+            }
+        );
+        assert_eq!(
+            parse_of("-skills --help").cmd,
+            Cmd::Help {
+                topic: Some("skills".into())
+            }
+        );
+        assert_eq!(
+            parse_of("-providers -h").cmd,
+            Cmd::Help {
+                topic: Some("provider".into())
+            }
+        );
+    }
+
+    #[test]
+    fn new_aliases_and_flags_parse_alongside_old_spellings() {
+        assert_eq!(parse_of("-session list").cmd, Cmd::Session(Session::List));
+        assert_eq!(
+            parse_of("-session remove 12").cmd,
+            Cmd::Session(Session::Delete { id: 12 })
+        );
+        assert_eq!(
+            parse_of("-session rm 12").cmd,
+            Cmd::Session(Session::Delete { id: 12 })
+        );
+        assert_eq!(
+            parse_of("-session delete 12").cmd,
+            Cmd::Session(Session::Delete { id: 12 })
+        );
+        assert_eq!(
+            parse_of("-provider key add mimo sk-123").cmd,
+            Cmd::Provider(Provider::Key {
+                name: "mimo".into(),
+                key: "sk-123".into()
+            })
+        );
+        assert_eq!(
+            parse_of("-provider key list mimo").cmd,
+            Cmd::Provider(Provider::Keys {
+                name: "mimo".into()
+            })
+        );
+        assert_eq!(
+            parse_of("-provider key rm mimo 2").cmd,
+            Cmd::Provider(Provider::DropKey {
+                name: "mimo".into(),
+                position: 2
+            })
+        );
+        assert_eq!(
+            parse_of("-provider key mimo sk-123").cmd,
+            Cmd::Provider(Provider::Key {
+                name: "mimo".into(),
+                key: "sk-123".into()
+            })
+        );
+        assert_eq!(
+            parse_of("-provider delete mimo").cmd,
+            Cmd::Provider(Provider::Remove {
+                name: "mimo".into()
+            })
+        );
+        assert_eq!(
+            parse_of("-storage prune --dry-run").cmd,
+            Cmd::Storage(Storage::Prune {
+                dry_run: true,
+                yes: false
+            })
+        );
+        assert_eq!(
+            parse_of("-storage prune --yes").cmd,
+            Cmd::Storage(Storage::Prune {
+                dry_run: false,
+                yes: true
+            })
+        );
+        assert_eq!(parse_of("-doctor -v").cmd, Cmd::Doctor { verbose: true });
+        assert_eq!(
+            parse_of("-version --check-update").cmd,
+            Cmd::Version { check_update: true }
+        );
+        assert_eq!(
+            parse_of("-tools inspect_file").cmd,
+            Cmd::Tools {
+                name: Some("inspect_file".into())
+            }
+        );
+        assert_eq!(
+            parse_of("-model list flash").cmd,
+            Cmd::Model(Model::List {
+                filter: Some("flash".into())
+            })
+        );
+    }
+
+    #[test]
     fn the_key_may_appear_anywhere_on_the_line() {
         let before = parse_of("-provider add mimo -key sk-abc -model mimo-v2.5-pro");
         let expected = Provider::Add {
@@ -562,19 +1257,20 @@ mod tests {
     }
 
     #[test]
-    fn session_list_is_rejected_as_duplicate() {
-        let argv: Vec<String> = vec!["-session".into(), "list".into()];
-        let err = parse(&argv).unwrap_err();
-        assert!(err.contains("unknown: -session list"));
-    }
-
-    #[test]
     fn storage_lists_by_default_and_prunes_on_request() {
         assert_eq!(parse_of("-storage").cmd, Cmd::Storage(Storage::List));
         assert_eq!(parse_of("-storage list").cmd, Cmd::Storage(Storage::List));
-        assert_eq!(parse_of("-storage prune").cmd, Cmd::Storage(Storage::Prune));
+        assert_eq!(
+            parse_of("-storage prune").cmd,
+            Cmd::Storage(Storage::Prune {
+                dry_run: false,
+                yes: false
+            })
+        );
         let argv: Vec<String> = vec!["-storage".into(), "wipe".into()];
-        assert!(parse(&argv).unwrap_err().contains("unknown: -storage wipe"));
+        let err = parse(&argv).unwrap_err();
+        assert_eq!(err.title, "unknown sub-command");
+        assert!(err.plain().contains("-storage wipe"));
     }
 
     #[test]
@@ -594,14 +1290,13 @@ mod tests {
         );
         for wrong in [vec!["-sandbox", "wipe"], vec!["-sandbox", "reset", "now"]] {
             let argv: Vec<String> = wrong.iter().map(|w| w.to_string()).collect();
-            assert!(parse(&argv).unwrap_err().contains("unknown: -sandbox"));
+            assert!(parse(&argv).unwrap_err().plain().contains("-sandbox"));
         }
     }
 
     #[test]
     fn plural_and_singular_names_both_work() {
         assert_eq!(parse_of("-providers").cmd, Cmd::Provider(Provider::List));
-        // Setting a credential store aside takes the person's explicit yes.
         assert_eq!(
             parse_of("-provider new-store").cmd,
             Cmd::Provider(Provider::NewStore { confirmed: false })
@@ -623,21 +1318,25 @@ mod tests {
             })
         );
         let argv: Vec<String> = vec!["-set".into(), "temperature".into()];
-        assert!(parse(&argv).unwrap_err().contains("key=value"));
+        assert!(parse(&argv).unwrap_err().plain().contains("key=value"));
     }
 
     #[test]
     fn a_missing_argument_answers_with_the_usage_for_that_command() {
         let argv: Vec<String> = vec!["-session".into(), "delete".into()];
-        assert!(parse(&argv).unwrap_err().contains("-session delete <id>"));
+        let err = parse(&argv).unwrap_err().plain();
+        assert!(err.contains("missing") && err.contains("rune -session remove <id>"));
     }
 
     #[test]
-    fn an_unknown_command_shows_the_whole_usage() {
-        let argv: Vec<String> = vec!["-teleport".into()];
+    fn an_unknown_command_is_compact_and_points_to_help() {
+        let argv: Vec<String> = vec!["-tols".into()];
         let e = parse(&argv).unwrap_err();
-        assert!(e.contains("unknown command"));
-        assert!(e.contains("USAGE"));
+        let plain = e.plain();
+        assert!(plain.contains("unknown command"));
+        assert!(plain.contains("-tools"));
+        assert!(plain.contains("rune -h"));
+        assert!(!plain.contains("USAGE\n"));
     }
 
     #[test]
@@ -654,7 +1353,7 @@ mod tests {
     #[test]
     fn ids_that_are_not_numbers_are_refused_by_name() {
         let argv: Vec<String> = vec!["-resume".into(), "latest".into()];
-        assert!(parse(&argv).unwrap_err().contains("latest"));
+        assert!(parse(&argv).unwrap_err().plain().contains("latest"));
     }
 
     #[test]
@@ -677,8 +1376,8 @@ mod tests {
     #[test]
     fn resume_requires_session_id() {
         let argv: Vec<String> = vec!["-resume".into()];
-        let err = parse(&argv).unwrap_err();
-        assert!(err.contains("-resume <session_id>"));
+        let err = parse(&argv).unwrap_err().plain();
+        assert!(err.contains("rune -resume <id>"));
 
         let ok = parse_of("-resume 67");
         assert_eq!(

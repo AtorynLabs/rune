@@ -200,24 +200,43 @@ fn untracked(ctx: &ToolCtx<'_>, task_id: &str) -> Error {
     ))
 }
 
+/// What a stop that found its task already ended says. Once the wake for
+/// that end is settled, the wake already carries the status and the log's
+/// path, so this only says so; until it is settled, this carries both
+/// itself — the log must stay reachable however long delivery waits.
+fn already_ended_notice(
+    task_id: &str,
+    info: Option<&crate::session::background::BackgroundTaskInfo>,
+) -> String {
+    if info.is_some_and(|info| info.surfaced) {
+        return format!("{task_id} had already ended; its notification carries the report.");
+    }
+    let (state, log) = match info {
+        Some(info) => (
+            state_of(info),
+            super::notice::quote(&info.out_file.display().to_string()),
+        ),
+        None => ("not tracked".to_string(), "unknown".to_string()),
+    };
+    format!(
+        "{task_id} had already ended ({state}); its output is at {log} — read it with inspect_file."
+    )
+}
+
 fn stop(ctx: &mut ToolCtx<'_>, task_id: &str) -> Result<Outcome> {
     let model = ctx.reader == super::Reader::Model;
     if !ctx.background.stop(task_id, model) {
-        // It had ended already — by itself, or before this call took it. The
-        // wake that carries its report either went or will; this only says so.
+        // It had ended already — by itself, or before this call took it.
+        // Once its wake is settled, that wake already carries the status and
+        // the log's path, so this result only says so. Until the wake is
+        // settled (held while nobody watches the session, or not yet made),
+        // this result carries both itself: the log must stay reachable
+        // however long delivery waits.
         let info = ctx.background.get(task_id);
-        let (state, log) = match &info {
-            Some(info) => (
-                state_of(info),
-                super::notice::quote(&info.out_file.display().to_string()),
-            ),
-            None => ("not tracked".to_string(), "unknown".to_string()),
-        };
+        let body = already_ended_notice(task_id, info.as_ref());
         return Ok(Outcome::new(
             format!("{task_id} had already ended"),
-            super::notice::inline(&format!(
-                "{task_id} had already ended ({state}); its output is at {log} — read it with inspect_file."
-            )),
+            super::notice::inline(&body),
         )
         .with_detail(json!({
             "process_id": task_id,
@@ -414,5 +433,73 @@ mod tests {
         ));
         assert_eq!(t.risk(&json!({"do": "type", "text": "y"})), Risk::Normal);
         assert_eq!(t.risk(&json!({"do": "stop"})), Risk::Normal);
+    }
+
+    /// An ended task whose wake is settled carries its status and the log's
+    /// path in that wake: the stop's notice says only that, never either
+    /// again — repeating them here taught the model to read the log twice.
+    #[test]
+    fn an_already_ended_notice_with_a_settled_wake_says_only_that() {
+        let info = ended_task("bg_done", true, 3);
+        let said = already_ended_notice("bg_done", Some(&info));
+        assert_eq!(
+            said,
+            "bg_done had already ended; its notification carries the report."
+        );
+        assert!(!said.contains("Failed (exit code 3)"), "{said}");
+        assert!(!said.contains("tools_result"), "{said}");
+    }
+
+    /// Until the wake is settled — held while nobody watches the session, or
+    /// not yet made — the stop's notice still carries the status and where
+    /// the log is: the log must stay reachable however long delivery waits.
+    #[test]
+    fn an_already_ended_notice_before_settlement_still_names_status_and_log() {
+        let info = ended_task("bg_held", false, 3);
+        let said = already_ended_notice("bg_held", Some(&info));
+        assert!(
+            said.contains("had already ended (Failed (exit code 3))"),
+            "{said}"
+        );
+        assert!(said.contains("bg_held.txt"), "{said}");
+        assert!(said.contains("read it with inspect_file"), "{said}");
+        assert!(!said.contains("carries the report"), "{said}");
+        // No record at all is the same long form, with unknowns said as such.
+        let untracked = already_ended_notice("bg_gone", None);
+        assert!(
+            untracked.contains("had already ended (not tracked)"),
+            "{untracked}"
+        );
+        assert!(untracked.contains("unknown"), "{untracked}");
+    }
+
+    /// A finished task as the registry holds one: ended by itself, its wake
+    /// settled or not, with the log every background task writes.
+    fn ended_task(
+        id: &str,
+        surfaced: bool,
+        exit_code: i32,
+    ) -> crate::session::background::BackgroundTaskInfo {
+        crate::session::background::BackgroundTaskInfo {
+            task_id: id.into(),
+            pid: 4242,
+            command: "true".into(),
+            out_file: std::path::PathBuf::from("/tmp/tools_result/terminal_use")
+                .join(format!("{id}.txt")),
+            started_at: 0,
+            status: crate::session::background::BackgroundTaskStatus::Completed {
+                exit_code,
+                finished_at: 1,
+            },
+            surfaced,
+            answered: false,
+            capture_note: None,
+            tail: String::new(),
+            screen: None,
+            reported: None,
+            log_position: None,
+            waiting: None,
+            tree: None,
+        }
     }
 }
