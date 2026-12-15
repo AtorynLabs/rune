@@ -441,6 +441,74 @@ fn a_command_that_hangs_moves_to_the_background_at_the_timeout() {
     assert!(ok && stopped.contains("Stopped "), "{stopped}");
 }
 
+/// A command that moved to the background at the timeout reports how long it
+/// ran in total — its foreground span included — not only the part it spent
+/// as a background task.
+#[test]
+fn a_task_moved_at_the_timeout_reports_its_total_run_time() {
+    let mut p = probe("timeout-duration");
+    p.engine.handle(Command::SettingsSet {
+        id: 0,
+        session: p.session,
+        key: "terminal.command_timeout".into(),
+        value: "2s".into(),
+    });
+    let start_wall = std::time::Instant::now();
+    let (_, moved) = invoke(
+        &mut p,
+        1,
+        "terminal_use",
+        json!({ "action": "sleep then finish", "command": script("sleep 4", "Start-Sleep 4") }),
+    );
+    assert!(
+        moved.starts_with("<tool_notice>Moved to the background as bg_"),
+        "the command must have moved at the timeout: {moved}"
+    );
+    let id = task_id_in(&moved);
+
+    // The wake is the report: read events until this task's completion line.
+    let mut wake = String::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        let e = p
+            .events
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        let text = match &e {
+            Event::PermissionRequest { req, .. } => {
+                p.engine.handle(Command::PermissionReply {
+                    id: 2,
+                    req: req.clone(),
+                    decision: Decision::AllowOnce,
+                });
+                continue;
+            }
+            Event::TurnStart {
+                text: Some(t),
+                notification: true,
+                ..
+            } => t.clone(),
+            _ => continue,
+        };
+        if text.contains(&format!("<system_notification>{id}:")) {
+            wake = text;
+            break;
+        }
+    }
+    assert!(!wake.is_empty(), "the task's wake never arrived");
+    assert!(wake.contains("Completed"), "{wake}");
+    // The command slept 4s in all (2s foreground + 2s background): a wake that
+    // counted only the background span would say "finished in 2s".
+    assert!(
+        wake.contains("finished in 4s"),
+        "the wake must report the total run time: {wake}"
+    );
+    assert!(
+        start_wall.elapsed() >= std::time::Duration::from_secs(4),
+        "the command really ran about four seconds"
+    );
+}
+
 /// Stopping a command stops everything it started: a command that moved to
 /// the background and is then stopped takes its own children with it.
 #[test]

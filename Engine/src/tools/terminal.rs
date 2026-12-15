@@ -461,6 +461,10 @@ fn execute(
     )?;
     drop(slave);
     let pid = child.id();
+    // The process's own start, said by its wake when it ends: a task moved
+    // here at the timeout has already lived its foreground span, and that
+    // span is part of how long it ran.
+    let started_at = crate::store::now_ms();
 
     if let Some((task_id, out_file, file)) = log {
         // Watched by pid from here on, never through this handle: a task
@@ -470,6 +474,7 @@ fn execute(
             ctx,
             command,
             pid,
+            started_at,
             &pty,
             (task_id, out_file, file),
             &mut crate::terminal_screen::Screen::log(rows, cols),
@@ -528,7 +533,17 @@ fn execute(
             }
             let text = screen.text();
             match open_log(ctx).and_then(|log| {
-                to_background(ctx, command, pid, &pty, log, &mut screen, waiting, &tree)
+                to_background(
+                    ctx,
+                    command,
+                    pid,
+                    started_at,
+                    &pty,
+                    log,
+                    &mut screen,
+                    waiting,
+                    &tree,
+                )
             }) {
                 Ok(task) => {
                     // Watched by pid from here on, like any background task.
@@ -681,6 +696,7 @@ fn to_background(
     ctx: &mut ToolCtx<'_>,
     command: &str,
     pid: i32,
+    started_at: i64,
     pty: &Arc<platform::Pty>,
     (task_id, out_file, mut file): (String, std::path::PathBuf, std::fs::File),
     screen: &mut crate::terminal_screen::Screen,
@@ -726,7 +742,7 @@ fn to_background(
         pid,
         command: command.to_string(),
         out_file: out_file.clone(),
-        started_at: crate::store::now_ms(),
+        started_at,
         status: BackgroundTaskStatus::Running,
         surfaced: false,
         answered: false,
