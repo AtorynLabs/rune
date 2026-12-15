@@ -497,11 +497,14 @@ fn a_task_moved_at_the_timeout_reports_its_total_run_time() {
     }
     assert!(!wake.is_empty(), "the task's wake never arrived");
     assert!(wake.contains("Completed"), "{wake}");
-    // The command slept 4s in all (2s foreground + 2s background): a wake that
-    // counted only the background span would say "finished in 2s".
+    // The command slept 4s in all (2s foreground + 2s background) plus a
+    // little spawn overhead (a second more on Windows): a wake that counted
+    // only the background span would say "finished in 2s" or less, so any
+    // total of 4s or more proves the foreground span was counted.
+    let total_ok = (4..=9).any(|secs| wake.contains(&format!("finished in {secs}s")));
     assert!(
-        wake.contains("finished in 4s"),
-        "the wake must report the total run time: {wake}"
+        total_ok,
+        "the wake must report the total run time (4s of sleep plus overhead): {wake}"
     );
     assert!(
         start_wall.elapsed() >= std::time::Duration::from_secs(4),
