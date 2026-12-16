@@ -9323,10 +9323,13 @@ fn wake_carries_the_report(name: &str, hold: std::time::Duration) {
     let tellings = messages
         .iter()
         .filter(|m| {
-            m["content"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("job-output-line")
+            // The command line now appears in status/status_update rows; only
+            // actual output tellings count here, not status rows naming it.
+            m["context"]["kind"].as_str() != Some("status")
+                && m["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("job-output-line")
         })
         .count();
     assert_eq!(
