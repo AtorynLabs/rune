@@ -587,6 +587,257 @@ pub fn sub_agent_notification_parts(text: &str) -> Option<(String, String)> {
     Some((clean_header, body))
 }
 
+/// A sub-agent wake as the main timeline draws it: the worker that nudged the
+/// session, a short natural phrase taken from that worker's own report or
+/// request, and the full report kept for the click-to-open detail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubAgentWake {
+    pub worker: String,
+    pub phrase: String,
+    pub detail_header: String,
+    pub detail_body: String,
+}
+
+/// Split a sub-agent notification into its wake face.
+///
+/// The wording is never a fixed library: it is the first real thing the worker
+/// said or asked for (`Summary`, approval `Preview`/`Reason`, the actual error,
+/// or the step checkpoint it reached). Only presentation noise is removed so
+/// live and replay produce the same readable result.
+pub fn sub_agent_wake_parts(text: &str) -> Option<SubAgentWake> {
+    let (detail_header, detail_body) = sub_agent_notification_parts(text)?;
+    let trimmed = text.trim();
+    let inside = trimmed
+        .strip_prefix("<system_notification>")
+        .unwrap_or(trimmed);
+    let inner = inside
+        .split_once("</system_notification>")
+        .map_or(inside, |(before, _)| before)
+        .trim();
+    let after = inner.strip_prefix("Sub-agent ")?;
+    let worker = after
+        .split_once(" (")
+        .map(|(name, _)| name)
+        .or_else(|| after.split_whitespace().next())
+        .unwrap_or("sub-agent")
+        .trim();
+    let worker = if worker.is_empty() {
+        "sub-agent".to_string()
+    } else {
+        worker.to_string()
+    };
+
+    let phrase = approval_wake_phrase(inner, &detail_body)
+        .or_else(|| step_warning_wake_phrase(inner))
+        .or_else(|| ended_wake_phrase(inner))
+        .or_else(|| summary_wake_phrase(&detail_body))
+        .or_else(|| fallback_wake_phrase(&detail_header, &worker))
+        .unwrap_or_else(|| clean_wake_inline(&detail_header));
+
+    Some(SubAgentWake {
+        worker,
+        phrase,
+        detail_header,
+        detail_body,
+    })
+}
+
+fn approval_wake_phrase(inner: &str, body: &str) -> Option<String> {
+    if !inner.contains("requires your approval") && !body.contains("Preview:") {
+        return None;
+    }
+    for label in ["Preview:", "Reason:", "Tool:"] {
+        for line in body.lines() {
+            if let Some(rest) = line.trim().strip_prefix(label) {
+                let value = clean_wake_inline(rest);
+                if !value.is_empty() {
+                    return Some(value);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn step_warning_wake_phrase(inner: &str) -> Option<String> {
+    let at = inner.find("step_warning")?;
+    let rest = &inner[at + "step_warning".len()..];
+    let digits: String = rest
+        .trim_start_matches([' ', '('])
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        Some("reached its step checkpoint".into())
+    } else {
+        Some(format!("reached the {digits}-step checkpoint"))
+    }
+}
+
+fn ended_wake_phrase(inner: &str) -> Option<String> {
+    if let Some(at) = inner.find("ended with `") {
+        let rest = &inner[at + "ended with `".len()..];
+        let reason = rest.split('`').next().unwrap_or("").trim();
+        if !reason.is_empty() {
+            return Some(format!("ended with {}", clean_wake_inline(reason)));
+        }
+    }
+    if let Some(at) = inner.find("finished (") {
+        let rest = &inner[at + "finished (".len()..];
+        let status = rest.split(')').next().unwrap_or("").trim();
+        if !status.is_empty() && !status.eq_ignore_ascii_case("done") {
+            if status.eq_ignore_ascii_case("stopped") {
+                return Some("stopped before finishing".into());
+            }
+            return Some(format!("ended: {}", clean_wake_inline(status)));
+        }
+    }
+    None
+}
+
+fn summary_wake_phrase(body: &str) -> Option<String> {
+    for raw in body.lines() {
+        let mut line = strip_markdown_lead(raw.trim());
+        if line.is_empty() || line.starts_with("```") || line == "---" {
+            continue;
+        }
+        line = strip_ack_prefix(line);
+        if line.is_empty() {
+            continue;
+        }
+        let sentence = first_wake_sentence(line);
+        let sentence = clean_wake_inline(sentence);
+        if sentence.is_empty() || is_ack_only(&sentence) {
+            continue;
+        }
+        if sentence.trim_end().ends_with(':') && sentence.split_whitespace().count() <= 8 {
+            continue;
+        }
+        return Some(sentence);
+    }
+    None
+}
+
+fn fallback_wake_phrase(header: &str, worker: &str) -> Option<String> {
+    let rest = header.strip_prefix("Sub-agent ").unwrap_or(header);
+    let rest = rest.strip_prefix(worker).unwrap_or(rest).trim_start();
+    let rest = if let Some(after) = rest.strip_prefix('(') {
+        after
+            .split_once(')')
+            .map_or("", |(_, tail)| tail.trim_start())
+    } else {
+        rest
+    };
+    let rest = rest
+        .split_once(". Use ")
+        .map_or(rest, |(head, _)| head)
+        .trim_end_matches('.');
+    let clean = clean_wake_inline(rest);
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn strip_markdown_lead(line: &str) -> &str {
+    let mut s = line.trim();
+    while let Some(rest) = s.strip_prefix('#') {
+        s = rest.trim_start();
+    }
+    for prefix in ["> ", "- ", "* ", "+ "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim_start();
+            break;
+        }
+    }
+    // A short numbered list marker ("1. ", "12) ") is presentation, not content.
+    let digits = s.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits > 0 {
+        let rest = &s[digits..];
+        if let Some(tail) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
+            s = tail.trim_start();
+        }
+    }
+    s
+}
+
+fn strip_ack_prefix(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        let Some(end) = s.find(['.', '!', '?']) else {
+            return s;
+        };
+        let first = &s[..=end];
+        if is_ack_only(first) {
+            s = &s[end + 1..];
+        } else {
+            return s;
+        }
+    }
+}
+
+fn first_wake_sentence(line: &str) -> &str {
+    let mut at = 0usize;
+    while at < line.len() {
+        let ch = line[at..].chars().next().expect("nonempty suffix");
+        let next = at + ch.len_utf8();
+        if matches!(ch, '.' | '!' | '?') {
+            let after = line[next..].chars().next();
+            if after.is_none() || after.is_some_and(char::is_whitespace) {
+                let mut end = next;
+                while let Some(c) = line[end..].chars().next() {
+                    if matches!(c, '"' | '\'' | ')' | ']') {
+                        end += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                return line[..end].trim();
+            }
+        }
+        at = next;
+    }
+    line.trim()
+}
+
+fn is_ack_only(s: &str) -> bool {
+    let key: String = s
+        .trim()
+        .trim_matches(['.', '!', '?', ':', ' '])
+        .to_lowercase();
+    matches!(
+        key.as_str(),
+        "done"
+            | "complete"
+            | "completed"
+            | "finished"
+            | "all done"
+            | "ok"
+            | "okay"
+            | "success"
+            | "selesai"
+            | "beres"
+    )
+}
+
+fn clean_wake_inline(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut pending_space = false;
+    for ch in s.chars() {
+        match ch {
+            '`' => {}
+            '*' if s.contains("**") => {}
+            '_' if s.contains("__") => {}
+            c if c.is_whitespace() => pending_space = true,
+            c => {
+                if pending_space && !out.is_empty() {
+                    out.push(' ');
+                }
+                pending_space = false;
+                out.push(c);
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
 impl Block {
     #[cfg(test)]
     pub fn user(text: impl Into<String>) -> Block {

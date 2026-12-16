@@ -129,7 +129,7 @@ pub fn render(app: &App, width: usize) -> Sink {
             Hit::LinkOpen,
         );
         out.push(format!(
-            "  {MUTED}Enter opens this URL using your system browser.{RESET}"
+            "  {MUTED}Alt+O opens this URL using your system browser; plain typing stays in the composer.{RESET}"
         ));
     } else {
         out.push(format!("  {MUTED}Path or unsupported link: copy only. Rune does not open or execute files.{RESET}"));
@@ -141,7 +141,7 @@ pub fn render(app: &App, width: usize) -> Sink {
         Hit::LinkCopy,
     );
     out.push(format!(
-        "  {MUTED}C copy · Esc close · drag to select{RESET}"
+        "  {MUTED}Alt+K copy · Esc close · drag to select{RESET}"
     ));
     out
 }

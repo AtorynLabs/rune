@@ -426,14 +426,26 @@ fn undo_and_context_are_readable_and_navigation_follows_split_reflow() {
         context.contains("│"),
         "source text has a visible boundary: {context}"
     );
+    // PageDown now belongs to the composer history; the panel scrolls by wheel.
+    // An empty history leaves the screen unchanged, so force a repaint frame to
+    // inspect that the panel stayed at the top.
     window.send(b"\x1b[6~");
-    let scrolled = window.until("context PageDown", |text| {
+    window.send(b"\x0c");
+    let still_top = window.until("context stays at top on PageDown", |text| {
+        text.contains("what the model holds besides")
+    });
+    assert!(still_top.contains("SYSTEM PROMPT"), "{still_top}");
+    for _ in 0..12 {
+        window.send(b"\x1b[<65;30;10M");
+    }
+    let scrolled = window.until("context wheel scroll", |text| {
         !text.contains("what the model holds besides")
     });
     assert!(!scrolled.contains("ask, or / for commands") || scrolled.contains("[Full]"));
     window.send(b"\x0f");
     window.until("context split toggle", |text| {
-        text.contains("pgup/pgdn")
+        text.contains("wheel scroll")
+            || text.contains("inspection_and_discovery")
             || text.contains("<instruction>")
             || text.contains("You are Rune")
             || text.contains("working_method")

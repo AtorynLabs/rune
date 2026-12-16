@@ -200,9 +200,9 @@ def main():
         window.type("/help")
         window.send(b"\r")
         live.until(lambda: window.shows("KEYS"), "help open", window)
-        # The reader binds PageDown, not End: walk the document to its bottom.
-        for _ in range(40):
-            window.send(b"\x1b[6~")
+        # The reader scrolls by wheel; PageDown belongs to composer history.
+        for _ in range(80):
+            live.wheel(window, False, 10, 30)
             time.sleep(0.01)
         window.drain()
         time.sleep(0.3)

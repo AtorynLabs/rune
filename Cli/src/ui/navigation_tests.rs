@@ -109,15 +109,19 @@ fn settings_and_all_overlays_own_navigation_with_and_without_pending_forms() {
             draw::compose_for_test(&mut a, 30, 120);
             a.panel_view.scroll_by(true, usize::MAX);
             draw::compose_for_test(&mut a, 30, 120);
-            a.on_key(Key::Down, &mut d);
             let first = a.panel_view.scroll;
+            a.on_key(Key::Down, &mut d);
+            assert_eq!(
+                a.panel_view.scroll, first,
+                "{panel:?} form={form}: Down must belong to the composer, not the panel"
+            );
             a.on_key(wheel(false, 5, 10, false), &mut d);
             assert!(a.panel_view.scroll < first, "{panel:?} form={form}");
             assert_eq!(a.scroll, 0);
             if form > 0 {
                 assert!(
-                    super::panels::key(&mut a, &Key::Enter, &mut d),
-                    "reader Enter must not reach waiting form"
+                    !super::panels::key(&mut a, &Key::Enter, &mut d),
+                    "reader Enter belongs to the live form/composer"
                 );
             }
         }

@@ -3120,15 +3120,6 @@ impl App {
         }
     }
 
-    fn is_sub_agent_notification(text: &str) -> bool {
-        let inner = text
-            .trim()
-            .strip_prefix("<system_notification>")
-            .unwrap_or(text.trim())
-            .trim_start();
-        inner.starts_with("Sub-agent ")
-    }
-
     fn compaction_divider_text(id: &str, through_turn: i64) -> String {
         if id.trim().is_empty() {
             format!("history summarised through turn {through_turn}")
@@ -3273,7 +3264,6 @@ impl App {
         let mut turn_started_at = 0i64;
         let mut turn_unfinished_work = false;
         let mut turn_had_error = false;
-        let mut carry_from_hidden_notif = false;
         // A steer continues the run its prompt opened: the metrics of that run
         // are carried across the steer's turn boundary and pushed only when
         // the run really ends (Poin 14).
@@ -3287,7 +3277,7 @@ impl App {
             let turn = m["turn"].as_i64().unwrap_or(0);
             if current_turn != Some(turn) {
                 current_turn = Some(turn);
-                if !carry_from_hidden_notif && !carry_from_unfinished_run {
+                if !carry_from_unfinished_run {
                     turn_start_block = self.blocks.len();
                     turn_started_at = m["created_at"].as_i64().unwrap_or(0);
                     turn_unfinished_work = false;
@@ -3297,7 +3287,6 @@ impl App {
                     acc_tok_out = 0;
                     acc_usage_at = 0;
                 }
-                carry_from_hidden_notif = false;
                 carry_from_unfinished_run = false;
             }
             if let Some(source) = m["work"]["source"].as_i64() {
@@ -3360,10 +3349,9 @@ impl App {
                 // context, a status update, a changed AGENTS.md or memory
                 // index, a memory notice, a restore — is not drawn (owner,
                 // 2026-10-09): it is still sent, and `/context` and `/logs`
-                // show it. A background task's notification is drawn: it is
-                // why the model speaks unasked. Sub-agent internal wakes stay
-                // hidden from the main chat transcript (shown via sub-agent
-                // tool steps and `/sub-agent`).
+                // show it. A background task's or sub-agent's notification is
+                // drawn: it is why the model speaks unasked; sub-agent wakes
+                // draw as borderless timeline rows.
                 "context" => {
                     let name = m["context"]["name"].as_str().unwrap_or("");
                     let kind = m["context"]["kind"].as_str().unwrap_or("");
@@ -3418,16 +3406,14 @@ impl App {
                             // replayed `turn_start` or `notification` event
                             // consumes this entry instead of drawing it twice.
                             self.notified.push(text.clone());
-                            if !Self::is_sub_agent_notification(&text) {
-                                self.blocks.push(Block::Notification {
-                                    text,
-                                    time: m["created_at"]
-                                        .as_i64()
-                                        .map(term::epoch_hm)
-                                        .filter(|t| !t.is_empty()),
-                                    open: false,
-                                });
-                            }
+                            self.blocks.push(Block::Notification {
+                                text,
+                                time: m["created_at"]
+                                    .as_i64()
+                                    .map(term::epoch_hm)
+                                    .filter(|t| !t.is_empty()),
+                                open: false,
+                            });
                         }
                         "skill" => self.blocks.push(Block::Notice {
                             text: format!("Skill {name} activated for this conversation."),
@@ -3578,15 +3564,6 @@ impl App {
                     acc_tok_in = acc_tok_in.saturating_add(ti);
                     acc_tok_out = acc_tok_out.saturating_add(to);
                     acc_usage_at = acc_usage_at.max(ua);
-                }
-                let next_is_hidden_sub_agent = next_msg.is_some_and(|next| {
-                    next["role"].as_str() == Some("context")
-                        && next["context"]["kind"].as_str() == Some("notification")
-                        && Self::is_sub_agent_notification(next["content"].as_str().unwrap_or(""))
-                });
-                if next_is_hidden_sub_agent {
-                    carry_from_hidden_notif = true;
-                    continue;
                 }
                 // The run is still going: the next row is a steer stored
                 // under the same work source, so this turn boundary is not
@@ -4294,13 +4271,11 @@ impl App {
         // identical box. The drain that follows still consumes it, so the
         // record never outlives the run (`Event::Done` clears it).
         self.notified.push(text.clone());
-        if !Self::is_sub_agent_notification(&text) {
-            self.push_block(Block::Notification {
-                text,
-                time: Some(time).filter(|t| !t.is_empty()),
-                open: false,
-            });
-        }
+        self.push_block(Block::Notification {
+            text,
+            time: Some(time).filter(|t| !t.is_empty()),
+            open: false,
+        });
     }
 
     /// The composer's messages waiting for the running turn, drawn on every
@@ -4791,6 +4766,13 @@ impl App {
         self.scroll_anchor = None;
     }
 
+    /// Back to the draft panel's live edge: the caret's visual row, with
+    /// cursor follow resumed. Never touches the hidden transcript scroll.
+    pub fn jump_to_draft_caret(&mut self) {
+        self.glide = None;
+        self.panel_view.jump_to_focus();
+    }
+
     /// Move through transcript history and invalidate the content anchor so the
     /// next frame treats this as an intentional user move. Zero means follow.
     pub fn scroll_by(&mut self, up: bool, rows: usize) {
@@ -5057,17 +5039,15 @@ impl App {
                         term::now_hm()
                     };
                     self.notified.push(text.clone());
-                    if !Self::is_sub_agent_notification(&text) {
-                        let block_idx = self.blocks.len();
-                        self.blocks.push(Block::Notification {
-                            text: text.clone(),
-                            time: Some(time).filter(|t| !t.is_empty()),
-                            open: false,
-                        });
-                        self.queued_notifications
-                            .push(QueuedNotification { text, block_idx });
-                        self.transcript_dirty = true;
-                    }
+                    let block_idx = self.blocks.len();
+                    self.blocks.push(Block::Notification {
+                        text: text.clone(),
+                        time: Some(time).filter(|t| !t.is_empty()),
+                        open: false,
+                    });
+                    self.queued_notifications
+                        .push(QueuedNotification { text, block_idx });
+                    self.transcript_dirty = true;
                 }
             }
             // What Rune told the model behind the conversation draws nothing:
@@ -7890,25 +7870,166 @@ mod wheel_tests {
     }
 
     #[test]
-    fn sub_agent_notifications_stay_hidden_while_background_shell_notifications_render() {
+    fn sub_agent_wakes_and_background_notifications_both_render_in_their_own_forms() {
         let mut app = App::for_test();
         let session = app.session.unwrap();
         app.on_event(Event::Notification {
             session,
-            text: "<system_notification>\nSub-agent auditor (p:m, id sa_1) requires your approval via sub_agent_approval (request_id: sap_sa_1_1)\n</system_notification>".into(),
+            text: "<system_notification>\nSub-agent auditor (p:m, id sa_1) requires your approval via sub_agent_approval (request_id: sap_sa_1_1):\nTool: search_text\nPreview: search for \"missing anchor\"\nReason: outside scope\n</system_notification>".into(),
             at: 1000,
         });
-        assert!(
-            app.blocks.is_empty(),
-            "sub-agent approval notification must not clutter main chat"
-        );
+        assert_eq!(app.blocks.len(), 1);
+        assert!(matches!(app.blocks[0], Block::Notification { .. }));
+        let wake = super::blocks::sub_agent_wake_parts(match &app.blocks[0] {
+            Block::Notification { text, .. } => text,
+            _ => unreachable!(),
+        })
+        .expect("sub-agent wake is always parseable");
+        assert_eq!(wake.worker, "auditor");
+        assert_eq!(wake.phrase, "search for \"missing anchor\"");
         app.on_event(Event::Notification {
             session,
             text: "<system_notification>\nBackground task bg_1 (PID 10) exited with code 0.\n</system_notification>".into(),
             at: 2000,
         });
-        assert_eq!(app.blocks.len(), 1);
-        assert!(matches!(app.blocks[0], Block::Notification { .. }));
+        assert_eq!(app.blocks.len(), 2);
+        assert!(matches!(app.blocks[1], Block::Notification { .. }));
+    }
+
+    #[test]
+    fn sub_agent_wake_turns_replay_with_wake_rows_and_their_own_metrics() {
+        let mut app = App::for_test();
+        let history = vec![
+            serde_json::json!({"id":1,"turn":1,"role":"user","content":"hi","created_at":1000,"media":[]}),
+            serde_json::json!({"id":2,"turn":1,"role":"assistant","content":"final biasa","created_at":1500}),
+            serde_json::json!({"id":3,"turn":2,"role":"context","created_at":2000,"context":{"kind":"notification"},"content":"<system_notification>\nSub-agent web-a (m, id sa_1) requires your approval via sub_agent_approval (request_id: sap_1):\nTool: search_text\nPreview: search for \"anchor\"\nReason: outside scope\n</system_notification>"}),
+            serde_json::json!({"id":4,"turn":2,"role":"assistant","content":"izinkan","created_at":2500}),
+            serde_json::json!({"id":5,"turn":3,"role":"context","created_at":3000,"context":{"kind":"notification"},"content":"<system_notification>\nSub-agent web-b (m, id sa_2) finished (done) in 2 step(s). Log: /tmp/x.log\nSummary:\nAll files updated and verified.\n</system_notification>"}),
+            serde_json::json!({"id":6,"turn":3,"role":"assistant","content":"selesai","created_at":3500}),
+        ];
+        let usage = vec![
+            serde_json::json!({"turn":1,"tok_in":10,"tok_out":5,"completed_at":1500}),
+            serde_json::json!({"turn":2,"tok_in":20,"tok_out":6,"completed_at":2500}),
+            serde_json::json!({"turn":3,"tok_in":30,"tok_out":7,"completed_at":3500}),
+        ];
+        app.load_history(&history, &[], &serde_json::json!([]), &usage);
+        assert_eq!(
+            app.blocks
+                .iter()
+                .filter(|b| matches!(b, Block::Notification { .. }))
+                .count(),
+            2,
+            "both sub-agent wakes are kept in replay"
+        );
+        assert_eq!(
+            app.blocks
+                .iter()
+                .filter(|b| matches!(b, Block::TurnMetrics { .. }))
+                .count(),
+            3,
+            "each wake turn keeps its own metrics row"
+        );
+        let lines: Vec<String> = crate::ui::draw::transcript_into(None, &app, 96, true, true)
+            .sink
+            .lines
+            .iter()
+            .map(|line| crate::ui::ansi::plain(line))
+            .collect();
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("● web-a  search for \"anchor\""),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("● web-b  All files updated and verified."),
+            "{joined}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("  ✾ Worked for 1s")),
+            "normal turn metrics stay at the left margin: {joined}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("  │   ✾ Worked for 1s"))
+                .count(),
+            2,
+            "both wake turns indent their metrics inside the spine: {joined}"
+        );
+    }
+
+    #[test]
+    fn live_sub_agent_wake_draws_once_with_spine_and_indented_metrics() {
+        let mut app = App::for_test();
+        let session = app.session.unwrap();
+        let wake = "<system_notification>\nSub-agent web-a (m, id sa_1) requires your approval via sub_agent_approval (request_id: sap_1):\nTool: search_text\nPreview: search for \"anchor\"\nReason: outside scope\n</system_notification>";
+        app.on_event(Event::Notification {
+            session,
+            text: wake.into(),
+            at: 1000,
+        });
+        app.on_event(Event::TurnStart {
+            session,
+            turn: 2,
+            text: Some(wake.into()),
+            notification: true,
+            media: Vec::new(),
+            at: 1000,
+        });
+        app.on_event(Event::Text {
+            session,
+            delta: "Saya izinkan.".into(),
+        });
+        app.on_event(Event::Usage {
+            cost: None,
+            details: Default::default(),
+            session,
+            input: 20,
+            output: 6,
+            cached: 0,
+        });
+        app.on_event(Event::Done {
+            session,
+            turn: 2,
+            stop: runeengine::proto::StopReason::End,
+        });
+        let notifications = app
+            .blocks
+            .iter()
+            .filter(|b| matches!(b, Block::Notification { .. }))
+            .count();
+        assert_eq!(notifications, 1, "wake is drawn once (no duplicate box)");
+        assert!(
+            app.blocks
+                .iter()
+                .any(|b| matches!(b, Block::TurnMetrics { .. })),
+            "Done pushes the wake turn metrics"
+        );
+        let lines: Vec<String> = crate::ui::draw::transcript_into(None, &app, 96, true, true)
+            .sink
+            .lines
+            .iter()
+            .map(|line| crate::ui::ansi::plain(line))
+            .collect();
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("● web-a  search for \"anchor\""),
+            "{joined}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("  │   Saya izinkan.")),
+            "wake response body uses the timeline spine: {joined}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("  │   ✾ Worked for ")),
+            "wake metrics indent inside the timeline: {joined}"
+        );
     }
 
     #[test]

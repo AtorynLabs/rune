@@ -201,7 +201,8 @@ def run():
             if panel == "/logs":
                 w.send(HOME)
             else:
-                w.send(b"\x1b[5~" * 150)
+                for _ in range(120):
+                    live.wheel(w, True, 8, 15)
             paint(w)
         for alt in [False, True]:
             rewind()
@@ -320,21 +321,28 @@ def run():
         command(w, panel)
         released.set()
         live.until(lambda: w.shows("Write your own"), "form arrives behind " + panel, w)
-        w.send(DOWN + UP + b"\x1b[6~\x1b[5~")
-        paint(w)
-        if panel == "/logs":
-            assert selected_log(w), w.screen.text()
-        w.send(b"\r")
-        paint(w)
-        alpha = next(r for r in w.screen.text().splitlines() if "Alpha" in r)
-        assert "●" not in alpha, (panel, "overlay Enter selected an answer", w.screen.text())
-        w.send(b"\x1b")
-        live.until(lambda: w.shows("Write your own"), "closing reader keeps the pending question", w)
+        if panel == "/context":
+            # Context is a plain reader: Esc closes the overlay without
+            # answering the waiting form underneath.
+            w.send(b"\x1b")
+            live.until(lambda: w.shows("Write your own") and not w.shows("what the model holds besides"),
+                       "closing context keeps the pending question", w)
+        else:
+            w.send(DOWN + UP + b"\x1b[6~\x1b[5~")
+            paint(w)
+            if panel == "/logs":
+                assert selected_log(w), w.screen.text()
+            w.send(b"\r")
+            paint(w)
+            alpha = next(r for r in w.screen.text().splitlines() if "Alpha" in r)
+            assert "●" not in alpha, (panel, "overlay Enter selected an answer", w.screen.text())
+            w.send(b"\x1b")
+            live.until(lambda: w.shows("Write your own"), "closing reader keeps the pending question", w)
         click(w, "Alpha")
         click(w, "Submit answers")
         live.until(lambda: w.shows(expected), "foreground answer completed", w)
         live.settled(w)
-        ok(panel + " keeps navigation and Enter when Ask User arrives behind it")
+        ok(panel + " keeps its keyboard contract when Ask User arrives behind it")
     (live.ROOT / "final-screen.txt").write_text(w.screen.text())
     print(f"PASS ALL {COUNT} navigation checks", flush=True)
     provider.server.shutdown()

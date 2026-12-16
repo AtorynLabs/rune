@@ -1029,7 +1029,7 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
         // above the input box, and the panel's own row beside it.
         let left_pad = hint
             .as_ref()
-            .map(|(label, first)| ansi::overlay("", *first as usize - 1, label))
+            .map(|(label, first, _)| ansi::overlay("", *first as usize - 1, label))
             .unwrap_or_default();
         if split {
             let r_tamed = right
@@ -1071,8 +1071,7 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
             }));
         }
     }
-    if let Some((label, first)) = hint {
-        let width = ansi::width(JUMP_HINT) as u16;
+    if let Some((label, first, width)) = hint {
         if top_pad && in_flow_palette && chat_rows < content_rows {
             // Place the jump hint cleanly in the 1-row gap above the in-flow
             // slash palette so it neither covers chat rows nor collides with
@@ -1162,33 +1161,42 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
 /// What the hint over the composer says while the conversation is scrolled
 /// away from its newest row (owner's wording).
 pub const JUMP_HINT: &str = "Press Ctrl+↓ Jump to latest";
+pub const DRAFT_JUMP_HINT: &str = "Press Ctrl+↓ Jump to cursor";
 
-/// The hint as it is laid over the row — its words with one blank on each
-/// side — and the zero-based column its words start at, for a left column
-/// `text_w` wide; `None` while it has nothing to say or something else owns
-/// that part of the screen.
-///
-/// Shown as soon as the newest row is off screen, not after some distance: a
-/// reader one row up has already lost the line being written. Not shown over
-/// an overlay (it is not the conversation), under a card or a form being
-/// answered, or with the slash palette open — the palette floats over the
-/// same rows.
-fn jump_hint(app: &App, text_w: usize) -> Option<(String, u16)> {
-    let covered = app.panel != Panel::None
-        || app.pending.is_some()
-        || app.questions.is_some()
-        || app.mcp_input.is_some();
-    if app.scroll == 0 || covered {
+fn jump_hint(app: &App, text_w: usize) -> Option<(String, u16, u16)> {
+    let covered = app.pending.is_some() || app.questions.is_some() || app.mcp_input.is_some();
+    if covered {
         return None;
     }
-    let width = ansi::width(JUMP_HINT);
+    let (plain, label) = if app.panel == Panel::Drafts {
+        if app.panel_view.focus_visible() {
+            return None;
+        }
+        (
+            DRAFT_JUMP_HINT,
+            format!(
+                "{RESET} {MUTED}Press {ACCENT}{BOLD}Ctrl+↓{RESET}{MUTED} Jump to cursor{RESET} "
+            ),
+        )
+    } else if app.panel == Panel::None {
+        if app.scroll == 0 {
+            return None;
+        }
+        (
+            JUMP_HINT,
+            format!(
+                "{RESET} {MUTED}Press {ACCENT}{BOLD}Ctrl+↓{RESET}{MUTED} Jump to latest{RESET} "
+            ),
+        )
+    } else {
+        return None;
+    };
+    let width = ansi::width(plain);
     if width + 2 > text_w {
         return None;
     }
     let first = (text_w - width) / 2;
-    let label =
-        format!("{RESET} {MUTED}Press {ACCENT}{BOLD}Ctrl+↓{RESET}{MUTED} Jump to latest{RESET} ");
-    Some((label, first as u16))
+    Some((label, first as u16, width as u16))
 }
 
 pub(crate) fn format_loading_frame(
@@ -1527,10 +1535,6 @@ fn rule_user(time: Option<&str>, width: usize) -> String {
 /// rows without competing with the box's own title.
 fn task_output_heading(width: usize) -> String {
     section_heading_in_box("Task_Output", width)
-}
-
-fn sub_agent_report_heading(width: usize) -> String {
-    section_heading_in_box("Sub_Agent_Report", width)
 }
 
 fn section_heading_in_box(label: &str, width: usize) -> String {
@@ -2462,48 +2466,37 @@ enum Group {
     },
 }
 
-/// Collect each turn's activity into one continuous timeline. A text response
-/// joins it only when thinking or a tool follows in the same turn. The last
-/// response stays outside as the readable final answer.
-fn group(blocks: &[Block]) -> Vec<Group> {
-    // Where the next `you` rule is, for every position, in one backward pass.
-    //
-    // The scan this replaces asked "where does this turn end?" by walking
-    // forward from each answer, and a session with n answers and no rule
-    // between them answered it n²/2 times — every frame, over the whole
-    // transcript, to learn something that never changes between two
-    // neighbours. That is the per-frame floor under a long session, and it is
-    // most of why streaming a turn in a big session still cost milliseconds.
-    let mut next_rule = vec![blocks.len(); blocks.len() + 1];
-    for i in (0..blocks.len()).rev() {
-        let is_boundary = matches!(
-            &blocks[i],
-            Block::User { .. }
-                | Block::TurnMetrics { .. }
-                | Block::Notification { .. }
-                | Block::Divider { .. }
-                | Block::Notice { .. }
-        );
-        next_rule[i] = if is_boundary { i } else { next_rule[i + 1] };
+fn is_wake_notification(block: &Block) -> bool {
+    matches!(block, Block::Notification { text, .. } if super::blocks::sub_agent_notification_parts(text).is_some())
+}
+
+fn flush_run(run: &mut Vec<usize>, out: &mut Vec<Group>) {
+    if !run.is_empty() {
+        out.push(Group::Steps {
+            indices: std::mem::take(run),
+        });
     }
-    let mut out: Vec<Group> = Vec::new();
+}
+
+fn group_normal_range(blocks: &[Block], start: usize, end: usize, out: &mut Vec<Group>) {
+    let slice = &blocks[start..end];
+    let mut next_boundary = vec![slice.len(); slice.len() + 1];
+    for rel in (0..slice.len()).rev() {
+        let is_boundary = matches!(slice[rel], Block::Notification { .. });
+        next_boundary[rel] = if is_boundary {
+            rel
+        } else {
+            next_boundary[rel + 1]
+        };
+    }
     let mut run: Vec<usize> = Vec::new();
-    let flush = |run: &mut Vec<usize>, out: &mut Vec<Group>| {
-        if !run.is_empty() {
-            out.push(Group::Steps {
-                indices: std::mem::take(run),
-            });
-        }
-    };
-    for (i, block) in blocks.iter().enumerate() {
+    for (rel, block) in slice.iter().enumerate() {
+        let i = start + rel;
         match block {
-            // A manual shell shares the spine with the steps around it
-            // (owner, 2026-12-10): it is one more thing that happened, in
-            // the order it happened, not a lane of its own.
             Block::Tool(_) | Block::Thinking { .. } => run.push(i),
             Block::Text { text, .. } => {
-                let turn_end = next_rule[i + 1];
-                let followed_by_activity = blocks[i + 1..turn_end]
+                let turn_end = next_boundary[rel + 1];
+                let followed_by_activity = slice[rel + 1..turn_end]
                     .iter()
                     .any(|next| matches!(next, Block::Tool(_) | Block::Thinking { .. }));
                 if followed_by_activity {
@@ -2511,21 +2504,88 @@ fn group(blocks: &[Block]) -> Vec<Group> {
                         run.push(i);
                     }
                 } else {
-                    flush(&mut run, &mut out);
+                    flush_run(&mut run, out);
                     out.push(Group::One(i));
                 }
             }
-            Block::User { .. }
-            | Block::Notice { .. }
-            | Block::Notification { .. }
-            | Block::Divider { .. }
-            | Block::TurnMetrics { .. } => {
-                flush(&mut run, &mut out);
+            Block::Notification { .. } => {
+                flush_run(&mut run, out);
                 out.push(Group::One(i));
+            }
+            _ => {}
+        }
+    }
+    flush_run(&mut run, out);
+}
+
+/// Collect each turn's activity into one continuous timeline. A normal user
+/// turn keeps its final response outside as the readable answer; a turn woken
+/// by a sub-agent keeps every response, tool, wake row and its indented metrics
+/// in one uninterrupted timeline.
+fn group(blocks: &[Block]) -> Vec<Group> {
+    let mut out: Vec<Group> = Vec::new();
+    let mut i = 0usize;
+    while i < blocks.len() {
+        if matches!(
+            blocks[i],
+            Block::User { .. }
+                | Block::Notice { .. }
+                | Block::Divider { .. }
+                | Block::TurnMetrics { .. }
+        ) {
+            out.push(Group::One(i));
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut end = i;
+        let mut wake_turn = false;
+        while end < blocks.len()
+            && !matches!(
+                blocks[end],
+                Block::User { .. }
+                    | Block::Notice { .. }
+                    | Block::Divider { .. }
+                    | Block::TurnMetrics { .. }
+            )
+        {
+            wake_turn |= is_wake_notification(&blocks[end]);
+            end += 1;
+        }
+        let metrics = if end < blocks.len() && matches!(blocks[end], Block::TurnMetrics { .. }) {
+            Some(end)
+        } else {
+            None
+        };
+        if wake_turn {
+            let mut run: Vec<usize> = Vec::new();
+            for (k, block) in blocks.iter().enumerate().take(end).skip(start) {
+                match block {
+                    Block::Notification { text, .. }
+                        if super::blocks::sub_agent_notification_parts(text).is_none() =>
+                    {
+                        flush_run(&mut run, &mut out);
+                        out.push(Group::One(k));
+                    }
+                    Block::Text { text, .. } if text.trim().is_empty() => {}
+                    _ => run.push(k),
+                }
+            }
+            if let Some(m) = metrics {
+                run.push(m);
+            }
+            flush_run(&mut run, &mut out);
+            i = if metrics.is_some() { end + 1 } else { end };
+        } else {
+            group_normal_range(blocks, start, end, &mut out);
+            if let Some(m) = metrics {
+                out.push(Group::One(m));
+                i = end + 1;
+            } else {
+                i = end;
             }
         }
     }
-    flush(&mut run, &mut out);
     out
 }
 
@@ -2571,91 +2631,57 @@ fn draw_block(block: &Block, at: usize, inner: usize, running_shells: usize, sin
             sink.chrome(box_bottom(inner), Hit::None);
         }
         Block::Notification { text, time, open } => {
+            if super::blocks::sub_agent_notification_parts(text).is_some() {
+                sink.blank();
+                draw_wake_notification(at, text, *open, true, inner.saturating_sub(2), sink);
+                return;
+            }
             sink.blank();
             let text_wrap = inner.saturating_sub(4).max(8);
             let hit = Hit::Block(at);
             sink.chrome(rule_system_notification(time.as_deref(), inner), hit);
-            if let Some((header, body)) = super::blocks::sub_agent_notification_parts(text) {
-                let header_rows = ansi::wrap(&header, text_wrap);
-                let header_limit = if body.is_empty() {
-                    super::viewport::preview_rows(*open)
-                } else {
-                    header_rows.len().min(4)
-                };
-                for row in header_rows.iter().take(header_limit) {
-                    sink.boxed("", &format!("{TEXT}{row}{RESET}"), text_wrap, hit);
-                }
-                let mut omitted = header_rows.len().saturating_sub(header_limit);
-                if !body.is_empty() {
-                    let md = markdown::render_response(&body, text_wrap);
-                    let rows: Vec<String> = md
-                        .lines
-                        .into_iter()
-                        .map(|r| ansi::truncate(&r, text_wrap))
-                        .collect();
-                    let shown = rows.len().min(super::viewport::preview_rows(*open));
-                    if !rows.is_empty() {
-                        sink.boxed("", "", text_wrap, hit);
-                        sink.chrome(boxed(&sub_agent_report_heading(text_wrap), text_wrap), hit);
-                        for row in &rows[..shown] {
-                            sink.boxed("", row, text_wrap, hit);
+            // Rune's own line with its tag shown, then the output the task
+            // left under its own heading (owner, 2026-11-08). The tag stays on
+            // screen so a person can see which words are Rune's; the output's
+            // `<process_output>` envelope becomes a heading instead, because a
+            // second tag inside the same box read as noise. Rune's line is
+            // folded at the same hard limit a message has — how long it happens
+            // to be never buys it rows (owner, 2026-11-03).
+            let (line, body) = super::blocks::notification_parts(text);
+            let line_rows = ansi::wrap(&line, text_wrap);
+            let line_limit = super::viewport::preview_rows(*open);
+            let shown_line = line_rows.len().min(line_limit);
+            for row in &line_rows[..shown_line] {
+                sink.boxed("", &format!("{TEXT}{row}{RESET}"), text_wrap, hit);
+            }
+            let mut omitted = line_rows.len().saturating_sub(shown_line);
+            let rows: Vec<String> = body
+                .lines()
+                .flat_map(|row| ansi::wrap(&ansi::tame(row), text_wrap))
+                .collect();
+            let shown = rows.len().min(super::viewport::preview_rows(*open));
+            if !rows.is_empty() {
+                sink.boxed("", "", text_wrap, hit);
+                sink.chrome(boxed(&task_output_heading(text_wrap), text_wrap), hit);
+                for row in &rows[..shown] {
+                    let styled = match classify_output_row(row) {
+                        OutputRow::Divider => {
+                            format!("{}{row}{RESET}", output_prefix(OutputRow::Divider))
                         }
-                    }
-                    omitted += rows.len().saturating_sub(shown);
+                        _ => format!("{TEXT}{row}{RESET}"),
+                    };
+                    sink.boxed("", &styled, text_wrap, hit);
                 }
-                if omitted > 0 {
-                    sink.chrome(
-                        boxed(
-                            &format!("{RULE}{}{RESET}", super::viewport::cut_lines(omitted)),
-                            text_wrap,
-                        ),
-                        hit,
-                    );
-                }
-            } else {
-                // Rune's own line with its tag shown, then the output the task
-                // left under its own heading (owner, 2026-11-08). The tag stays on
-                // screen so a person can see which words are Rune's; the output's
-                // `<process_output>` envelope becomes a heading instead, because a
-                // second tag inside the same box read as noise. Rune's line is
-                // folded at the same hard limit a message has — how long it happens
-                // to be never buys it rows (owner, 2026-11-03).
-                let (line, body) = super::blocks::notification_parts(text);
-                let line_rows = ansi::wrap(&line, text_wrap);
-                let line_limit = super::viewport::preview_rows(*open);
-                let shown_line = line_rows.len().min(line_limit);
-                for row in &line_rows[..shown_line] {
-                    sink.boxed("", &format!("{TEXT}{row}{RESET}"), text_wrap, hit);
-                }
-                let mut omitted = line_rows.len().saturating_sub(shown_line);
-                let rows: Vec<String> = body
-                    .lines()
-                    .flat_map(|row| ansi::wrap(&ansi::tame(row), text_wrap))
-                    .collect();
-                let shown = rows.len().min(super::viewport::preview_rows(*open));
-                if !rows.is_empty() {
-                    sink.boxed("", "", text_wrap, hit);
-                    sink.chrome(boxed(&task_output_heading(text_wrap), text_wrap), hit);
-                    for row in &rows[..shown] {
-                        let styled = match classify_output_row(row) {
-                            OutputRow::Divider => {
-                                format!("{}{row}{RESET}", output_prefix(OutputRow::Divider))
-                            }
-                            _ => format!("{TEXT}{row}{RESET}"),
-                        };
-                        sink.boxed("", &styled, text_wrap, hit);
-                    }
-                }
-                omitted += rows.len().saturating_sub(shown);
-                if omitted > 0 {
-                    sink.chrome(
-                        boxed(
-                            &format!("{RULE}{}{RESET}", super::viewport::cut_lines(omitted)),
-                            text_wrap,
-                        ),
-                        hit,
-                    );
-                }
+            }
+            omitted += rows.len().saturating_sub(shown);
+            if omitted > 0 {
+                sink.chrome(
+                    boxed(
+                        &format!("{RULE}{}{RESET}", super::viewport::cut_lines(omitted)),
+                        text_wrap,
+                    ),
+                    hit,
+                );
             }
             sink.chrome(box_bottom(inner), hit);
         }
@@ -2906,6 +2932,96 @@ fn draw_steps(app: &App, indices: &[usize], inner: usize, sink: &mut Sink) {
     draw_steps_with(app, indices, inner, sink, None);
 }
 
+fn fit_wake_phrase(phrase: &str, max_width: usize) -> String {
+    let phrase = phrase.trim();
+    if max_width == 0 {
+        return String::new();
+    }
+    if ansi::width(phrase) <= max_width {
+        return phrase.to_string();
+    }
+    if max_width == 1 {
+        return "…".into();
+    }
+    let budget = max_width - 1;
+    let front = take_cols_front(phrase, budget);
+    let mut cut = front.len();
+    if let Some(space) = front.rfind(|c: char| c.is_whitespace()) {
+        if space >= front.len() / 2 {
+            cut = space;
+        }
+    }
+    let mut out = phrase[..cut]
+        .trim_end_matches([' ', ',', ';', ':', '-', '—'])
+        .to_string();
+    if out.is_empty() {
+        out = take_cols_front(phrase, budget);
+    }
+    out.push('…');
+    out
+}
+
+fn draw_wake_notification(
+    at: usize,
+    text: &str,
+    open: bool,
+    is_last: bool,
+    inner: usize,
+    sink: &mut Sink,
+) {
+    let Some(view) = super::blocks::sub_agent_wake_parts(text) else {
+        return;
+    };
+    let hit = Hit::Block(at);
+    let bullet = format!("{MUTED}●{RESET}");
+    let name_width = ansi::width(&view.worker);
+    let prefix_width = 2 + 1 + 1 + name_width + 2;
+    let phrase_width = inner.saturating_sub(prefix_width).max(12);
+    let phrase = fit_wake_phrase(&view.phrase, phrase_width);
+    sink.push_at(
+        format!(
+            "  {bullet} {ACCENT}{}{RESET}  {TEXT}{phrase}{RESET}",
+            view.worker
+        ),
+        hit,
+    );
+    if !open {
+        return;
+    }
+    let prefix = spine(is_last);
+    let body_width = inner.saturating_sub(ansi::width(&prefix)).max(10);
+    let sep = if is_last {
+        "      ".to_string()
+    } else {
+        format!("  {RULE}│{RESET}")
+    };
+    sink.chrome(sep, hit);
+    for line in ansi::wrap(&view.detail_header, body_width) {
+        sink.content(&prefix, &format!("{TEXT}{line}{RESET}"), "", hit);
+    }
+    if !view.detail_body.trim().is_empty() {
+        sink.push_ranges(prefix.clone(), hit, Vec::new());
+        let rendered = markdown::render_response(&view.detail_body, body_width);
+        let offset = ansi::width(&prefix);
+        let mut pairs: Vec<(String, Vec<Span>)> = rendered
+            .lines
+            .into_iter()
+            .zip(rendered.copy)
+            .skip_while(|(line, _)| line.trim().is_empty())
+            .collect();
+        while pairs.last().is_some_and(|(line, _)| line.trim().is_empty()) {
+            pairs.pop();
+        }
+        for (line, mut spans) in pairs {
+            for span in &mut spans {
+                span.columns.start += offset;
+                span.columns.end += offset;
+            }
+            sink.push_ranges(format!("{prefix}{line}"), hit, spans);
+        }
+    }
+}
+
 fn draw_steps_with(
     app: &App,
     indices: &[usize],
@@ -2970,6 +3086,42 @@ fn draw_one_step(app: &App, i: usize, is_last: bool, inner: usize, sink: &mut Si
         ),
         Block::Text { text } if !text.trim().is_empty() => {
             draw_work_text(app, i, "response", text, None, true, is_last, inner, sink);
+        }
+        Block::Notification { text, open, .. }
+            if super::blocks::sub_agent_notification_parts(text).is_some() =>
+        {
+            draw_wake_notification(i, text, *open, is_last, inner, sink);
+        }
+        Block::TurnMetrics {
+            duration_ms,
+            tok_in,
+            tok_out,
+            steps,
+            status,
+            completed_at_ms,
+        } => {
+            let running_shells = if app
+                .blocks
+                .iter()
+                .rposition(|b| matches!(b, Block::TurnMetrics { .. }))
+                == Some(i)
+            {
+                app.running_shells
+            } else {
+                0
+            };
+            let line = render_turn_metrics(
+                *duration_ms,
+                *tok_in,
+                *tok_out,
+                *steps,
+                status,
+                *completed_at_ms,
+                running_shells,
+                "Worked for",
+            );
+            let body = line.strip_prefix("  ").unwrap_or(&line);
+            sink.push(format!("{}{}", spine(false), body));
         }
         _ => {}
     }
@@ -15751,13 +15903,10 @@ mod tests {
     }
 
     #[test]
-    fn sub_agent_system_notification_renders_markdown_cuts_long_report_and_is_clickable() {
-        let mut long_report = String::from("# Report\n\n");
-        for i in 1..=30 {
-            long_report.push_str(&format!("- Finding {i}: **important** detail\n"));
-        }
+    fn sub_agent_wake_is_borderless_clickable_and_expands_full_report() {
+        let report = "All three files edited and validated.\n\n- Finding 1: **important** detail\n- Finding 2: second detail";
         let text = format!(
-            "<system_notification>\nSub-agent auditor (p:m, id sa_1) finished (done) in 5 step(s) (100 in / 50 out). Log: /tmp/secret/sa_1.log\nSummary:\n{long_report}\n</system_notification>"
+            "<system_notification>\nSub-agent auditor (p:m, id sa_1) finished (done) in 5 step(s) (100 in / 50 out). Log: /tmp/secret/sa_1.log\nSummary:\n{report}\n</system_notification>"
         );
         let block = Block::Notification {
             text,
@@ -15772,18 +15921,159 @@ mod tests {
             .map(|l| ansi::plain(l))
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(rendered.contains("Sub_Agent_Report"), "{rendered}");
         assert!(
-            rendered.contains("lines") || rendered.contains("line"),
-            "long sub-agent report must be folded with line cut: {rendered}"
+            rendered.contains("● auditor  All three files edited and validated."),
+            "{rendered}"
         );
         assert!(
-            !rendered.contains("/tmp/secret/sa_1.log"),
-            "noisy internal log path must be omitted from chat notification header: {rendered}"
+            !rendered.contains("System_Notification") && !rendered.contains("╭─"),
+            "sub-agent wake must be borderless: {rendered}"
         );
         assert!(
             sink.owner.contains(&Hit::Block(7)),
-            "notification box must carry Hit::Block(at) so clicking expands/collapses"
+            "wake row must carry Hit::Block(at) so clicking expands/collapses"
+        );
+
+        let open = Block::Notification {
+            text: match &block {
+                Block::Notification { text, .. } => text.clone(),
+                _ => unreachable!(),
+            },
+            time: Some("12:00".into()),
+            open: true,
+        };
+        let mut open_sink = Sink::default();
+        draw_block(&open, 7, 90, 0, &mut open_sink);
+        let expanded: String = open_sink
+            .lines
+            .iter()
+            .map(|l| ansi::plain(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(expanded.contains("Sub-agent auditor"), "{expanded}");
+        assert!(
+            expanded.contains("Finding 1: important detail"),
+            "{expanded}"
+        );
+        assert!(!expanded.contains("/tmp/secret/sa_1.log"), "{expanded}");
+        assert!(!expanded.contains("Sub_Agent_Report"), "{expanded}");
+        assert!(!expanded.contains("╭─"), "{expanded}");
+    }
+
+    #[test]
+    fn wake_phrases_come_from_each_sub_agents_own_content() {
+        let approval = "<system_notification>\nSub-agent web-i18n-fr-ja-ko (TokenHarbor:deepseek-v4.1-flash:free, id sa_5) requires your approval via sub_agent_approval (request_id: sap_sa_5_7):\nTool: search_text\nPreview: search for \"has not been given yet\"\nReason: Path `Docs/Terminal.html` is outside assigned scope `Website/UI/Pages`\n</system_notification>";
+        let completion = "<system_notification>\nSub-agent web-meta-pt-zh-id (m, id sa_11) finished (done) in 10 step(s), 51s (1 in / 2 out). Log: /tmp/x.log\nSummary:\nDone. One clarification sentence inserted into each of the 6 files, at the analogous spot, with all tags left intact.\n</system_notification>";
+        let meta = "<system_notification>\nSub-agent web-meta-pt-zh-id (m, id sa_11) finished (done) in 10 step(s). Log: /tmp/x.log\nSummary:\nAll three files edited and validated. Summary of work:\n\n**Validation:** all JSON parsed.\n</system_notification>";
+        let warning = "<system_notification>\nSub-agent web-meta-pt-zh-id (m, id sa_11) reached step_warning (10). Use sub_agent_send to steer or sub_agent_status to check logs at /tmp/x.log.\n</system_notification>";
+        let ended = "<system_notification>\nSub-agent web-meta-pt-zh-id (m, id sa_11) ended with `rate_limit` in 4 step(s), 9s (1 in / 2 out). Log: /tmp/x.log. You can inspect logs via sub_agent_status.\n</system_notification>";
+        let wake = |text: &str| super::super::blocks::sub_agent_wake_parts(text).unwrap();
+        assert_eq!(
+            wake(approval).phrase,
+            "search for \"has not been given yet\""
+        );
+        assert_eq!(
+            wake(completion).phrase,
+            "One clarification sentence inserted into each of the 6 files, at the analogous spot, with all tags left intact."
+        );
+        assert_eq!(wake(meta).phrase, "All three files edited and validated.");
+        assert_eq!(wake(warning).phrase, "reached the 10-step checkpoint");
+        assert_eq!(wake(ended).phrase, "ended with rate_limit");
+        assert_eq!(wake(approval).worker, "web-i18n-fr-ja-ko");
+    }
+
+    #[test]
+    fn wake_turn_keeps_responses_and_metrics_inside_one_spine_while_user_turns_stay_plain() {
+        let mut app = test_app();
+        app.blocks.push(Block::Notification {
+            text: "<system_notification>\nSub-agent web-i18n-fr-ja-ko (m, id sa_5) requires your approval: \nTool: search_text\nPreview: search for \"has not been given yet\"\nReason: outside scope\n</system_notification>".into(),
+            time: Some("18:05".into()),
+            open: false,
+        });
+        app.blocks.push(Block::Text {
+            text: "Saya izinkan.".into(),
+        });
+        app.blocks.push(Block::Text {
+            text: "Kedua izin selesai.".into(),
+        });
+        app.blocks.push(Block::TurnMetrics {
+            duration_ms: 5_000,
+            tok_in: 153_000,
+            tok_out: 233,
+            steps: 1,
+            status: "done".into(),
+            completed_at_ms: 1_700_000_000_000,
+        });
+        let lines: Vec<String> = compose(&mut app, 24, 96)
+            .iter()
+            .map(|l| ansi::plain(l))
+            .collect();
+        let joined = lines.join("\n");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("● web-i18n-fr-ja-ko  search for \"has not been given yet\"")),
+            "{joined}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.trim_start().starts_with("● Response"))
+                .count(),
+            2,
+            "every wake-turn text is a Response item: {joined}"
+        );
+        assert!(
+            lines.iter().any(|l| l.starts_with("  │   Saya izinkan.")),
+            "{joined}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("  │   Kedua izin selesai.")),
+            "{joined}"
+        );
+        assert!(
+            lines.iter().any(|l| l.starts_with("  │   ✾ Worked for 5s")),
+            "wake metrics must indent inside the spine: {joined}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.starts_with("  ✾ Worked for")),
+            "wake metrics leaked outside the spine: {joined}"
+        );
+
+        // A normal user turn keeps its final answer plain and metrics at the left.
+        let mut normal = test_app();
+        normal.blocks.push(Block::user("halo"));
+        normal.blocks.push(Block::Text {
+            text: "jawaban final".into(),
+        });
+        normal.blocks.push(Block::TurnMetrics {
+            duration_ms: 2_000,
+            tok_in: 10,
+            tok_out: 20,
+            steps: 0,
+            status: "done".into(),
+            completed_at_ms: 1_700_000_000_000,
+        });
+        let normal_lines: Vec<String> = compose(&mut normal, 24, 96)
+            .iter()
+            .map(|l| ansi::plain(l))
+            .collect();
+        let normal_joined = normal_lines.join("\n");
+        assert!(
+            normal_lines.iter().any(|l| l.starts_with("jawaban final")),
+            "{normal_joined}"
+        );
+        assert!(
+            !normal_lines.iter().any(|l| l.contains("● Response")),
+            "normal user turn keeps its plain final answer: {normal_joined}"
+        );
+        assert!(
+            normal_lines
+                .iter()
+                .any(|l| l.starts_with("  ✾ Worked for 2s")),
+            "{normal_joined}"
         );
     }
 

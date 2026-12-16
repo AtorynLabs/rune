@@ -164,8 +164,10 @@ fn hint(app: &App) -> String {
         // A panel with nothing to choose takes no keys, so the composer is still
         // live underneath it — which is what a person does next after reading
         // one. See [`key`].
-        Panel::Context => "pgup/pgdn or the wheel to scroll · esc close".into(),
-        Panel::Link => "Enter open web · C copy destination · Esc close".into(),
+        Panel::Context => {
+            "wheel scroll · esc close · or just carry on typing".into()
+        }
+        Panel::Link => "Alt+O open web · Alt+K copy destination · Esc close".into(),
         Panel::SubAgents => {
             if app.sub_agent_open.is_some() {
                 "↑↓/pgup/pgdn or wheel scroll · esc back to list".into()
@@ -174,11 +176,12 @@ fn hint(app: &App) -> String {
             }
         }
         Panel::Drafts => {
-            "type below to edit live · ↑↓/pgup/pgdn or wheel to scroll · ctrl+d or esc close".into()
+            "type below to edit live · wheel scroll · ctrl+↓ jump to cursor · ctrl+d or esc close".into()
         }
-        Panel::Tasks | Panel::Help | Panel::Capabilities | Panel::None => {
-            "esc close · or just carry on typing".into()
+        Panel::Tasks | Panel::Help | Panel::Capabilities => {
+            "wheel scroll · esc close · or just carry on typing".into()
         }
+        Panel::None => String::new(),
     }
 }
 
@@ -696,15 +699,39 @@ fn drafts_document(app: &App, width: usize) -> super::panel_view::Document {
         &format!("CURRENT INPUT · {chars} CHAR"),
         width.saturating_sub(4),
     );
+    let mut focus_row = body.lines.len();
     if app.input.is_empty() {
         body.push(format!(
             "  {MUTED}(composer is empty — type below to compose){RESET}"
         ));
+        focus_row = body.lines.len().saturating_sub(1);
     } else {
-        body.extend(paragraph(&app.input, TEXT, 2, width));
+        let room = width.saturating_sub(4).max(1);
+        let projection = super::editor::Projection::plain(&app.input);
+        let rows = super::draw::compose_rows(&projection.text, room);
+        let at = projection.display_at(app.cursor);
+        let caret_row = rows
+            .iter()
+            .rposition(|(start, _)| *start <= at)
+            .unwrap_or(0);
+        for (idx, (_, row)) in rows.iter().enumerate() {
+            if row.is_empty() {
+                body.push(String::new());
+            } else {
+                body.push(format!("  {TEXT}{row}{RESET}"));
+            }
+            if idx == caret_row {
+                focus_row = body.lines.len().saturating_sub(1);
+            }
+        }
     }
     body.push(String::new());
-    doc.append_sink("input", body);
+    let input_range = doc.append_sink("input", body);
+    let focus_at = input_range.start + focus_row;
+    if focus_at < input_range.end {
+        doc.focus = Some(focus_at..focus_at + 1);
+    }
+    doc.follow_cursor = true;
 
     doc
 }
@@ -795,7 +822,7 @@ fn help(app: &App, width: usize) -> Sink {
         width,
     ));
     out.extend(paragraph("! <command> at the very start runs your complete script with full access once. Enter authorizes all lines; review pasted scripts. No automatic elevation to Administrator or root, and no change to the session mode. The AI sees the result after completion or background handoff.", TEXT, 2, width));
-    out.extend(paragraph("Click a reference label to review its complete destination. Open in browser / Enter opens HTTP(S); Copy / C copies it. File paths are copy-only: no file is opened or executed. Esc closes the reference panel.", TEXT, 2, width));
+    out.extend(paragraph("Click a reference label to review its complete destination. Alt+O opens a valid HTTP(S) link; Alt+K copies it. File paths are copy-only: no file is opened or executed. Esc closes the reference panel; plain typing stays in the composer.", TEXT, 2, width));
     out.push(String::new());
     out.append(&title(
         "COMMANDS",
@@ -1696,11 +1723,11 @@ pub fn click_log(app: &mut App, index: usize) {
 pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
     if app.panel == Panel::Link {
         match key {
-            Key::Enter => {
+            Key::Alt('o') => {
                 super::links::open(app, d);
                 return true;
             }
-            Key::Char('c') => {
+            Key::Alt('k') => {
                 super::links::copy(app);
                 return true;
             }
@@ -1882,44 +1909,7 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
             return true;
         }
     }
-    let reader = matches!(
-        app.panel,
-        Panel::Context
-            | Panel::Help
-            | Panel::Tasks
-            | Panel::Capabilities
-            | Panel::Link
-            | Panel::Drafts
-    );
-    match key {
-        Key::Enter
-            if reader
-                && (app.questions.is_some()
-                    || app.mcp_input.is_some()
-                    || app.pending.is_some()) =>
-        {
-            true
-        }
-        Key::Up if reader => {
-            app.panel_view.scroll_by(true, 1);
-            true
-        }
-        Key::Down if reader => {
-            app.panel_view.scroll_by(false, 1);
-            true
-        }
-        Key::PageUp if reader => {
-            let rows = app.panel_view.page();
-            app.panel_view.scroll_by(true, rows);
-            true
-        }
-        Key::PageDown if reader => {
-            let rows = app.panel_view.page();
-            app.panel_view.scroll_by(false, rows);
-            true
-        }
-        _ => false,
-    }
+    false
 }
 
 #[cfg(test)]
@@ -2037,8 +2027,11 @@ mod tests {
                     "{pressed:?} was eaten by a panel with nothing to press it on"
                 );
             }
-            for pressed in [Key::Up, Key::Down, Key::PageUp, Key::PageDown] {
-                assert!(key(&mut app, &pressed, &mut d), "reader lost {pressed:?}");
+            for pressed in [Key::Up, Key::Down, Key::PageUp, Key::PageDown, Key::Enter] {
+                assert!(
+                    !key(&mut app, &pressed, &mut d),
+                    "reader stole {pressed:?} from the live composer"
+                );
             }
         }
 
@@ -2944,7 +2937,7 @@ mod tests {
     }
 
     #[test]
-    fn drafts_panel_allows_up_and_down_and_wheel_uses_scroll_lines() {
+    fn drafts_panel_wheel_scrolls_while_arrows_belong_to_the_composer_and_link_uses_chords() {
         let mut d = super::super::test_driver("drafts-up-down");
         let mut app = configured();
         app.panel = Panel::Drafts;
@@ -2957,15 +2950,22 @@ mod tests {
         let max_scroll = app.panel_view.scroll;
         assert!(max_scroll > 10);
 
-        assert!(key(&mut app, &Key::Down, &mut d));
-        assert_eq!(app.panel_view.scroll, max_scroll - 1);
-        assert!(key(&mut app, &Key::Up, &mut d));
+        assert!(!key(&mut app, &Key::Down, &mut d));
+        assert!(!key(&mut app, &Key::Up, &mut d));
+        assert!(!key(&mut app, &Key::PageUp, &mut d));
         assert_eq!(app.panel_view.scroll, max_scroll);
 
         let lines =
             (super::super::runtime_configuration().number("ui.scroll_lines") as usize).max(1);
         wheel(&mut app, false, 1, &mut d);
         assert_eq!(app.panel_view.scroll, max_scroll - lines);
+
+        app.panel = Panel::Link;
+        app.link_target = Some("file:///tmp/rune-link".into());
+        assert!(!key(&mut app, &Key::Enter, &mut d));
+        assert!(!key(&mut app, &Key::Char('c'), &mut d));
+        assert!(key(&mut app, &Key::Alt('o'), &mut d));
+        assert!(key(&mut app, &Key::Alt('k'), &mut d));
         d.engine.shutdown();
     }
 }

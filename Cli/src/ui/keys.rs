@@ -2308,7 +2308,12 @@ impl App {
                 return;
             }
             Some("jump_latest") => {
-                self.jump_to_latest();
+                match self.panel {
+                    Panel::Drafts => self.jump_to_draft_caret(),
+                    Panel::None => self.jump_to_latest(),
+                    // A panel reader has no hidden conversation to drag.
+                    _ => {}
+                }
                 return;
             }
             Some("toggle_fast_scroll") => {
@@ -2395,7 +2400,11 @@ impl App {
         // answered is answered about the conversation, and reading its end is
         // never in their way.
         if key == Key::CtrlDown {
-            self.jump_to_latest();
+            match self.panel {
+                Panel::Drafts => self.jump_to_draft_caret(),
+                Panel::None => self.jump_to_latest(),
+                _ => {}
+            }
             return;
         }
         if self.panel != Panel::None {
@@ -2756,7 +2765,11 @@ impl App {
             .jump_hint
             .is_some_and(|(at, first, last)| row == at && (first..=last).contains(&col))
         {
-            self.jump_to_latest();
+            if self.panel == Panel::Drafts {
+                self.jump_to_draft_caret();
+            } else {
+                self.jump_to_latest();
+            }
             return;
         }
         if self.pointer_in_sidebar(row, col) {
@@ -8902,6 +8915,149 @@ mod tests {
         assert_eq!(app.scroll, 0);
         assert!(app.scroll_anchor.is_none() && app.glide.is_none());
         assert_eq!((app.input.as_str(), app.cursor), ("half a question", 4));
+        d.engine.shutdown();
+    }
+
+    #[test]
+    fn draft_panel_follows_caret_with_wheel_anchor_and_ctrl_down_returns_to_cursor() {
+        let mut d = test_driver("draft-follow");
+        let mut app = App::for_test();
+        app.panel = Panel::Drafts;
+        app.input = (0..50)
+            .map(|i| format!("draft line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.cursor = app.input.len();
+        app.input_editor.observe(&app.input, app.cursor);
+        let _ = super::super::draw::compose_for_test(&mut app, 20, 80);
+        assert!(
+            app.panel_view.focus_visible(),
+            "opening draft shows the caret row"
+        );
+
+        let end = app.cursor;
+        app.on_key(Key::Up, &mut d);
+        assert!(
+            app.cursor < end,
+            "Up must move the composer caret in /draft"
+        );
+        assert_eq!(app.input.lines().count(), 50, "draft text stays intact");
+        let _ = super::super::draw::compose_for_test(&mut app, 20, 80);
+
+        // A wheel scroll takes the reader away and releases follow.
+        app.on_key(wheel_at(true, 5, 5, false, false), &mut d);
+        let _ = super::super::draw::compose_for_test(&mut app, 20, 80);
+        assert!(
+            !app.panel_view.focus_visible(),
+            "wheel must scroll away from the caret row"
+        );
+        let frame = super::super::draw::compose_for_test(&mut app, 20, 80);
+        assert!(
+            frame
+                .iter()
+                .any(|line| ansi::plain(line).contains(super::super::draw::DRAFT_JUMP_HINT)),
+            "hidden caret must show the Jump to cursor hint: {frame:?}"
+        );
+
+        // Typing while manually scrolled does not pull the panel back to the caret.
+        let before_type = app.input.len();
+        app.on_key(Key::Char('x'), &mut d);
+        let _ = super::super::draw::compose_for_test(&mut app, 20, 80);
+        assert_eq!(
+            app.input.len(),
+            before_type + 1,
+            "typed x must reach the composer"
+        );
+        assert!(app.input.contains('x'));
+        assert!(!app.panel_view.focus_visible());
+
+        // The hint is clickable: clicking it returns to the caret.
+        let frame = super::super::draw::compose_for_test(&mut app, 20, 80);
+        assert!(frame
+            .iter()
+            .any(|line| ansi::plain(line).contains(super::super::draw::DRAFT_JUMP_HINT)));
+        let (row, first, last) = app.jump_hint.expect("caret hint is visible");
+        for kind in [
+            super::super::input::Click::Press,
+            super::super::input::Click::Release,
+        ] {
+            app.on_key(
+                Key::Mouse(super::super::input::Mouse {
+                    kind,
+                    row,
+                    col: (first + last) / 2,
+                    modifiers: super::super::input::Modifiers::NONE,
+                }),
+                &mut d,
+            );
+        }
+        let _ = super::super::draw::compose_for_test(&mut app, 20, 80);
+        assert!(app.panel_view.focus_visible());
+        assert!(app.jump_hint.is_none());
+
+        // Wheel away again, then Ctrl+↓ returns to the caret row and resumes follow.
+        app.on_key(wheel_at(true, 5, 5, false, false), &mut d);
+        let _ = super::super::draw::compose_for_test(&mut app, 20, 80);
+        assert!(!app.panel_view.focus_visible());
+        app.on_key(Key::CtrlDown, &mut d);
+        let frame = super::super::draw::compose_for_test(&mut app, 20, 80);
+        assert!(app.panel_view.focus_visible());
+        assert!(
+            !frame
+                .iter()
+                .any(|line| ansi::plain(line).contains(super::super::draw::DRAFT_JUMP_HINT)),
+            "hint must vanish once the caret is visible"
+        );
+
+        // Scrolling manually back until the caret is visible arms follow again.
+        app.on_key(wheel_at(true, 5, 5, false, false), &mut d);
+        let _ = super::super::draw::compose_for_test(&mut app, 20, 80);
+        assert!(!app.panel_view.focus_visible());
+        for _ in 0..20 {
+            app.on_key(wheel_at(false, 5, 5, false, false), &mut d);
+            let _ = super::super::draw::compose_for_test(&mut app, 20, 80);
+            if app.panel_view.focus_visible() {
+                break;
+            }
+        }
+        assert!(
+            app.panel_view.focus_visible(),
+            "scrolling back to the caret must reveal it and re-arm follow"
+        );
+
+        // PageUp/PageDown belong to composer history, not the panel scroll.
+        app.input.clear();
+        app.cursor = 0;
+        app.prompt_history.push("earlier prompt".into());
+        app.on_key(Key::PageUp, &mut d);
+        assert_eq!(app.input, "earlier prompt");
+
+        // Enter sends and closes /draft.
+        app.input = "send me".into();
+        app.cursor = app.input.len();
+        app.on_key(Key::Enter, &mut d);
+        assert_eq!(app.panel, Panel::None, "Enter closes the draft overlay");
+        d.engine.shutdown();
+    }
+
+    #[test]
+    fn reader_panel_keeps_composer_keys_and_ctrl_down_never_moves_hidden_chat() {
+        let mut d = test_driver("reader-no-hidden-chat");
+        let mut app = App::for_test();
+        app.panel = Panel::Help;
+        app.input = "alpha\nbeta".into();
+        app.cursor = app.input.len();
+        app.scroll = 30;
+        app.scroll_anchor = None;
+        let _ = super::super::draw::compose_for_test(&mut app, 20, 80);
+        let panel_scroll = app.panel_view.scroll;
+        app.on_key(Key::CtrlDown, &mut d);
+        assert_eq!(app.scroll, 30, "Ctrl+↓ must not scroll the hidden chat");
+        assert_eq!(app.panel_view.scroll, panel_scroll);
+        let before = app.cursor;
+        app.on_key(Key::Up, &mut d);
+        assert!(app.cursor < before, "Up belongs to the live composer caret");
+        assert_eq!(app.panel_view.scroll, panel_scroll);
         d.engine.shutdown();
     }
 

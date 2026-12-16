@@ -14,6 +14,9 @@ pub struct Document {
     pub focus: Option<Range<usize>>,
     pub from_top: bool,
     pub follow_tail: bool,
+    /// The draft overlay follows the caret's visual row, not the tail: its
+    /// live edge is the line being edited.
+    pub follow_cursor: bool,
     /// A revealed focus is set mid-screen, the rows scrolling under it, and
     /// stops when the document's end is drawn — the way Settings › Models
     /// moves. Otherwise a reveal scrolls only as far as the focus needs.
@@ -131,6 +134,7 @@ pub struct PanelView {
     reveal: bool,
     focus_visible: bool,
     scrolled_up: bool,
+    follow_cursor: bool,
 }
 
 impl PanelView {
@@ -140,6 +144,18 @@ impl PanelView {
 
     pub fn reveal(&mut self) {
         self.reveal = true;
+    }
+
+    /// Bring the caret's row back and resume following it (`Ctrl+↓`).
+    pub fn jump_to_focus(&mut self) {
+        self.reveal = true;
+        self.follow_cursor = true;
+        self.scrolled_up = false;
+        self.anchor = None;
+    }
+
+    pub fn focus_visible(&self) -> bool {
+        self.focus_visible
     }
 
     pub fn scroll_by(&mut self, up: bool, rows: usize) {
@@ -153,6 +169,9 @@ impl PanelView {
             self.scrolled_up = true;
         } else if !up && next == 0 {
             self.scrolled_up = false;
+        }
+        if rows > 0 {
+            self.follow_cursor = false;
         }
         if next != self.scroll {
             self.scroll = next;
@@ -181,15 +200,20 @@ impl PanelView {
         let viewport = viewport.max(1);
         let max = doc.sink.lines.len().saturating_sub(viewport);
         let opening = self.shown != Some(panel);
+        let was_focus_visible = self.focus_visible;
         let mut top = if opening {
             self.anchor = None;
             self.scrolled_up = false;
+            self.follow_cursor = doc.follow_cursor;
             if doc.from_top {
                 0
             } else {
                 max
             }
         } else {
+            if !doc.follow_cursor {
+                self.follow_cursor = false;
+            }
             self.anchor
                 .as_ref()
                 .and_then(|anchor| doc.anchored_top(anchor, width))
@@ -197,7 +221,7 @@ impl PanelView {
                 .min(max)
         };
         let reflow = self.width != width || self.drawn_viewport != viewport;
-        if opening || self.reveal || (reflow && self.focus_visible) {
+        if !doc.follow_cursor && (opening || self.reveal || (reflow && self.focus_visible)) {
             if let (Some(focus), true) = (&doc.focus, doc.centre) {
                 top = focus.start.saturating_sub(viewport / 2).min(max);
             } else if let Some(focus) = &doc.focus {
@@ -214,10 +238,26 @@ impl PanelView {
                 top = top.min(max);
             }
         }
+        if doc.follow_cursor && self.follow_cursor {
+            if let Some(focus) = &doc.focus {
+                if focus.end > top + viewport {
+                    top = focus.end.saturating_sub(viewport);
+                }
+                if focus.start < top {
+                    top = focus.start;
+                }
+                top = top.min(max);
+            }
+        }
         self.focus_visible = doc
             .focus
             .as_ref()
             .is_some_and(|focus| focus.start >= top && focus.start < top + viewport);
+        // A manual scroll releases follow; returning until the caret row is
+        // visible arms it again, exactly as the main chat's live edge does.
+        if doc.follow_cursor && !self.follow_cursor && !was_focus_visible && self.focus_visible {
+            self.follow_cursor = true;
+        }
         self.shown = Some(panel);
         self.width = width;
         self.drawn_rows = doc.sink.lines.len();
