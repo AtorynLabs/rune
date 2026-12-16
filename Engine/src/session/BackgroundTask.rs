@@ -242,6 +242,9 @@ pub trait SessionWakeNotifier: Send + Sync {
 pub struct RunningTask {
     pub task_id: String,
     pub pid: i32,
+    /// The command line that started this task, kept so compaction cannot
+    /// make the model forget what a still-running background task is doing.
+    pub command: String,
     pub log: PathBuf,
     /// Epoch milliseconds; zero or less for a record whose start nobody wrote.
     pub started_at: i64,
@@ -1040,6 +1043,7 @@ impl BackgroundTaskManager {
                     .map(|task| RunningTask {
                         task_id: task.task_id.clone(),
                         pid: task.pid,
+                        command: task.command.clone(),
                         log: task.out_file.clone(),
                         started_at: task.started_at,
                     })

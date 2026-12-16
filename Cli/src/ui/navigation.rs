@@ -25,7 +25,7 @@ impl App {
         self.panel_row = 0;
         self.panel_view.reset();
         self.log_open.clear();
-        self.shell_open = None;
+        self.shell_open.clear();
         self.sub_agent_open = None;
         self.undo_diff = None;
         self.undo_armed = None;

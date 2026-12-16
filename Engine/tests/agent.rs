@@ -9118,9 +9118,10 @@ fn a_running_task_is_named_in_the_status_the_model_reads_next() {
         .map(|m| m.content.clone())
         .collect();
     assert!(
-        said.iter()
-            .any(|row| row.contains(&task) && row.contains("PID")),
-        "the status names the running task: {said:?}"
+        said.iter().any(|row| row.contains(&task)
+            && row.contains("PID")
+            && row.contains("command `sleep 60`")),
+        "the status names the running task and its command: {said:?}"
     );
     h.engine
         .session(h.session)

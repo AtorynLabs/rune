@@ -284,7 +284,9 @@ fn run(args: args::Args) -> Result<bool, String> {
 
         Cmd::Resume { session, branch } => {
             let project = driver::workspace(args.project)?;
-            let Some((project, term)) = ui::picker::resume_workspace(&mut d, session, project)?
+            let during_update = handed.window.is_some() || refused.is_some();
+            let Some((project, term)) =
+                ui::picker::resume_workspace(&mut d, session, project, during_update)?
             else {
                 return Ok(true);
             };

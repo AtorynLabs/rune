@@ -156,6 +156,7 @@ pub(crate) fn check(db: Option<&Path>) -> Result<(), String> {
     upgrade::check(&store, &settings).map_err(|e| e.to_string())?;
     println!("ready");
     println!("{ADOPTS_OWNERS}");
+    println!("version {}", runeengine::DISPLAY_VERSION);
     // The format it brings a home to — read by the release's dry run.
     println!("format {}", upgrade::VERSION);
     Ok(())
@@ -197,12 +198,56 @@ pub(crate) fn later(theirs: &str, ours: &str) -> bool {
 }
 
 /// What the build installed at a path answered `-upgrade-check`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Readiness {
     /// It starts, and could take this home over.
     pub ok: bool,
     /// It takes over the ownership locks a host hands on ([`ADOPTS_OWNERS`]).
     pub adopts_owners: bool,
+    /// The installed build's own version, when it said so.
+    pub version: Option<String>,
+}
+
+/// Parse the stdout of `rune -upgrade-check`.
+pub(crate) fn parse_upgrade_check(ok: bool, said: &str) -> Readiness {
+    let version = said.lines().find_map(|line| {
+        let line = line.trim();
+        line.strip_prefix("version ")
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(String::from)
+    });
+    Readiness {
+        ok,
+        adopts_owners: ok && said.lines().any(|line| line.trim() == ADOPTS_OWNERS),
+        version: if ok { version } else { None },
+    }
+}
+
+/// The version of the build installed at `path`, read through its own
+/// `-version --json` path — which answers before opening or upgrading any home,
+/// so a retiring window can name the incoming release even while its host is
+/// in the middle of the handover.
+// Its only caller launches the installed build, which unit tests never do.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn version_of(path: &Path) -> Option<String> {
+    use std::process::Stdio;
+    let output = runeengine::platform::program_command(path)
+        .arg("-version")
+        .arg("--json")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    value
+        .get("version")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+        .map(String::from)
 }
 
 /// Whether the build installed at `path` could take this home over: it
@@ -232,7 +277,10 @@ pub(crate) fn readiness(path: &Path, db: Option<&Path>) -> Readiness {
     let identity = FileIdentity::of_path(path).ok();
     if let (Some(identity), Some((seen, verdict, at))) = (
         identity,
-        *VERDICT.lock().unwrap_or_else(|error| error.into_inner()),
+        VERDICT
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone(),
     ) {
         // A yes holds for the build; a no is asked again a while later — a
         // full disk freed or a held-back upgrade's wait over must not leave a
@@ -259,11 +307,7 @@ pub(crate) fn readiness(path: &Path, db: Option<&Path>) -> Readiness {
                     if let Some(mut out) = child.stdout.take() {
                         let _ = out.read_to_string(&mut said);
                     }
-                    return Readiness {
-                        ok: status.success(),
-                        adopts_owners: status.success()
-                            && said.lines().any(|line| line.trim() == ADOPTS_OWNERS),
-                    };
+                    return parse_upgrade_check(status.success(), &said);
                 }
                 Ok(None) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(5));
@@ -278,7 +322,7 @@ pub(crate) fn readiness(path: &Path, db: Option<&Path>) -> Readiness {
     })();
     if let Some(identity) = identity {
         *VERDICT.lock().unwrap_or_else(|error| error.into_inner()) =
-            Some((identity, verdict, std::time::Instant::now()));
+            Some((identity, verdict.clone(), std::time::Instant::now()));
     }
     verdict
 }
@@ -296,5 +340,19 @@ mod tests {
         assert!(!later("0.2.2", "0.2.2"));
         assert!(later("0.2.2-dev", "0.2.2"), "unplaceable and different");
         assert!(!later("weird", "weird"));
+    }
+
+    #[test]
+    fn upgrade_check_reports_the_installed_version() {
+        let answer = parse_upgrade_check(true, "ready\nadopts-owners\nversion 0.13.2\nformat 31\n");
+        assert!(answer.ok);
+        assert!(answer.adopts_owners);
+        assert_eq!(answer.version.as_deref(), Some("0.13.2"));
+        assert_eq!(
+            parse_upgrade_check(false, "version 0.13.2\n").version,
+            None,
+            "a failed probe's version is not trusted"
+        );
+        assert_eq!(parse_upgrade_check(true, "ready\n").version, None);
     }
 }

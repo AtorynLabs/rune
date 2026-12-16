@@ -194,7 +194,7 @@ pub fn document(app: &App, width: usize) -> Document {
 fn hint(app: &App, side: Side) -> String {
     let verb = side.verb();
     if app.undo_diff.is_some() {
-        format!("↑↓ pgup/pgdn scroll · enter {verb} · alt+s back to the list · esc close")
+        format!("↑↓ pgup/pgdn scroll · ctrl+↓ jump to latest · enter {verb} · alt+s back to the list · esc close")
     } else {
         format!("↑↓ pgup/pgdn choose · enter {verb} · alt+s show diff · esc close")
     }

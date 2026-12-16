@@ -2308,11 +2308,10 @@ impl App {
                 return;
             }
             Some("jump_latest") => {
-                match self.panel {
-                    Panel::None => self.jump_to_latest(),
-                    panel if super::draw::jumps_to_latest(panel) => self.jump_panel_to_latest(),
-                    // Selection/list panels keep their own navigation.
-                    _ => {}
+                if self.panel == Panel::None {
+                    self.jump_to_latest();
+                } else if super::draw::jumps_to_latest(self) {
+                    self.jump_panel_to_latest();
                 }
                 return;
             }
@@ -2400,10 +2399,10 @@ impl App {
         // answered is answered about the conversation, and reading its end is
         // never in their way.
         if key == Key::CtrlDown {
-            match self.panel {
-                Panel::None => self.jump_to_latest(),
-                panel if super::draw::jumps_to_latest(panel) => self.jump_panel_to_latest(),
-                _ => {}
+            if self.panel == Panel::None {
+                self.jump_to_latest();
+            } else if super::draw::jumps_to_latest(self) {
+                self.jump_panel_to_latest();
             }
             return;
         }
@@ -9078,6 +9077,133 @@ mod tests {
             let _ = super::super::draw::compose_for_test(&mut app, 20, 80);
             assert_eq!(app.panel_view.scroll, 0);
         }
+        d.engine.shutdown();
+    }
+
+    #[test]
+    fn shells_hold_arrows_and_enter_while_keeping_multi_open_and_jump_latest() {
+        use super::super::draw::{Hit, JUMP_HINT};
+        use super::super::input::{Click, Modifiers, Mouse};
+        let mut d = test_driver("shells-actions-jump");
+        let mut app = App::for_test();
+        app.panel = Panel::Shells;
+        app.input = "draft".into();
+        app.cursor = 3;
+        app.scroll = 17;
+        app.shells_detail = (0..2)
+            .map(|i| {
+                serde_json::json!({
+                    "task_id": format!("bg_{i}"),
+                    "pid": 1000 + i,
+                    "command": format!("echo {i}"),
+                    "out_file": format!("/tmp/bg_{i}.txt"),
+                    "started_at": 1000 + i,
+                    "finished_at": null,
+                    "status": "running",
+                    "exit_code": null,
+                    "tail": (0..60).map(|n| format!("bg{i} line {n}")).collect::<Vec<_>>().join("\n"),
+                    "shell": "Bash",
+                    "prompt": "$"
+                })
+            })
+            .collect();
+        app.shell_open.insert("bg_0".into());
+        let frame = super::super::draw::compose_for_test(&mut app, 18, 80);
+        assert!(
+            frame
+                .iter()
+                .any(|line| ansi::plain(line).contains(JUMP_HINT)),
+            "open shell output away from its tail shows Jump to latest: {frame:?}"
+        );
+
+        // ↑↓ and Enter belong to the shell panel and never move the composer caret.
+        app.on_key(Key::Down, &mut d);
+        assert_eq!(app.panel_row, 1);
+        assert_eq!((app.input.as_str(), app.cursor), ("draft", 3));
+        app.on_key(Key::Enter, &mut d);
+        assert_eq!(
+            app.shell_open.len(),
+            2,
+            "second shell opens without closing first"
+        );
+        let wheel = Key::Mouse(Mouse {
+            kind: Click::WheelUp,
+            row: 5,
+            col: 5,
+            modifiers: Modifiers::NONE,
+        });
+        app.on_key(wheel, &mut d);
+        assert_eq!(app.panel_row, 0, "wheel walks the shell list");
+        let frame = super::super::draw::compose_for_test(&mut app, 18, 80);
+        assert!(
+            frame
+                .iter()
+                .any(|line| ansi::plain(line).contains(JUMP_HINT)),
+            "still away from tail: {frame:?}"
+        );
+
+        // Ctrl+↓ jumps the panel document to its latest/bottom row without
+        // touching the hidden transcript scroll.
+        app.on_key(Key::CtrlDown, &mut d);
+        let _ = super::super::draw::compose_for_test(&mut app, 18, 80);
+        assert_eq!(app.scroll, 17, "hidden chat scroll must not move");
+        assert!(app.panel_view.at_latest(), "Ctrl+↓ reached the bottom");
+        assert!(app.jump_hint.is_none(), "hint hides at latest");
+        assert!(app.input == "draft" && app.cursor == 3);
+        // Clicking a row still works through the panel's own hit map.
+        assert!(app.hits.iter().any(|hit| matches!(hit, Hit::Shell(_))));
+        d.engine.shutdown();
+    }
+
+    #[test]
+    fn logs_show_jump_to_latest_and_keep_selection_wheel_while_detail_is_open() {
+        use super::super::draw::JUMP_HINT;
+        use runeengine::proto::{LogEntry, LogLevel};
+        let mut d = test_driver("logs-jump-latest");
+        let mut app = App::for_test();
+        app.panel = Panel::Logs;
+        app.logs = (0..60)
+            .map(|i| LogEntry {
+                at: 1_700_000_000_000 + i * 1000,
+                level: LogLevel::Info,
+                source: "turn".into(),
+                code: "c".into(),
+                message: format!("log line {i}"),
+                turn: None,
+                detail: Some(serde_json::json!({"raw": format!("detail {i}")})),
+            })
+            .collect();
+        app.panel_row = 59;
+        app.log_open.insert(App::log_key(&app.logs[59]));
+        let _ = super::super::draw::compose_for_test(&mut app, 18, 80);
+        assert!(app.panel_view.at_latest());
+        for _ in 0..15 {
+            let wheel = Key::Mouse(super::super::input::Mouse {
+                kind: super::super::input::Click::WheelUp,
+                row: 5,
+                col: 5,
+                modifiers: super::super::input::Modifiers::NONE,
+            });
+            app.on_key(wheel, &mut d);
+        }
+        let frame = super::super::draw::compose_for_test(&mut app, 18, 80);
+        assert_eq!(
+            app.panel_row, 44,
+            "wheel selects the log list, even with detail open"
+        );
+        assert!(
+            frame
+                .iter()
+                .any(|line| ansi::plain(line).contains(JUMP_HINT)),
+            "logs scrolled away from latest show Jump to latest: {frame:?}"
+        );
+        app.on_key(Key::CtrlDown, &mut d);
+        let _ = super::super::draw::compose_for_test(&mut app, 18, 80);
+        assert!(
+            app.panel_view.at_latest(),
+            "Ctrl+↓ reaches the newest log row"
+        );
+        assert!(app.jump_hint.is_none());
         d.engine.shutdown();
     }
 

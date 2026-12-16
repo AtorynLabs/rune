@@ -133,22 +133,36 @@ fn active_sub_agent_models(config: &crate::settings::configuration::Configuratio
     }
 }
 
-/// `bg_1 (PID 42, started 2026-11-04 09:30:12, log /path); bg_2 (…)`, or
-/// nothing.
+/// `bg_1 (PID 42, started 2026-11-04 09:30:12, log /path, command `cargo test`); bg_2 (…)`, or
+/// nothing. The command is kept one-line and bounded so a huge shell command
+/// cannot dominate every request's status; it is what lets the model remember
+/// what a still-running task is doing after its old turn was compacted.
 fn running_tasks(tasks: &[crate::session::background::RunningTask]) -> String {
     tasks
         .iter()
         .map(|task| {
             format!(
-                "{} (PID {}, started {}, log {})",
+                "{} (PID {}, started {}, log {}, command `{}`)",
                 task.task_id,
                 task.pid,
                 started(task.started_at),
-                task.log.display()
+                task.log.display(),
+                one_line_command(&task.command),
             )
         })
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+fn one_line_command(command: &str) -> String {
+    let clean = crate::perm::classifier_input::one_line(command);
+    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    const LIMIT: usize = 240;
+    if clean.chars().count() <= LIMIT {
+        clean
+    } else {
+        format!("{}…", clean.chars().take(LIMIT - 1).collect::<String>())
+    }
 }
 
 /// When a task started, on the person's own clock; `unknown` for a record
@@ -428,7 +442,8 @@ mod tests {
     fn the_last_task_ending_is_told_once_as_none() {
         let running = vec![(
             "background tasks",
-            "bg_1 (PID 42, started 2026-11-04 09:30:12, log /x/bg_1.txt)".to_string(),
+            "bg_1 (PID 42, started 2026-11-04 09:30:12, log /x/bg_1.txt, command `cargo build`)"
+                .to_string(),
         )];
         let none = vec![("background tasks", String::new())];
         let seed = context_row(1, stored(&running));
@@ -437,7 +452,7 @@ mod tests {
         assert_eq!(gone.len(), 1);
         assert_eq!(
             render_update(&gone),
-            "<status_update>\nbackground tasks: none (was bg_1 (PID 42, started 2026-11-04 09:30:12, log /x/bg_1.txt))\n</status_update>"
+            "<status_update>\nbackground tasks: none (was bg_1 (PID 42, started 2026-11-04 09:30:12, log /x/bg_1.txt, command `cargo build`))\n</status_update>"
         );
         let told = context_row(2, stored_changes(&gone));
         assert!(
@@ -460,23 +475,40 @@ mod tests {
         let task = |started_at| crate::session::background::RunningTask {
             task_id: "bg_9".into(),
             pid: 7,
+            command: "cargo test".into(),
             log: std::path::PathBuf::from("/x/bg_9.txt"),
             started_at,
         };
         assert_eq!(
             running_tasks(&[task(0)]),
-            "bg_9 (PID 7, started unknown, log /x/bg_9.txt)"
+            "bg_9 (PID 7, started unknown, log /x/bg_9.txt, command `cargo test`)"
         );
         let named = running_tasks(&[task(1_700_000_000_000), task(1_700_000_060_000)]);
         let at = crate::platform::local_time(1_700_000_000).unwrap();
         assert!(
             named.starts_with(&format!(
-                "bg_9 (PID 7, started {:04}-{:02}-{:02} {:02}:{:02}:{:02}, log /x/bg_9.txt); bg_9",
+                "bg_9 (PID 7, started {:04}-{:02}-{:02} {:02}:{:02}:{:02}, log /x/bg_9.txt, command `cargo test`); bg_9",
                 at.year, at.month, at.day, at.hour, at.minute, at.second
             )),
             "{named}"
         );
         assert_eq!(running_tasks(&[]), "");
+    }
+
+    #[test]
+    fn a_running_command_stays_one_line_and_bounded() {
+        let task = crate::session::background::RunningTask {
+            task_id: "bg_1".into(),
+            pid: 42,
+            command: format!("echo one\necho two\n{}", "x".repeat(400)),
+            log: std::path::PathBuf::from("/x/bg_1.txt"),
+            started_at: 0,
+        };
+        let text = running_tasks(&[task]);
+        assert!(!text.contains('\n'), "{text}");
+        assert!(text.contains("echo one echo two"), "{text}");
+        assert!(text.contains('…'), "command must be bounded: {text}");
+        assert!(text.chars().count() < 320, "{text}");
     }
 
     /// A value read from outside (a workspace path, a model name) cannot close

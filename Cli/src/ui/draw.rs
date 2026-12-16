@@ -1164,17 +1164,24 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
 /// panel is scrolled away from its newest/bottom row (owner's wording).
 pub const JUMP_HINT: &str = "Press Ctrl+↓ Jump to latest";
 
-/// Panels whose document shares the main chat's jump-to-latest rule.
-pub fn jumps_to_latest(panel: Panel) -> bool {
-    matches!(
-        panel,
+/// Panels whose document shares the main chat's jump-to-latest rule. A
+/// selection-only screen whose rows never scroll independently (Settings,
+/// Rewind) keeps its own navigation; scrollable action panels join when their
+/// detail/output document can be away from its latest/bottom row.
+pub fn jumps_to_latest(app: &App) -> bool {
+    match app.panel {
         Panel::Drafts
-            | Panel::Context
-            | Panel::Help
-            | Panel::Tasks
-            | Panel::Capabilities
-            | Panel::Link
-    )
+        | Panel::Context
+        | Panel::Help
+        | Panel::Tasks
+        | Panel::Capabilities
+        | Panel::Link
+        | Panel::Logs => true,
+        Panel::Shells => !app.shell_open.is_empty(),
+        Panel::SubAgents => app.sub_agent_open.is_some(),
+        Panel::Undo | Panel::Redo => app.undo_diff.is_some(),
+        Panel::Settings | Panel::Rewind | Panel::None => false,
+    }
 }
 
 fn jump_hint(app: &App, text_w: usize) -> Option<(String, u16, u16)> {
@@ -1182,10 +1189,10 @@ fn jump_hint(app: &App, text_w: usize) -> Option<(String, u16, u16)> {
     if covered {
         return None;
     }
-    let show = match app.panel {
-        Panel::None => app.scroll > 0,
-        panel if jumps_to_latest(panel) => !app.panel_view.at_latest(),
-        _ => false,
+    let show = if app.panel == Panel::None {
+        app.scroll > 0
+    } else {
+        jumps_to_latest(app) && !app.panel_view.at_latest()
     };
     if !show {
         return None;
@@ -2519,73 +2526,115 @@ fn group_normal_range(blocks: &[Block], start: usize, end: usize, out: &mut Vec<
     flush_run(&mut run, out);
 }
 
-/// Collect each turn's activity into one continuous timeline. A normal user
-/// turn keeps its final response outside as the readable answer; a turn woken
-/// by a sub-agent keeps every response, tool, wake row and its indented metrics
-/// in one uninterrupted timeline.
+/// A segment with no sub-agent wake: each turn keeps its final answer plain
+/// and its metrics at the left margin.
+fn group_normal_segment(blocks: &[Block], start: usize, end: usize, out: &mut Vec<Group>) {
+    let mut turn_start = start;
+    let mut k = start;
+    while k < end {
+        if matches!(blocks[k], Block::TurnMetrics { .. }) {
+            if k > turn_start {
+                group_normal_range(blocks, turn_start, k, out);
+            }
+            out.push(Group::One(k));
+            k += 1;
+            turn_start = k;
+        } else {
+            k += 1;
+        }
+    }
+    if turn_start < end {
+        group_normal_range(blocks, turn_start, end, out);
+    }
+}
+
+/// One sub-agent wake chain. The wake notification continues the work of the
+/// turn before it, so every response before the chain's last one — including a
+/// turn's once-plain final answer — is a step response on the shared spine.
+/// Only the last response (with nothing but its metrics after it) stays the
+/// plain final answer with left-margin metrics.
+fn group_wake_chain(blocks: &[Block], start: usize, end: usize, out: &mut Vec<Group>) {
+    let mut final_text = None;
+    let mut activity_after = false;
+    for k in (start..end).rev() {
+        match &blocks[k] {
+            Block::Text { text } if text.trim().is_empty() => {}
+            Block::Text { .. } => {
+                if !activity_after {
+                    final_text = Some(k);
+                }
+                break;
+            }
+            Block::TurnMetrics { .. } => {}
+            Block::Tool(_) | Block::Thinking { .. } => activity_after = true,
+            Block::Notification { .. } => {
+                if is_wake_notification(&blocks[k]) {
+                    activity_after = true;
+                }
+            }
+            _ => activity_after = true,
+        }
+    }
+    let split = final_text.unwrap_or(end);
+    let mut run: Vec<usize> = Vec::new();
+    for k in start..split {
+        if matches!(&blocks[k], Block::Text { text } if text.trim().is_empty()) {
+            continue;
+        }
+        run.push(k);
+    }
+    flush_run(&mut run, out);
+    if let Some(f) = final_text {
+        out.push(Group::One(f));
+        for k in (f + 1)..end {
+            if matches!(&blocks[k], Block::Text { text } if text.trim().is_empty()) {
+                continue;
+            }
+            out.push(Group::One(k));
+        }
+    }
+}
+
+/// Collect each conversation segment into groups. A normal user turn keeps its
+/// final response outside as the readable answer; a sub-agent wake chain keeps
+/// every step/response/wake row and its intermediate metrics on one spine while
+/// its final response stays plain.
 fn group(blocks: &[Block]) -> Vec<Group> {
     let mut out: Vec<Group> = Vec::new();
     let mut i = 0usize;
     while i < blocks.len() {
-        if matches!(
-            blocks[i],
-            Block::User { .. }
-                | Block::Notice { .. }
-                | Block::Divider { .. }
-                | Block::TurnMetrics { .. }
-        ) {
-            out.push(Group::One(i));
-            i += 1;
-            continue;
+        match &blocks[i] {
+            Block::User { .. } | Block::Notice { .. } | Block::Divider { .. } => {
+                out.push(Group::One(i));
+                i += 1;
+                continue;
+            }
+            Block::Notification { .. } if !is_wake_notification(&blocks[i]) => {
+                out.push(Group::One(i));
+                i += 1;
+                continue;
+            }
+            _ => {}
         }
         let start = i;
         let mut end = i;
-        let mut wake_turn = false;
-        while end < blocks.len()
-            && !matches!(
-                blocks[end],
-                Block::User { .. }
-                    | Block::Notice { .. }
-                    | Block::Divider { .. }
-                    | Block::TurnMetrics { .. }
-            )
-        {
-            wake_turn |= is_wake_notification(&blocks[end]);
+        while end < blocks.len() {
+            let boundary = match &blocks[end] {
+                Block::User { .. } | Block::Notice { .. } | Block::Divider { .. } => true,
+                Block::Notification { .. } => !is_wake_notification(&blocks[end]),
+                _ => false,
+            };
+            if boundary {
+                break;
+            }
             end += 1;
         }
-        let metrics = if end < blocks.len() && matches!(blocks[end], Block::TurnMetrics { .. }) {
-            Some(end)
+        if (start..end).any(|k| is_wake_notification(&blocks[k])) {
+            group_wake_chain(blocks, start, end, &mut out);
         } else {
-            None
-        };
-        if wake_turn {
-            let mut run: Vec<usize> = Vec::new();
-            for (k, block) in blocks.iter().enumerate().take(end).skip(start) {
-                match block {
-                    Block::Notification { text, .. }
-                        if super::blocks::sub_agent_notification_parts(text).is_none() =>
-                    {
-                        flush_run(&mut run, &mut out);
-                        out.push(Group::One(k));
-                    }
-                    Block::Text { text, .. } if text.trim().is_empty() => {}
-                    _ => run.push(k),
-                }
-            }
-            if let Some(m) = metrics {
-                run.push(m);
-            }
-            flush_run(&mut run, &mut out);
-            i = if metrics.is_some() { end + 1 } else { end };
-        } else {
-            group_normal_range(blocks, start, end, &mut out);
-            if let Some(m) = metrics {
-                out.push(Group::One(m));
-                i = end + 1;
-            } else {
-                i = end;
-            }
+            group_normal_segment(blocks, start, end, &mut out);
         }
+        i = end;
     }
     out
 }
@@ -16030,26 +16079,30 @@ mod tests {
                 .iter()
                 .filter(|l| l.trim_start().starts_with("● Response"))
                 .count(),
-            2,
-            "every wake-turn text is a Response item: {joined}"
+            1,
+            "only the intermediate wake response is a step Response: {joined}"
         );
         assert!(
-            lines.iter().any(|l| l.starts_with("  │   Saya izinkan.")),
-            "{joined}"
+            lines.iter().any(|l| l.starts_with("      Saya izinkan.")),
+            "intermediate wake response stays inside the spine: {joined}"
         );
         assert!(
-            lines
+            lines.iter().any(|l| l.starts_with("Kedua izin selesai.")),
+            "the last wake response is the plain final answer: {joined}"
+        );
+        assert!(
+            !lines
                 .iter()
                 .any(|l| l.starts_with("  │   Kedua izin selesai.")),
-            "{joined}"
+            "final response must not be a Response step: {joined}"
         );
         assert!(
-            lines.iter().any(|l| l.starts_with("  │   ✾ Worked for 5s")),
-            "wake metrics must indent inside the spine: {joined}"
+            lines.iter().any(|l| l.starts_with("  ✾ Worked for 5s")),
+            "final wake metrics stay at the left margin: {joined}"
         );
         assert!(
-            !lines.iter().any(|l| l.starts_with("  ✾ Worked for")),
-            "wake metrics leaked outside the spine: {joined}"
+            !lines.iter().any(|l| l.starts_with("  │   ✾ Worked for")),
+            "final wake metrics must not leak into the spine: {joined}"
         );
 
         // A normal user turn keeps its final answer plain and metrics at the left.
@@ -16084,6 +16137,99 @@ mod tests {
                 .iter()
                 .any(|l| l.starts_with("  ✾ Worked for 2s")),
             "{normal_joined}"
+        );
+    }
+
+    #[test]
+    fn sub_agent_wake_makes_the_previous_final_a_step_before_the_notification() {
+        let mut app = test_app();
+        app.blocks
+            .push(Block::of(tool("spawn_sub_agent", ToolState::Ok)));
+        app.blocks.push(Block::Thinking {
+            text: "spawn worker".into(),
+            open: false,
+            tokens: None,
+            chase: None,
+            round: None,
+        });
+        app.blocks.push(Block::Text {
+            text: "Sub-agent sudah dijalankan; menunggu notifikasi.".into(),
+        });
+        app.blocks.push(Block::TurnMetrics {
+            duration_ms: 23_000,
+            tok_in: 27_300,
+            tok_out: 911,
+            steps: 1,
+            status: "done".into(),
+            completed_at_ms: 1_700_000_000_000,
+        });
+        app.blocks.push(Block::Notification {
+            text: "<system_notification>\nSub-agent freelance-surveyor (m, id sa_1) finished (done) in 8 step(s). Log: /tmp/x.log\nSummary:\nLaporan selesai.\n</system_notification>".into(),
+            time: Some("18:14".into()),
+            open: false,
+        });
+        app.blocks.push(Block::Text {
+            text: "Sub-agent selesai; laporan lengkap sudah diterima.".into(),
+        });
+        app.blocks.push(Block::TurnMetrics {
+            duration_ms: 10_000,
+            tok_in: 15_800,
+            tok_out: 284,
+            steps: 0,
+            status: "done".into(),
+            completed_at_ms: 1_700_000_120_000,
+        });
+        let lines: Vec<String> = compose(&mut app, 30, 100)
+            .iter()
+            .map(|l| ansi::plain(l))
+            .collect();
+        let joined = lines.join("\n");
+        let response_at = lines
+            .iter()
+            .position(|l| l.trim_start().starts_with("● Response"))
+            .unwrap_or_else(|| panic!("step response missing:\n{joined}"));
+        let wake_at = lines
+            .iter()
+            .position(|l| l.contains("● freelance-surveyor"))
+            .unwrap_or_else(|| panic!("wake row missing:\n{joined}"));
+        let final_at = lines
+            .iter()
+            .position(|l| l.starts_with("Sub-agent selesai; laporan lengkap"))
+            .unwrap_or_else(|| panic!("plain final response missing:\n{joined}"));
+        assert!(
+            response_at < wake_at && wake_at < final_at,
+            "Response step must precede the wake notification and final answer:\n{joined}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.trim_start().starts_with("● Response"))
+                .count(),
+            1,
+            "only the pre-notification response is a step Response:\n{joined}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("  │   Sub-agent sudah dijalankan")),
+            "previous final answer becomes a spine step response:\n{joined}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("  │   ✾ Worked for 23s")),
+            "the pre-wake turn metrics move into the spine:\n{joined}"
+        );
+        assert!(
+            !lines.iter().skip(wake_at).any(|l| l.contains("● Response")),
+            "no Response step after the wake notification:\n{joined}"
+        );
+        assert!(
+            lines
+                .iter()
+                .skip(final_at)
+                .any(|l| l.starts_with("  ✾ Worked for 10s")),
+            "final response metrics stay at the left margin:\n{joined}"
         );
     }
 

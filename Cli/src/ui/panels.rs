@@ -159,11 +159,11 @@ fn hint(app: &App) -> String {
         Panel::Undo | Panel::Redo => String::new(),
         Panel::Rewind => "↑↓/wheel choose · Enter twice within 3s to rewind · Esc close".into(),
         Panel::Logs => {
-            "↑↓/wheel choose · Enter details · PgUp/PgDn read open details · /logs all|warn|error · Esc close"
+            "↑↓/wheel choose · Enter details · PgUp/PgDn read open details · ctrl+↓ jump to latest · /logs all|warn|error · Esc close"
                 .into()
         }
         Panel::Shells => {
-            "↑↓/wheel choose · Enter live output · PgUp/PgDn scroll output · Esc close".into()
+            "↑↓/wheel choose · Enter live output · PgUp/PgDn scroll output · ctrl+↓ jump to latest · Esc close".into()
         }
         // A panel with nothing to choose takes no keys, so the composer is still
         // live underneath it — which is what a person does next after reading
@@ -174,7 +174,7 @@ fn hint(app: &App) -> String {
         Panel::Link => "Alt+O open web · Alt+K copy destination · Esc close".into(),
         Panel::SubAgents => {
             if app.sub_agent_open.is_some() {
-                "↑↓/pgup/pgdn or wheel scroll · esc back to list".into()
+                "↑↓/pgup/pgdn or wheel scroll · ctrl+↓ jump to latest · esc back to list".into()
             } else {
                 "↑↓/wheel choose · enter open task & logs · esc close".into()
             }
@@ -1150,11 +1150,11 @@ fn logs_document(app: &App, width: usize) -> super::panel_view::Document {
     // at the tail had to walk the selection back to the very bottom before it
     // moved again.
     doc.follow_tail = true;
-    // With no detail open, a wheel step or a key carries the cursor mid-screen
-    // — the motion Undo, Rewind, Shells and Sub-agents already have — instead
-    // of walking it through the whole viewport before the view moves at all
-    // (owner, 2026-12-08).
-    doc.centre = app.log_open.is_empty();
+    // With or without a detail open, a wheel step or key carries the cursor
+    // mid-screen — the motion Settings, Undo, Rewind, Shells and Sub-agents
+    // share — instead of walking it through the viewport before the view moves
+    // (owner, 2026-12-08; aligned with Shells, 2026-12-16).
+    doc.centre = true;
     let mut out = title(
         "LOGS",
         "what happened behind the conversation, newest last",
@@ -1435,6 +1435,7 @@ fn pad_center(s: &str, col_w: usize) -> String {
 fn shells_document(app: &App, width: usize) -> super::panel_view::Document {
     let mut doc = super::panel_view::Document::reader();
     doc.centre = true;
+    doc.follow_tail = !app.shell_open.is_empty();
     let mut out = title(
         "SHELLS",
         "background shell processes in this session, newest first",
@@ -1571,8 +1572,7 @@ fn shells_document(app: &App, width: usize) -> super::panel_view::Document {
             hit,
         );
 
-        if app.shell_open.as_deref() == Some(entry.task_id.as_str()) {
-            doc.follow_tail = true;
+        if app.shell_open.contains(entry.task_id.as_str()) {
             let max_avail = width.saturating_sub(6).max(24);
             let closed_width = max_avail.min(76);
             let cmd_clean = entry.command.replace(['\r', '\n'], " ↵ ");
@@ -1658,12 +1658,12 @@ pub fn click_shell(app: &mut App, index: usize, d: &mut Driver) {
     let idx = index.min(entries.len().saturating_sub(1));
     if app.panel_row == idx {
         let id = entries[idx].task_id.clone();
-        app.shell_open = if app.shell_open.as_deref() == Some(id.as_str()) {
-            None
+        if app.shell_open.contains(&id) {
+            app.shell_open.remove(&id);
         } else {
             app.refresh_shells(d);
-            Some(id)
-        };
+            app.shell_open.insert(id);
+        }
     } else {
         app.panel_row = idx;
     }
@@ -1671,24 +1671,29 @@ pub fn click_shell(app: &mut App, index: usize, d: &mut Driver) {
 }
 
 pub fn wheel(app: &mut App, up: bool, multiplier: usize, d: &mut Driver) {
-    if (app.panel == Panel::Logs && app.log_open.is_empty())
-        || (app.panel == Panel::Shells && app.shell_open.is_none())
+    if app.panel == Panel::Shells {
+        let rows = shell_entries(app).len();
+        if rows > 0 {
+            let at = app.panel_row.min(rows - 1);
+            let to = if up {
+                at.saturating_sub(multiplier)
+            } else {
+                (at + multiplier).min(rows - 1)
+            };
+            if to != app.panel_row {
+                app.panel_row = to;
+                app.panel_view.reveal();
+            }
+        }
+        return;
+    }
+    if app.panel == Panel::Logs
         || (app.panel == Panel::SubAgents && app.sub_agent_open.is_none())
         || (matches!(app.panel, Panel::Undo | Panel::Redo) && app.undo_diff.is_none())
         || app.panel == Panel::Rewind
     {
         for _ in 0..multiplier {
             key(app, if up { &Key::Up } else { &Key::Down }, d);
-        }
-        if app.panel == Panel::Logs && up {
-            let shown_len = shown_logs(app).len();
-            let at = app.panel_row.min(shown_len.saturating_sub(1));
-            if at == 0 && shown_len <= 1 {
-                let rows =
-                    (super::runtime_configuration().number("ui.scroll_lines") as usize).max(1);
-                app.panel_view
-                    .scroll_by(true, rows.saturating_mul(multiplier));
-            }
         }
     } else {
         let rows = (super::runtime_configuration().number("ui.scroll_lines") as usize).max(1);
@@ -1817,41 +1822,12 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
     if app.panel == Panel::Shells {
         let entries = shell_entries(app);
         let rows = entries.len();
-        if app.shell_open.is_some() {
-            if matches!(key, Key::PageUp | Key::PageDown) {
-                let page = app.panel_view.page();
-                app.panel_view.scroll_by(*key == Key::PageUp, page);
-                return true;
-            }
-            if rows <= 1 {
-                match key {
-                    Key::Up => {
-                        app.panel_view.scroll_by(true, 1);
-                        return true;
-                    }
-                    Key::Down => {
-                        app.panel_view.scroll_by(false, 1);
-                        return true;
-                    }
-                    Key::Home => {
-                        app.panel_view.scroll_by(true, usize::MAX);
-                        return true;
-                    }
-                    Key::End => {
-                        app.panel_view.scroll_by(false, usize::MAX);
-                        return true;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let at = app.panel_row.min(rows.saturating_sub(1));
-        if app.shell_open.is_some()
-            && ((*key == Key::Up && at == 0) || (*key == Key::Down && at + 1 >= rows))
-        {
-            app.panel_view.scroll_by(*key == Key::Up, 1);
+        if !app.shell_open.is_empty() && matches!(key, Key::PageUp | Key::PageDown) {
+            let page = app.panel_view.page();
+            app.panel_view.scroll_by(*key == Key::PageUp, page);
             return true;
         }
+        let at = app.panel_row.min(rows.saturating_sub(1));
         let to = match key {
             Key::Up => Some(at.saturating_sub(1)),
             Key::Down => Some((at + 1).min(rows.saturating_sub(1))),
@@ -1861,12 +1837,13 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
             Key::End => Some(rows.saturating_sub(1)),
             Key::Enter => {
                 if let Some(entry) = entries.get(at) {
-                    app.shell_open = if app.shell_open.as_deref() == Some(entry.task_id.as_str()) {
-                        None
+                    let id = entry.task_id.clone();
+                    if app.shell_open.contains(&id) {
+                        app.shell_open.remove(&id);
                     } else {
                         app.refresh_shells(d);
-                        Some(entry.task_id.clone())
-                    };
+                        app.shell_open.insert(id);
+                    }
                 }
                 app.panel_view.reveal();
                 return true;
@@ -1891,12 +1868,6 @@ pub fn key(app: &mut App, key: &Key, d: &mut Driver) -> bool {
             return true;
         }
         let at = app.panel_row.min(rows.saturating_sub(1));
-        if !app.log_open.is_empty()
-            && ((*key == Key::Up && at == 0) || (*key == Key::Down && at + 1 >= rows))
-        {
-            app.panel_view.scroll_by(*key == Key::Up, 1);
-            return true;
-        }
         let to = match key {
             Key::Up => Some(at.saturating_sub(1)),
             Key::Down => Some((at + 1).min(rows.saturating_sub(1))),
@@ -2486,7 +2457,7 @@ mod tests {
 
         // Enter opens live output box for selected shell
         assert!(key(&mut app, &Key::Enter, &mut d));
-        assert_eq!(app.shell_open.as_deref(), Some("bg_run1"));
+        assert!(app.shell_open.contains("bg_run1"));
         let open_out = text(render(&app, 100).lines);
         assert!(open_out.contains("Bash"), "{open_out}");
         assert!(
@@ -2495,6 +2466,17 @@ mod tests {
         );
         assert!(open_out.contains("$ npm run dev"), "{open_out}");
         assert!(open_out.contains("Listening on port 3000"), "{open_out}");
+
+        // Multiple shells can stay open at once: Down chooses another shell,
+        // Enter opens its output without closing the first one.
+        assert!(key(&mut app, &Key::Down, &mut d));
+        assert_eq!(app.panel_row, 1);
+        assert!(key(&mut app, &Key::Enter, &mut d));
+        assert_eq!(app.shell_open.len(), 2, "multi-open keeps both details");
+        assert!(app.shell_open.contains("bg_run1") && app.shell_open.contains("bg_done1"));
+        let multi_out = text(render(&app, 100).lines);
+        assert!(multi_out.contains("$ npm run dev"), "{multi_out}");
+        assert!(multi_out.contains("$ cargo check"), "{multi_out}");
 
         // Verify relative box width expands on wide screen when content is wide
         app.shells_detail[0]["tail"] = json!("X".repeat(120));
@@ -2507,13 +2489,17 @@ mod tests {
             "box must expand relatively on wider panel (narrow={narrow_max_line}, wide={wide_max_line})"
         );
 
-        // Second Enter closes it again
+        // Enter closes only the selected shell's box; the other stays open.
         assert!(key(&mut app, &Key::Enter, &mut d));
-        assert!(app.shell_open.is_none());
+        assert_eq!(app.shell_open.len(), 1);
+        assert!(app.shell_open.contains("bg_run1") && !app.shell_open.contains("bg_done1"));
+        assert!(key(&mut app, &Key::Up, &mut d));
+        assert!(key(&mut app, &Key::Enter, &mut d));
+        assert!(app.shell_open.is_empty());
     }
 
     #[test]
-    fn shells_single_long_open_output_scrolls_with_wheel_and_arrows() {
+    fn shells_wheel_and_arrows_choose_shell_while_pgdn_scrolls_open_output() {
         let mut d = super::super::test_driver("shells-single-scroll");
         let mut app = configured();
         app.panel = Panel::Shells;
@@ -2534,29 +2520,80 @@ mod tests {
             "shell": "Bash",
             "prompt": "$"
         })];
-        app.shell_open = Some("bg_only".into());
+        app.shell_open.insert("bg_only".into());
         let doc = document(&app, 80);
         let initial_top = app.panel_view.top(Panel::Shells, &doc, 80, 18);
         assert_eq!(initial_top, 0);
 
-        // Wheel down and Down arrow must scroll down through the long open output
+        // Wheel/↑↓ belong to the shell list (chevron centred like Settings ›
+        // Models), not to scrolling the open output document.
         wheel(&mut app, false, 3, &mut d);
         let after_wheel = app.panel_view.top(Panel::Shells, &doc, 80, 18);
-        assert!(
-            after_wheel > 0,
-            "wheel down must advance viewport top: {after_wheel}"
-        );
+        assert_eq!(after_wheel, 0, "wheel must not scroll the document");
 
         assert!(key(&mut app, &Key::Down, &mut d));
         let after_down = app.panel_view.top(Panel::Shells, &doc, 80, 18);
+        assert_eq!(after_down, 0, "Down arrow must not scroll the output");
+
+        // PgDn reads the long output.
+        assert!(key(&mut app, &Key::PageDown, &mut d));
+        let after_page = app.panel_view.top(Panel::Shells, &doc, 80, 18);
         assert!(
-            after_down > after_wheel,
-            "Down arrow must scroll further: {after_down}"
+            after_page > 0,
+            "PageDown must advance through the open output: {after_page}"
         );
 
-        assert!(key(&mut app, &Key::End, &mut d));
-        let at_end = app.panel_view.top(Panel::Shells, &doc, 80, 18);
-        assert!(at_end > after_down, "End key must reach bottom: {at_end}");
+        // Ctrl+↓ (through the app key path) goes back to the latest/bottom row.
+        app.on_key(Key::CtrlDown, &mut d);
+        let doc = document(&app, 80);
+        let latest = app.panel_view.top(Panel::Shells, &doc, 80, 18);
+        assert!(latest > after_page, "Ctrl+↓ must jump to the bottom/latest");
+        assert!(app.panel_view.at_latest());
+    }
+
+    #[test]
+    fn shells_wheel_keeps_the_chevron_centred_while_details_are_open() {
+        let mut d = super::super::test_driver("shells-chevron");
+        let mut app = configured();
+        app.panel = Panel::Shells;
+        app.shells_detail = (0..12)
+            .map(|i| {
+                json!({
+                    "task_id": format!("bg_{i}"),
+                    "pid": 1000 + i,
+                    "command": "echo hi",
+                    "out_file": format!("/tmp/bg_{i}.txt"),
+                    "started_at": 1000 + i,
+                    "finished_at": null,
+                    "status": "running",
+                    "exit_code": null,
+                    "tail": (0..20).map(|n| format!("bg{i} out {n}")).collect::<Vec<_>>().join("\n"),
+                    "shell": "Bash",
+                    "prompt": "$"
+                })
+            })
+            .collect();
+        app.shell_open.insert("bg_0".into());
+        let doc = document(&app, 80);
+        let top0 = app.panel_view.top(Panel::Shells, &doc, 80, 14);
+        let focus_row =
+            |doc: &super::super::panel_view::Document| doc.focus.as_ref().unwrap().start;
+        assert!(app.panel_row == 0);
+        assert!(focus_row(&doc) >= top0 && focus_row(&doc) < top0 + 14);
+
+        wheel(&mut app, false, 3, &mut d);
+        assert_eq!(app.panel_row, 3, "wheel moves the shell selection");
+        let doc = document(&app, 80);
+        let top1 = app.panel_view.top(Panel::Shells, &doc, 80, 14);
+        let screen_row = focus_row(&doc) - top1;
+        assert!(
+            screen_row >= 4 && screen_row <= 9,
+            "chevron stays around the viewport centre: row {screen_row} (top {top1})"
+        );
+        assert!(
+            app.shell_open.contains("bg_0"),
+            "open detail survives moving selection"
+        );
     }
 
     #[test]
@@ -2898,7 +2935,7 @@ mod tests {
         let closed = shells_document(&app, 80);
         assert!(!closed.follow_tail);
 
-        app.shell_open = Some("bg_tail".into());
+        app.shell_open.insert("bg_tail".into());
         let open_shell = shells_document(&app, 80);
         assert!(open_shell.follow_tail);
         assert!(open_shell.from_top);

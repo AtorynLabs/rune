@@ -1351,16 +1351,28 @@ fn paint_prompt(prev: &mut Vec<String>, frame: &[String]) {
     *prev = frame.to_vec();
 }
 
+/// The loading frame for `-resume <session>`: none during a live-update
+/// handover, whose own `Finishing update…` frame owns that transition.
+pub(super) fn resume_loading_label(session: i64, during_update: bool) -> Option<String> {
+    (!during_update).then(|| format!("Loading session #{session}…"))
+}
+
 /// Resolve which workspace `-resume <session>` opens.
 ///
 /// Returns `Some((project, term))` when the resume may proceed — the caller
 /// keeps the already-entered terminal, so no second transition flashes — and
 /// `None` when the person chose to stay where they are. A pipe (no terminal)
 /// gets a sentence naming both folders instead of a host that cannot start.
+///
+/// During a live-update handover the window is still in the session it was
+/// already in: a separate `Loading session #…` frame here would only flash
+/// before the update's own `Finishing update…` state, so the lookup runs
+/// without its own transition.
 pub fn resume_workspace(
     d: &mut Driver,
     session: i64,
     current: String,
+    during_update: bool,
 ) -> Result<Option<(String, Option<term::Term>)>, String> {
     if !term::is_tty() {
         let Some(belongs) = session_project(d, session)? else {
@@ -1375,13 +1387,17 @@ pub fn resume_workspace(
     super::theme::init();
     term::guard_panics();
     let term = term::enter_or_report(true)?;
-    let looked = super::draw::run_with_loading_transition(
-        Some(&term),
-        &format!("Loading session #{session}…"),
-        Duration::ZERO,
-        Duration::from_millis(80),
-        || session_project(d, session),
-    );
+    let looked = if let Some(label) = resume_loading_label(session, during_update) {
+        super::draw::run_with_loading_transition(
+            Some(&term),
+            &label,
+            Duration::ZERO,
+            Duration::from_millis(80),
+            || session_project(d, session),
+        )
+    } else {
+        session_project(d, session)
+    };
     let belongs = match looked {
         Ok(found) => found,
         Err(e) => {
@@ -2133,5 +2149,18 @@ mod tests {
         assert!(!same_workspace("/a/b", "/a/b/c"));
         // A path that is gone cannot be canonicalized, so it equals itself.
         assert!(same_workspace("/definitely/gone", "/definitely/gone"));
+    }
+
+    #[test]
+    fn live_update_resume_skips_the_loading_session_frame() {
+        assert_eq!(
+            resume_loading_label(42, false).as_deref(),
+            Some("Loading session #42…")
+        );
+        assert_eq!(
+            resume_loading_label(42, true),
+            None,
+            "an update handover must go straight to the Finishing update label"
+        );
     }
 }

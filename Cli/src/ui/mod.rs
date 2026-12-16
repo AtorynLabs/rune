@@ -592,8 +592,8 @@ pub struct App {
     pub running_shells: usize,
     /// Detailed background shell entries (including live output tail) for `/shells`.
     pub shells_detail: Vec<Value>,
-    /// Task ID whose live output box is expanded inside `/shells`.
-    pub shell_open: Option<String>,
+    /// Task IDs whose live output boxes are expanded inside `/shells` (multiple open).
+    pub shell_open: std::collections::HashSet<String>,
     /// Live and recent sub-agents in this session (`/sub-agent`).
     pub sub_agents: Vec<runeengine::proto::SubAgentSummary>,
     /// Sub-agent ID currently opened in `/sub-agent` detail view.
@@ -932,8 +932,11 @@ pub fn run_with_term(
         None => Some(term::enter_or_report(initial_limits.mouse())?),
     };
 
-    let (startup_label, show_after, min_dwell) =
-        startup_loading_spec(resume, branch.as_deref(), handed.is_some());
+    let (startup_label, show_after, min_dwell) = startup_loading_spec(
+        resume,
+        branch.as_deref(),
+        handed.is_some() || refused.is_some(),
+    );
     let handed_token = handed.as_ref().and_then(|w| w.draft.clone());
     #[cfg(not(test))]
     let is_handover = handed.is_some();
@@ -1769,15 +1772,39 @@ fn startup_loading_spec(
     (label, Duration::ZERO, min_dwell)
 }
 
+/// The old window's label while it hands over to the installed build. The new
+/// version comes from the installed binary's own `-upgrade-check`; without it
+/// the generic label is kept.
+fn updating_rune_label(old: &str, new: Option<&str>) -> String {
+    match new.filter(|v| !v.is_empty() && *v != old) {
+        Some(new) => format!("Updating Rune {old} > {new}…"),
+        None => "Updating Rune…".to_string(),
+    }
+}
+
+#[cfg(not(test))]
+fn installed_rune_version(_d: &Driver) -> Option<String> {
+    let exe = crate::build::installed().ok()?;
+    crate::build::version_of(&exe)
+}
+
+#[cfg(test)]
+fn installed_rune_version(_d: &Driver) -> Option<String> {
+    None
+}
+
 fn start_reconnect(app: &mut App, d: &mut Driver, tx: &Sender<Msg>, session: i64, upgrading: bool) {
     if Some(session) != app.session || d.reconnecting {
         return;
     }
     d.begin_reconnect();
     let label = if upgrading {
-        "Updating Rune…"
+        updating_rune_label(
+            runeengine::DISPLAY_VERSION,
+            installed_rune_version(d).as_deref(),
+        )
     } else {
-        "Reconnecting session…"
+        "Reconnecting session…".to_string()
     };
     app.begin_transition(label, Duration::from_millis(260));
     app.note("Activating the installed Rune release; reconnecting…");
@@ -2124,7 +2151,7 @@ impl App {
             background_tasks: Vec::new(),
             running_shells: 0,
             shells_detail: Vec::new(),
-            shell_open: None,
+            shell_open: std::collections::HashSet::new(),
             sub_agents: Vec::new(),
             sub_agent_open: None,
             viewing_sub_agent: None,
@@ -2981,7 +3008,7 @@ impl App {
             .filter(|t| matches!(t.status.as_str(), "running" | "waiting"))
             .count();
         self.shells_detail.clear();
-        self.shell_open = None;
+        self.shell_open.clear();
         self.sub_agents = serde_json::from_value(view["sub_agents"].clone()).unwrap_or_default();
         self.sub_agent_open = None;
         if let Some(sa_val) = view.get("sub_agent").filter(|v| !v.is_null()) {
@@ -3720,7 +3747,7 @@ impl App {
         self.show_panel(Panel::Shells);
         self.begin_panel_loading("Loading shells…");
         self.shells_detail.clear();
-        self.shell_open = None;
+        self.shell_open.clear();
         self.panel_row = 0;
         self.shells_refresh_due = false;
         if let Some(sa_id) = self.viewing_sub_agent.clone() {
@@ -3961,7 +3988,7 @@ impl App {
         self.background_tasks.clear();
         self.running_shells = 0;
         self.shells_detail.clear();
-        self.shell_open = None;
+        self.shell_open.clear();
         self.sub_agents.clear();
         self.sub_agent_open = None;
         self.logs.clear();
@@ -6160,13 +6187,15 @@ impl App {
                 if let Some(running) = data["running"].as_u64() {
                     self.running_shells = running as usize;
                 }
-                if first_load && self.shell_open.is_none() {
+                if first_load && self.shell_open.is_empty() {
                     if let Some(first_live) = self
                         .shells_detail
                         .iter()
                         .find(|s| matches!(s["status"].as_str(), Some("running" | "waiting")))
                     {
-                        self.shell_open = first_live["task_id"].as_str().map(String::from);
+                        if let Some(id) = first_live["task_id"].as_str() {
+                            self.shell_open.insert(id.to_string());
+                        }
                     }
                 }
                 self.transcript_dirty = true;
@@ -7944,11 +7973,35 @@ mod wheel_tests {
             joined.contains("● web-b  All files updated and verified."),
             "{joined}"
         );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.trim_start().starts_with("● Response"))
+                .count(),
+            2,
+            "responses before each wake notification are step Responses: {joined}"
+        );
         assert!(
             lines
                 .iter()
-                .any(|line| line.starts_with("  ✾ Worked for 1s")),
-            "normal turn metrics stay at the left margin: {joined}"
+                .any(|line| line.starts_with("  │   final biasa")),
+            "previous final answer becomes a step response: {joined}"
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("  │   izinkan")),
+            "intermediate wake answer becomes a step response: {joined}"
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("selesai")),
+            "last wake answer stays the plain final response: {joined}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("  ✾ Worked for 1s"))
+                .count(),
+            1,
+            "only the final response metrics stay at the left margin: {joined}"
         );
         assert_eq!(
             lines
@@ -7956,12 +8009,12 @@ mod wheel_tests {
                 .filter(|line| line.starts_with("  │   ✾ Worked for 1s"))
                 .count(),
             2,
-            "both wake turns indent their metrics inside the spine: {joined}"
+            "pre-final wake chain metrics indent inside the spine: {joined}"
         );
     }
 
     #[test]
-    fn live_sub_agent_wake_draws_once_with_spine_and_indented_metrics() {
+    fn live_sub_agent_wake_draws_once_with_plain_final_response_and_left_metrics() {
         let mut app = App::for_test();
         let session = app.session.unwrap();
         let wake = "<system_notification>\nSub-agent web-a (m, id sa_1) requires your approval via sub_agent_approval (request_id: sap_1):\nTool: search_text\nPreview: search for \"anchor\"\nReason: outside scope\n</system_notification>";
@@ -8019,16 +8072,22 @@ mod wheel_tests {
             "{joined}"
         );
         assert!(
-            lines
-                .iter()
-                .any(|line| line.starts_with("  │   Saya izinkan.")),
-            "wake response body uses the timeline spine: {joined}"
+            lines.iter().any(|line| line.starts_with("Saya izinkan.")),
+            "the wake turn's final response is plain: {joined}"
         );
         assert!(
-            lines
+            !lines.iter().any(|line| line.contains("● Response")),
+            "no Response step when the wake turn ends in its final answer: {joined}"
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("  ✾ Worked for ")),
+            "wake final metrics stay at the left margin: {joined}"
+        );
+        assert!(
+            !lines
                 .iter()
                 .any(|line| line.starts_with("  │   ✾ Worked for ")),
-            "wake metrics indent inside the timeline: {joined}"
+            "no indented metrics for a final plain response: {joined}"
         );
     }
 
@@ -8904,6 +8963,15 @@ mod wave3_tests {
         );
         assert_eq!(show_after, Duration::from_millis(120));
         assert_eq!(min_dwell, Duration::ZERO);
+        assert_eq!(
+            updating_rune_label("0.13.1", Some("0.13.2")),
+            "Updating Rune 0.13.1 > 0.13.2…"
+        );
+        assert_eq!(updating_rune_label("0.13.1", None), "Updating Rune…");
+        assert_eq!(
+            updating_rune_label("0.13.1", Some("0.13.1")),
+            "Updating Rune…"
+        );
 
         let (label_resume, show_resume, dwell_resume) = startup_loading_spec(Some(42), None, false);
         assert_eq!(label_resume, "Loading session #42…");

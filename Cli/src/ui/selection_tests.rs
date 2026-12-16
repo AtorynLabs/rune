@@ -367,7 +367,7 @@ fn shells_panel_drag_copy_excludes_box_borders_and_keeps_output_verbatim() {
     let mut app = App::for_test();
     app.panel = Panel::Shells;
     app.running_shells = 1;
-    app.shell_open = Some("sh_1".into());
+    app.shell_open.insert("sh_1".into());
     app.shells_detail = vec![serde_json::json!({
         "task_id": "sh_1",
         "command": "echo hello | cat",
