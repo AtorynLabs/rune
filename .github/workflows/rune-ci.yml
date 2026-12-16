@@ -13,13 +13,15 @@ on:
         type: boolean
         default: false
 
-# No write token, deployment, live credentials, or pull_request_target.
+# Least privilege: read-only by default; the tag-only GitHub Release job gets
+# contents: write + actions: read. No deployment, live credentials, or
+# pull_request_target.
 permissions:
   contents: read
 
 concurrency:
   group: rune-ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   computer-use-e2e:
@@ -337,7 +339,6 @@ jobs:
 
       - name: Build release (arm64)
         if: always()
-        continue-on-error: true
         run: |
           cargo build --release --locked -p runecli --target aarch64-pc-windows-msvc
           sha=$(git rev-parse --short=7 HEAD)
@@ -345,6 +346,10 @@ jobs:
             echo "arm64 Windows binary lacks commit $sha" >&2
             exit 1
           }
+
+      - name: Trim cache inputs
+        if: always()
+        run: rm -rf target/test-tmp || true
 
       - name: Save build cache
         if: always()
@@ -547,6 +552,10 @@ jobs:
             esac
           done
 
+      - name: Trim cache inputs
+        if: always()
+        run: rm -rf target/test-tmp || true
+
       - name: Save build cache
         if: always()
         # actions/cache v6.1.0
@@ -571,6 +580,89 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  # One immutable GitHub Release per version tag: all platform binaries built
+  # by the same green tag run, plus checksums. GitHub also records the source
+  # archive for the tag. Only this tag-only job may write repository contents.
+  github-release:
+    name: GitHub Release (${{ github.ref_name }})
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [quality, computer-use-e2e, linux-release, windows, macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+
+      - name: Verify tag matches Cargo.toml version
+        run: |
+          version="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p}' Cargo.toml | head -1)"
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match workspace version ${version}" >&2
+            exit 1
+          fi
+
+      - name: Download CI binaries
+        # actions/download-artifact v7.0.0
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          pattern: rune-*
+          path: dist
+
+      - name: Package per-version files
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p release
+          chmod 0755 \
+            dist/rune-linux-gnu-x86_64/rune \
+            dist/rune-linux-musl-x86_64/rune \
+            dist/rune-linux-gnu-aarch64/rune \
+            dist/rune-linux-musl-aarch64/rune \
+            dist/rune-macos/release/rune \
+            dist/rune-macos/x86_64-apple-darwin/release/rune
+          tar -czf "release/rune-${version}-linux-x86_64-gnu.tar.gz" -C dist/rune-linux-gnu-x86_64 rune
+          tar -czf "release/rune-${version}-linux-x86_64-musl.tar.gz" -C dist/rune-linux-musl-x86_64 rune
+          tar -czf "release/rune-${version}-linux-aarch64-gnu.tar.gz" -C dist/rune-linux-gnu-aarch64 rune
+          tar -czf "release/rune-${version}-linux-aarch64-musl.tar.gz" -C dist/rune-linux-musl-aarch64 rune
+          tar -czf "release/rune-${version}-macos-aarch64.tar.gz" -C dist/rune-macos/release rune
+          tar -czf "release/rune-${version}-macos-x86_64.tar.gz" -C dist/rune-macos/x86_64-apple-darwin/release rune
+          python3 -I - <<'PY'
+          import os, zipfile
+          version = os.environ["GITHUB_REF_NAME"][1:]
+          for arch, src in [
+              ("x86_64", "dist/rune-windows/release/rune.exe"),
+              ("aarch64", "dist/rune-windows/aarch64-pc-windows-msvc/release/rune.exe"),
+          ]:
+              out = f"release/rune-{version}-windows-{arch}.zip"
+              with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+                  info = zipfile.ZipInfo("rune.exe")
+                  info.compress_type = zipfile.ZIP_DEFLATED
+                  info.external_attr = 0o755 << 16
+                  with open(src, "rb") as f:
+                      z.writestr(info, f.read())
+          PY
+          (cd release && sha256sum -- rune-* > SHA256SUMS)
+          cat release/SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber release/*
+          else
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "Rune ${version}" --generate-notes release/*
+          fi
 
   # The installers end to end (Website/Tools/stage_test_release.py, the real
   # website, install.sh/install.ps1) are no longer run here: this repository
