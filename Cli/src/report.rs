@@ -48,9 +48,19 @@ pub fn format_runtime_error(msg: &str) -> String {
 // Version
 // ---------------------------------------------------------------------------
 
+fn display_target(target: &str) -> String {
+    let parts: Vec<&str> = target.split('-').collect();
+    if parts.len() >= 3 && parts[1] == "unknown" {
+        format!("{}-{}", parts[0], parts[2..].join("-"))
+    } else {
+        target.to_string()
+    }
+}
+
 pub fn version(check_update: bool, force_json: bool) {
     let ver = runeengine::DISPLAY_VERSION;
-    let target = env!("RUNE_BUILD_TARGET");
+    let raw_target = env!("RUNE_BUILD_TARGET");
+    let target = display_target(raw_target);
     let commit = env!("RUNE_GIT_COMMIT");
     let update = if check_update {
         let sp = cli_ui::InlineSpinner::start("Checking for updates…");
@@ -82,7 +92,7 @@ pub fn version(check_update: bool, force_json: bool) {
         };
         print_json(&json!({
             "version": ver,
-            "target": target,
+            "target": target.as_str(),
             "commit": commit,
             "update": update_json,
         }));
@@ -3966,6 +3976,51 @@ mod tests {
         assert!(mcp_plain.contains("Source"));
         assert!(mcp_plain.contains("untrusted"));
         assert!(!mcp_plain.contains("Transport") && !mcp_plain.contains("stdio"));
+    }
+
+    #[test]
+    fn version_target_never_prints_unknown_vendor() {
+        assert_eq!(
+            display_target("x86_64-unknown-linux-gnu"),
+            "x86_64-linux-gnu"
+        );
+        assert_eq!(
+            display_target("x86_64-unknown-linux-musl"),
+            "x86_64-linux-musl"
+        );
+        assert_eq!(
+            display_target("aarch64-unknown-linux-gnu"),
+            "aarch64-linux-gnu"
+        );
+        assert_eq!(
+            display_target("aarch64-unknown-linux-musl"),
+            "aarch64-linux-musl"
+        );
+        assert_eq!(
+            display_target("x86_64-pc-windows-msvc"),
+            "x86_64-pc-windows-msvc"
+        );
+        assert_eq!(
+            display_target("aarch64-pc-windows-msvc"),
+            "aarch64-pc-windows-msvc"
+        );
+        assert_eq!(display_target("x86_64-apple-darwin"), "x86_64-apple-darwin");
+        assert_eq!(
+            display_target("aarch64-apple-darwin"),
+            "aarch64-apple-darwin"
+        );
+        for triple in [
+            "x86_64-unknown-linux-gnu",
+            "x86_64-unknown-linux-musl",
+            "aarch64-unknown-linux-gnu",
+            "aarch64-unknown-linux-musl",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+            "x86_64-apple-darwin",
+            "aarch64-apple-darwin",
+        ] {
+            assert!(!display_target(triple).contains("unknown"), "{triple}");
+        }
     }
 
     #[test]

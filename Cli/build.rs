@@ -42,15 +42,15 @@ fn git_commit() -> String {
             if !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return s;
             }
-            "unknown".to_string()
+            "local".to_string()
         }
-        _ => "unknown".to_string(),
+        _ => "local".to_string(),
     }
 }
 
 fn main() {
     println!("cargo:rerun-if-env-changed=RUNE_GIT_COMMIT");
-    let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown".to_string());
+    let target = std::env::var("TARGET").unwrap_or_else(|_| "local".to_string());
     let commit = git_commit();
     println!("cargo:rustc-env=RUNE_BUILD_TARGET={target}");
     println!("cargo:rustc-env=RUNE_GIT_COMMIT={commit}");
