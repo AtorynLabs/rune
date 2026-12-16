@@ -14,9 +14,11 @@ pub struct Document {
     pub focus: Option<Range<usize>>,
     pub from_top: bool,
     pub follow_tail: bool,
-    /// The draft overlay follows the caret's visual row, not the tail: its
-    /// live edge is the line being edited.
+    /// The draft overlay follows the caret's visual row while typing.
     pub follow_cursor: bool,
+    /// Last content row (before the panel's hint footer) for the one
+    /// "jump to latest" rule shared by reader panels and the main chat.
+    pub latest_row: Option<usize>,
     /// A revealed focus is set mid-screen, the rows scrolling under it, and
     /// stops when the document's end is drawn — the way Settings › Models
     /// moves. Otherwise a reveal scrolls only as far as the focus needs.
@@ -135,6 +137,7 @@ pub struct PanelView {
     focus_visible: bool,
     scrolled_up: bool,
     follow_cursor: bool,
+    at_latest: bool,
 }
 
 impl PanelView {
@@ -146,16 +149,23 @@ impl PanelView {
         self.reveal = true;
     }
 
-    /// Bring the caret's row back and resume following it (`Ctrl+↓`).
-    pub fn jump_to_focus(&mut self) {
-        self.reveal = true;
-        self.follow_cursor = true;
+    /// Jump the active reader/draft panel to its latest/bottom row and keep
+    /// following the bottom when the document grows. Never touches the chat.
+    pub fn jump_to_latest(&mut self) {
+        self.scroll = 0;
         self.scrolled_up = false;
         self.anchor = None;
+        self.follow_cursor = false;
+        self.reveal = false;
     }
 
+    #[cfg(test)]
     pub fn focus_visible(&self) -> bool {
         self.focus_visible
+    }
+
+    pub fn at_latest(&self) -> bool {
+        self.at_latest
     }
 
     pub fn scroll_by(&mut self, up: bool, rows: usize) {
@@ -253,6 +263,10 @@ impl PanelView {
             .focus
             .as_ref()
             .is_some_and(|focus| focus.start >= top && focus.start < top + viewport);
+        self.at_latest = match doc.latest_row {
+            Some(last) => last < top + viewport,
+            None => doc.sink.lines.len() <= top + viewport,
+        };
         // A manual scroll releases follow; returning until the caret row is
         // visible arms it again, exactly as the main chat's live edge does.
         if doc.follow_cursor && !self.follow_cursor && !was_focus_visible && self.focus_visible {

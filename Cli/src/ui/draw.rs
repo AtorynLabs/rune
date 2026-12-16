@@ -668,6 +668,7 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
         app.cursor_terminal = picker.caret;
         app.hits.clear();
         app.selection_rows.clear();
+        app.jump_hint = None;
         return lines;
     }
     let rows = rows.max(8) as usize;
@@ -683,6 +684,7 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
         let (sink, cursor) = super::settings::render_interactive(app, cols, rows);
         app.hits = sink.owner;
         app.cursor_terminal = cursor.map(|(r, c)| (r as u16, c as u16));
+        app.jump_hint = None;
         return finish_frame(app, sink.lines, sink.copy);
     }
 
@@ -1158,44 +1160,43 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
     finish_frame(app, lines, copy)
 }
 
-/// What the hint over the composer says while the conversation is scrolled
-/// away from its newest row (owner's wording).
+/// What the hint over the composer says while the conversation or a reader
+/// panel is scrolled away from its newest/bottom row (owner's wording).
 pub const JUMP_HINT: &str = "Press Ctrl+↓ Jump to latest";
-pub const DRAFT_JUMP_HINT: &str = "Press Ctrl+↓ Jump to cursor";
+
+/// Panels whose document shares the main chat's jump-to-latest rule.
+pub fn jumps_to_latest(panel: Panel) -> bool {
+    matches!(
+        panel,
+        Panel::Drafts
+            | Panel::Context
+            | Panel::Help
+            | Panel::Tasks
+            | Panel::Capabilities
+            | Panel::Link
+    )
+}
 
 fn jump_hint(app: &App, text_w: usize) -> Option<(String, u16, u16)> {
     let covered = app.pending.is_some() || app.questions.is_some() || app.mcp_input.is_some();
     if covered {
         return None;
     }
-    let (plain, label) = if app.panel == Panel::Drafts {
-        if app.panel_view.focus_visible() {
-            return None;
-        }
-        (
-            DRAFT_JUMP_HINT,
-            format!(
-                "{RESET} {MUTED}Press {ACCENT}{BOLD}Ctrl+↓{RESET}{MUTED} Jump to cursor{RESET} "
-            ),
-        )
-    } else if app.panel == Panel::None {
-        if app.scroll == 0 {
-            return None;
-        }
-        (
-            JUMP_HINT,
-            format!(
-                "{RESET} {MUTED}Press {ACCENT}{BOLD}Ctrl+↓{RESET}{MUTED} Jump to latest{RESET} "
-            ),
-        )
-    } else {
-        return None;
+    let show = match app.panel {
+        Panel::None => app.scroll > 0,
+        panel if jumps_to_latest(panel) => !app.panel_view.at_latest(),
+        _ => false,
     };
-    let width = ansi::width(plain);
+    if !show {
+        return None;
+    }
+    let width = ansi::width(JUMP_HINT);
     if width + 2 > text_w {
         return None;
     }
     let first = (text_w - width) / 2;
+    let label =
+        format!("{RESET} {MUTED}Press {ACCENT}{BOLD}Ctrl+↓{RESET}{MUTED} Jump to latest{RESET} ");
     Some((label, first as u16, width as u16))
 }
 
@@ -15217,7 +15218,16 @@ mod tests {
 
             app.panel = Panel::Help;
             let _ = compose(&mut app, 24, 140);
-            assert!(app.jump_hint.is_none(), "not over an overlay");
+            assert!(
+                app.jump_hint.is_some(),
+                "a long reader panel shows the same Jump to latest hint"
+            );
+            app.panel = Panel::Settings;
+            let _ = compose(&mut app, 24, 140);
+            assert!(
+                app.jump_hint.is_none(),
+                "selection panels keep their own navigation"
+            );
         }
     }
 

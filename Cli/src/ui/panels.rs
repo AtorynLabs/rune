@@ -31,10 +31,14 @@ pub fn document(app: &App, width: usize) -> super::panel_view::Document {
         Panel::Link => {
             let mut doc = super::panel_view::Document::plain(render(app, width));
             doc.from_top = true;
+            doc.latest_row = Some(doc.sink.lines.len().saturating_sub(1));
             return doc;
         }
         _ => return super::panel_view::Document::plain(render(app, width)),
     };
+    if doc.latest_row.is_none() {
+        doc.latest_row = Some(doc.sink.lines.len().saturating_sub(1));
+    }
     doc.append("hint", vec![String::new()]);
     doc.append("hint:body", paragraph(&hint(app), FAINT, 2, width));
     doc
@@ -165,7 +169,7 @@ fn hint(app: &App) -> String {
         // live underneath it — which is what a person does next after reading
         // one. See [`key`].
         Panel::Context => {
-            "wheel scroll · esc close · or just carry on typing".into()
+            "wheel scroll · ctrl+↓ jump to latest · esc close · or just carry on typing".into()
         }
         Panel::Link => "Alt+O open web · Alt+K copy destination · Esc close".into(),
         Panel::SubAgents => {
@@ -176,10 +180,11 @@ fn hint(app: &App) -> String {
             }
         }
         Panel::Drafts => {
-            "type below to edit live · wheel scroll · ctrl+↓ jump to cursor · ctrl+d or esc close".into()
+            "type below to edit live · wheel scroll · ctrl+↓ jump to latest · ctrl+d or esc close"
+                .into()
         }
         Panel::Tasks | Panel::Help | Panel::Capabilities => {
-            "wheel scroll · esc close · or just carry on typing".into()
+            "wheel scroll · ctrl+↓ jump to latest · esc close · or just carry on typing".into()
         }
         Panel::None => String::new(),
     }
@@ -700,11 +705,13 @@ fn drafts_document(app: &App, width: usize) -> super::panel_view::Document {
         width.saturating_sub(4),
     );
     let mut focus_row = body.lines.len();
+    let mut last_input_row = focus_row;
     if app.input.is_empty() {
         body.push(format!(
             "  {MUTED}(composer is empty — type below to compose){RESET}"
         ));
         focus_row = body.lines.len().saturating_sub(1);
+        last_input_row = focus_row;
     } else {
         let room = width.saturating_sub(4).max(1);
         let projection = super::editor::Projection::plain(&app.input);
@@ -720,6 +727,7 @@ fn drafts_document(app: &App, width: usize) -> super::panel_view::Document {
             } else {
                 body.push(format!("  {TEXT}{row}{RESET}"));
             }
+            last_input_row = body.lines.len().saturating_sub(1);
             if idx == caret_row {
                 focus_row = body.lines.len().saturating_sub(1);
             }
@@ -731,6 +739,8 @@ fn drafts_document(app: &App, width: usize) -> super::panel_view::Document {
     if focus_at < input_range.end {
         doc.focus = Some(focus_at..focus_at + 1);
     }
+    doc.latest_row = Some(input_range.start + last_input_row);
+    doc.follow_tail = true;
     doc.follow_cursor = true;
 
     doc

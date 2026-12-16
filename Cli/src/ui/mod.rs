@@ -4766,11 +4766,11 @@ impl App {
         self.scroll_anchor = None;
     }
 
-    /// Back to the draft panel's live edge: the caret's visual row, with
-    /// cursor follow resumed. Never touches the hidden transcript scroll.
-    pub fn jump_to_draft_caret(&mut self) {
+    /// Jump the active reader/draft panel to its latest/bottom row without
+    /// touching the hidden transcript scroll.
+    pub fn jump_panel_to_latest(&mut self) {
         self.glide = None;
-        self.panel_view.jump_to_focus();
+        self.panel_view.jump_to_latest();
     }
 
     /// Move through transcript history and invalidate the content anchor so the
