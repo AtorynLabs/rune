@@ -2577,8 +2577,8 @@ fn group_wake_chain(blocks: &[Block], start: usize, end: usize, out: &mut Vec<Gr
     }
     let split = final_text.unwrap_or(end);
     let mut run: Vec<usize> = Vec::new();
-    for k in start..split {
-        if matches!(&blocks[k], Block::Text { text } if text.trim().is_empty()) {
+    for (k, block) in blocks.iter().enumerate().take(split).skip(start) {
+        if matches!(block, Block::Text { text } if text.trim().is_empty()) {
             continue;
         }
         run.push(k);
@@ -2586,8 +2586,8 @@ fn group_wake_chain(blocks: &[Block], start: usize, end: usize, out: &mut Vec<Gr
     flush_run(&mut run, out);
     if let Some(f) = final_text {
         out.push(Group::One(f));
-        for k in (f + 1)..end {
-            if matches!(&blocks[k], Block::Text { text } if text.trim().is_empty()) {
+        for (k, block) in blocks.iter().enumerate().take(end).skip(f + 1) {
+            if matches!(block, Block::Text { text } if text.trim().is_empty()) {
                 continue;
             }
             out.push(Group::One(k));

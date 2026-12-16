@@ -2587,7 +2587,7 @@ mod tests {
         let top1 = app.panel_view.top(Panel::Shells, &doc, 80, 14);
         let screen_row = focus_row(&doc) - top1;
         assert!(
-            screen_row >= 4 && screen_row <= 9,
+            (4..=9).contains(&screen_row),
             "chevron stays around the viewport centre: row {screen_row} (top {top1})"
         );
         assert!(
