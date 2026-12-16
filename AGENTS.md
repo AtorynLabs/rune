@@ -14,7 +14,7 @@
 - Runtime config / storage: `rune -config check|explain` | `rune -storage [list|prune]`
 
 ### Testing (GitHub Actions-first; keep local light)
-- Primary gate: Rune CI on GitHub Actions. Push a commit/branch/PR, or run `gh workflow run rune-ci.yml --ref main`; full cross-platform suites (workspace tests, clippy, fmt, PTY, GUI/browser E2E, Linux release images) run there. Wait for CI green and report the run id.
+- Primary gate: Rune CI on GitHub Actions. Push/PR runs the Rust quality gate + GUI/browser E2E matrix; `gh workflow run rune-ci.yml --ref main` (or a `rune/*` branch / `v*` tag) runs the full cross-platform release matrix (Linux release images, macOS, Windows). Wait for CI green and report the run id.
 - Local quick loop only: `cargo test -p runecli <filter>` / `cargo test -p runeengine <filter>` for the affected regression tests; do not run full workspace tests, full clippy/RunPTY/E2E, or release builds locally by default.
 - Cross-check targets (CI-owned when needed): `scripts/xcheck.sh <triple> clippy ...`
 - Git policy check (fast/light): `python3 scripts/check_git_policy.py --check-tracked && python3 -B scripts/test_git_policy.py`
