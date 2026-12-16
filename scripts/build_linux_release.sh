@@ -57,12 +57,17 @@ else
   prepare=':'
 fi
 
+# Compute short SHA on the host so the build image needs no Git and no
+# dubious-ownership exception for the mounted repository.
+commit=$(git -C "$root" rev-parse --short=7 HEAD 2>/dev/null || true)
+
 docker run --rm \
   -v "$root:/work" -w /work \
   -e HOME="/work/$cache" \
   -e CARGO_HOME="/work/$cache/cargo" \
   -e RUSTUP_HOME="/work/$cache/rustup" \
   -e CARGO_TARGET_DIR="/work/$out" \
+  -e RUNE_GIT_COMMIT="$commit" \
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
   "$image" sh -euc "
     $prepare
@@ -82,4 +87,11 @@ docker run --rm \
   "
 
 python3 -I "$root/scripts/check_linux_binary.py" "$root/$out/release/rune" --libc "$libc"
+if [ -n "$commit" ]; then
+  got=$("$root/$out/release/rune" --version | head -n 1 || true)
+  case "$got" in
+    *"$commit"*) ;;
+    *) echo "build_linux_release: version line lacks commit $commit: $got" >&2; exit 1 ;;
+  esac
+fi
 echo "$out/release/rune"

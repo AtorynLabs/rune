@@ -327,12 +327,24 @@ jobs:
         if: always()
         run: |
           cargo build --release --locked -p runecli
-          target/release/rune.exe --version
+          sha=$(git rev-parse --short=7 HEAD)
+          got=$(target/release/rune.exe --version | head -n 1)
+          echo "$got"
+          case "$got" in
+            *"$sha"*) ;;
+            *) echo "version line lacks commit $sha: $got" >&2; exit 1 ;;
+          esac
 
       - name: Build release (arm64)
         if: always()
         continue-on-error: true
-        run: cargo build --release --locked -p runecli --target aarch64-pc-windows-msvc
+        run: |
+          cargo build --release --locked -p runecli --target aarch64-pc-windows-msvc
+          sha=$(git rev-parse --short=7 HEAD)
+          grep -a -F -q "$sha" target/aarch64-pc-windows-msvc/release/rune.exe || {
+            echo "arm64 Windows binary lacks commit $sha" >&2
+            exit 1
+          }
 
       - name: Save build cache
         if: always()
@@ -525,8 +537,15 @@ jobs:
         if: always()
         run: |
           /usr/bin/pgrep -q oahd || sudo softwareupdate --install-rosetta --agree-to-license
-          target/release/rune --version
-          arch -x86_64 target/x86_64-apple-darwin/release/rune --version
+          sha=$(git rev-parse --short=7 HEAD)
+          for args in "target/release/rune" "arch -x86_64 target/x86_64-apple-darwin/release/rune"; do
+            got=$($args --version | head -n 1)
+            echo "$got"
+            case "$got" in
+              *"$sha"*) ;;
+              *) echo "version line lacks commit $sha: $got" >&2; exit 1 ;;
+            esac
+          done
 
       - name: Save build cache
         if: always()

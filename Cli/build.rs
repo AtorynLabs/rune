@@ -2,7 +2,21 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+fn valid_commit(s: &str) -> Option<String> {
+    let s = s.trim();
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
 fn git_commit() -> String {
+    if let Ok(commit) = std::env::var("RUNE_GIT_COMMIT") {
+        if let Some(commit) = valid_commit(&commit) {
+            return commit;
+        }
+    }
     let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let repo = manifest.parent().unwrap_or(&manifest);
     let head = repo.join(".git/HEAD");
@@ -35,6 +49,7 @@ fn git_commit() -> String {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=RUNE_GIT_COMMIT");
     let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown".to_string());
     let commit = git_commit();
     println!("cargo:rustc-env=RUNE_BUILD_TARGET={target}");
