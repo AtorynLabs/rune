@@ -1373,8 +1373,9 @@ pub fn resume_workspace(
     session: i64,
     current: String,
     during_update: bool,
+    existing_term: Option<term::Term>,
 ) -> Result<Option<(String, Option<term::Term>)>, String> {
-    if !term::is_tty() {
+    if existing_term.is_none() && !term::is_tty() {
         let Some(belongs) = session_project(d, session)? else {
             return Err(format!("No session #{session} exists in any workspace."));
         };
@@ -1384,9 +1385,14 @@ pub fn resume_workspace(
         return Err(workspace_mismatch(session, &current, &belongs));
     }
 
-    super::theme::init();
-    term::guard_panics();
-    let term = term::enter_or_report(true)?;
+    let term = match existing_term {
+        Some(term) => term,
+        None => {
+            super::theme::init();
+            term::guard_panics();
+            term::enter_or_report(true)?
+        }
+    };
     let looked = if let Some(label) = resume_loading_label(session, during_update) {
         super::draw::run_with_loading_transition(
             Some(&term),

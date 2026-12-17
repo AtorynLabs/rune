@@ -239,7 +239,13 @@ fn run(args: args::Args) -> Result<bool, String> {
         script: args.script.clone(),
         request_next: handed.window.as_ref().map(|w| w.request_next),
     };
-    let mut d = driver::Driver::start(options)?;
+    let handover_ui = matches!(args.cmd, Cmd::Ui | Cmd::Resume { .. })
+        && (handed.window.is_some() || refused.is_some());
+    let (mut d, early_term) = if handover_ui {
+        ui::start_driver_with_loading(options)?
+    } else {
+        (driver::Driver::start(options)?, None)
+    };
     if let Some(window) = &handed.window {
         d.adopt_children(&window.children);
     }
@@ -278,7 +284,7 @@ fn run(args: args::Args) -> Result<bool, String> {
 
         Cmd::Ui => {
             let project = driver::workspace(args.project)?;
-            ui::run(d, project, None, None, handed.window, refused)?;
+            ui::run_with_term(d, project, None, None, handed.window, refused, early_term)?;
             Ok(true)
         }
 
@@ -286,7 +292,7 @@ fn run(args: args::Args) -> Result<bool, String> {
             let project = driver::workspace(args.project)?;
             let during_update = handed.window.is_some() || refused.is_some();
             let Some((project, term)) =
-                ui::picker::resume_workspace(&mut d, session, project, during_update)?
+                ui::picker::resume_workspace(&mut d, session, project, during_update, early_term)?
             else {
                 return Ok(true);
             };

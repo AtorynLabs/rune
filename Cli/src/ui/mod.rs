@@ -343,6 +343,10 @@ pub struct App {
     /// runs, `runeengine::VERSION` (owner, 2026-10-10 — a window still on
     /// 0.3.7 showed its host's 0.3.8 and looked updated when it was not).
     pub host_version: String,
+    /// The attached host announced `HostUpgrading` for this handover. Until
+    /// then the window leaves the upgrade to its host, so the `Updating Rune`
+    /// transition is shown instead of racing ahead with a silent exec.
+    pub host_upgraded: bool,
     /// Whether this window said a newer build is installed where it cannot
     /// become that build in place (`platform::REPLACES_IN_PLACE`): said once.
     pub told_newer_build: bool,
@@ -899,6 +903,37 @@ pub fn run(
     refused: Option<String>,
 ) -> Result<(), String> {
     run_with_term(d, project, resume, branch, handed, refused, None)
+}
+
+/// Start the engine beneath the update transition for a live handover.
+///
+/// `Driver::start` opens the home, database and settings; on a real home that
+/// takes long enough that leaving it before the first handover frame showed
+/// the old screen frozen. Entering the terminal and painting `Finishing
+/// update` first keeps the spinner animating through startup; the returned
+/// terminal continues into [`run_with_term`] without being taken twice.
+pub fn start_driver_with_loading(
+    options: crate::driver::Options,
+) -> Result<(Driver, Option<term::Term>), String> {
+    if !term::is_tty() {
+        return Ok((crate::driver::Driver::start(options)?, None));
+    }
+    let initial_limits = settings_home()
+        .and_then(|home| runeengine::limits::Limits::load(&home))
+        .unwrap_or_default();
+    if let Some(tm) = theme::ThemeMode::parse(&initial_limits.theme()) {
+        theme::set_theme(tm);
+    }
+    term::guard_panics();
+    let term = term::enter_or_report(initial_limits.mouse())?;
+    let d = draw::run_with_loading_transition(
+        Some(&term),
+        HANDOVER_LOADING_LABEL,
+        Duration::ZERO,
+        Duration::ZERO,
+        move || crate::driver::Driver::start(options),
+    )?;
+    Ok((d, Some(term)))
 }
 
 pub fn run_with_term(
@@ -1509,6 +1544,15 @@ fn is_cli_outdated(exe: &std::path::Path, host_version: &str) -> bool {
     crate::build::replaced(exe) || crate::build::later(host_version, runeengine::VERSION)
 }
 
+/// Whether the window should leave this handover to its attached host: the
+/// host sees the replaced binary on its next idle look, announces
+/// `HostUpgrading`, and the window shows `Updating Rune` before reconnecting
+/// and following it. A host on a later release has already moved, so the
+/// window follows directly then.
+fn host_will_upgrade(attached: bool, host_upgraded: bool, host_version: &str) -> bool {
+    attached && !host_upgraded && !crate::build::later(host_version, runeengine::VERSION)
+}
+
 pub(crate) fn perform_cli_handover(
     app: &mut App,
     d: &mut Driver,
@@ -1537,6 +1581,9 @@ pub(crate) fn perform_cli_handover(
         // window says so once, and keeps working on this one.
         if !runeengine::platform::REPLACES_IN_PLACE {
             app.tell_newer_build();
+            return false;
+        }
+        if host_will_upgrade(d.client.is_some(), app.host_upgraded, &app.host_version) {
             return false;
         }
 
@@ -1743,6 +1790,8 @@ impl App {
     }
 }
 
+const HANDOVER_LOADING_LABEL: &str = "Finishing update";
+
 /// The host announced its upgrade. Stop talking to it, keep every unacked
 /// command for its successor, and find that successor on a worker thread — the
 /// screen keeps painting and taking keys meanwhile, and nothing typed is routed
@@ -1754,13 +1803,13 @@ fn startup_loading_spec(
 ) -> (String, Duration, Duration) {
     if is_handover {
         // Post-upgrade exec handover reattaches to the session the user is
-        // already in. Avoid flashing "Loading session #id..." by keeping a
-        // brief grace window and an update-consistent label if reconnect takes
-        // longer. The spinner is the progress mark; the label carries no
-        // trailing ellipsis.
+        // already in. Avoid flashing "Loading session #id..." by keeping an
+        // update-consistent label; the spinner is the progress mark and the
+        // label carries no trailing ellipsis. Startup already painted this
+        // frame before opening the engine, so it continues at once.
         return (
-            "Finishing update".to_string(),
-            Duration::from_millis(120),
+            HANDOVER_LOADING_LABEL.to_string(),
+            Duration::ZERO,
             Duration::ZERO,
         );
     }
@@ -1820,6 +1869,9 @@ fn start_reconnect(app: &mut App, d: &mut Driver, tx: &Sender<Msg>, session: i64
         return;
     }
     d.begin_reconnect();
+    if upgrading {
+        app.host_upgraded = true;
+    }
     let label = if upgrading {
         updating_rune_label(
             runeengine::DISPLAY_VERSION,
@@ -2073,6 +2125,7 @@ impl App {
             theme::ThemeMode::parse(&limits.theme()).unwrap_or_else(theme::current_theme);
         App {
             host_version: runeengine::VERSION.to_string(),
+            host_upgraded: false,
             told_newer_build: false,
             queued_prompt: None,
             queued_notifications: Vec::new(),
@@ -9004,6 +9057,26 @@ mod wave3_tests {
     }
 
     #[test]
+    fn window_leaves_the_upgrade_to_its_attached_host_until_the_host_moves() {
+        assert!(
+            host_will_upgrade(true, false, runeengine::VERSION),
+            "an attached host that has not moved yet shows Updating Rune first"
+        );
+        assert!(
+            !host_will_upgrade(false, false, runeengine::VERSION),
+            "without a host the window follows the installed build itself"
+        );
+        assert!(
+            !host_will_upgrade(true, true, runeengine::VERSION),
+            "after HostUpgrading the window follows its host"
+        );
+        assert!(
+            !host_will_upgrade(true, false, "99.0.0"),
+            "a host already on a later release is followed directly"
+        );
+    }
+
+    #[test]
     fn startup_loading_spec_uses_handover_label_and_grace_delay_during_auto_update() {
         let (label, show_after, min_dwell) = startup_loading_spec(Some(42), None, true);
         assert_eq!(label, "Finishing update");
@@ -9011,7 +9084,11 @@ mod wave3_tests {
             !label.contains("Loading session"),
             "handover must not flash 'Loading session': {label}"
         );
-        assert_eq!(show_after, Duration::from_millis(120));
+        assert_eq!(
+            show_after,
+            Duration::ZERO,
+            "the startup handover already painted Finishing update before opening the engine"
+        );
         assert_eq!(min_dwell, Duration::ZERO);
         let newer = crate::build::BuildInfo {
             version: "0.13.2".to_string(),

@@ -1247,6 +1247,8 @@ pub(crate) fn paint_loading_frame(
     let _ = stdout.flush();
 }
 
+static LOADING_FRAME: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Run `work` on a scoped background thread while animating a smooth centered
 /// loading transition on the terminal (zero main-thread freeze, zero flicker).
 pub(crate) fn run_with_loading_transition<T: Send, F: FnOnce() -> T + Send>(
@@ -1270,7 +1272,9 @@ pub(crate) fn run_with_loading_transition<T: Send, F: FnOnce() -> T + Send>(
         });
         let mut shown = false;
         let mut shown_at: Option<std::time::Instant> = None;
-        let mut frame_idx: usize = 0;
+        // Keep the spinner phase moving across consecutive transitions (the
+        // startup paint before Driver::start and the session load right after).
+        let mut frame_idx: usize = LOADING_FRAME.load(std::sync::atomic::Ordering::Relaxed);
         let mut last_size = term.size();
         loop {
             let now = std::time::Instant::now();
@@ -1293,6 +1297,7 @@ pub(crate) fn run_with_loading_transition<T: Send, F: FnOnce() -> T + Send>(
                 last_size = sz;
                 let prev = frame_idx;
                 frame_idx = frame_idx.wrapping_add(1);
+                LOADING_FRAME.store(frame_idx, std::sync::atomic::Ordering::Relaxed);
                 if resized || pulse::spinner(prev) != pulse::spinner(frame_idx) {
                     paint_loading_frame(sz.0, sz.1, frame_idx, label, resized);
                 }
