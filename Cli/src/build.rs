@@ -224,13 +224,45 @@ pub(crate) fn parse_upgrade_check(ok: bool, said: &str) -> Readiness {
     }
 }
 
-/// The version of the build installed at `path`, read through its own
-/// `-version --json` path — which answers before opening or upgrading any home,
-/// so a retiring window can name the incoming release even while its host is
-/// in the middle of the handover.
+/// What a build installed at a path says of itself through `-version --json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BuildInfo {
+    pub version: String,
+    pub commit: Option<String>,
+}
+
+/// The short commit shown beside a version when two builds share the same
+/// `X.Y.Z` version.
+pub(crate) fn short_commit(commit: &str) -> String {
+    commit.trim().chars().take(7).collect()
+}
+
+/// Parse the JSON printed by `rune -version --json`.
+pub(crate) fn parse_version_json(said: &[u8]) -> Option<BuildInfo> {
+    let value: serde_json::Value = serde_json::from_slice(said).ok()?;
+    let version = value
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())?;
+    let commit = value
+        .get("commit")
+        .and_then(|v| v.as_str())
+        .map(short_commit)
+        .filter(|c| !c.is_empty());
+    Some(BuildInfo {
+        version: version.to_string(),
+        commit,
+    })
+}
+
+/// The build installed at `path`, read through its own `-version --json` path
+/// — which answers before opening or upgrading any home, so a retiring window
+/// can name the incoming release even while its host is in the middle of the
+/// handover.
 // Its only caller launches the installed build, which unit tests never do.
 #[cfg_attr(test, allow(dead_code))]
-pub(crate) fn version_of(path: &Path) -> Option<String> {
+pub(crate) fn version_of(path: &Path) -> Option<BuildInfo> {
     use std::process::Stdio;
     let output = runeengine::platform::program_command(path)
         .arg("-version")
@@ -242,12 +274,7 @@ pub(crate) fn version_of(path: &Path) -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
-    value
-        .get("version")
-        .and_then(|v| v.as_str())
-        .filter(|v| !v.is_empty())
-        .map(String::from)
+    parse_version_json(&output.stdout)
 }
 
 /// Whether the build installed at `path` could take this home over: it
@@ -354,5 +381,22 @@ mod tests {
             "a failed probe's version is not trusted"
         );
         assert_eq!(parse_upgrade_check(true, "ready\n").version, None);
+    }
+
+    #[test]
+    fn version_json_reads_version_and_short_commit() {
+        let info = parse_version_json(
+            br#"{"version":"0.13.1","target":"x86_64-linux-gnu","commit":"57800f1abcdef","update":null}"#,
+        )
+        .expect("version json");
+        assert_eq!(info.version, "0.13.1");
+        assert_eq!(info.commit.as_deref(), Some("57800f1"));
+        assert_eq!(
+            parse_version_json(br#"{"commit":"local"}"#),
+            None,
+            "a missing version is no build identity"
+        );
+        let no_commit = parse_version_json(br#"{"version":"0.13.2"}"#).unwrap();
+        assert_eq!(no_commit.commit, None);
     }
 }

@@ -1352,7 +1352,7 @@ fn paint_prompt(prev: &mut Vec<String>, frame: &[String]) {
 }
 
 /// The loading frame for `-resume <session>`: none during a live-update
-/// handover, whose own `Finishing update…` frame owns that transition.
+/// handover, whose own `Finishing update` frame owns that transition.
 pub(super) fn resume_loading_label(session: i64, during_update: bool) -> Option<String> {
     (!during_update).then(|| format!("Loading session #{session}…"))
 }
@@ -1366,7 +1366,7 @@ pub(super) fn resume_loading_label(session: i64, during_update: bool) -> Option<
 ///
 /// During a live-update handover the window is still in the session it was
 /// already in: a separate `Loading session #…` frame here would only flash
-/// before the update's own `Finishing update…` state, so the lookup runs
+/// before the update's own `Finishing update` state, so the lookup runs
 /// without its own transition.
 pub fn resume_workspace(
     d: &mut Driver,

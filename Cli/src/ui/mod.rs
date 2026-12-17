@@ -1751,10 +1751,12 @@ fn startup_loading_spec(
 ) -> (String, Duration, Duration) {
     if is_handover {
         // Post-upgrade exec handover reattaches to the session the user is
-        // already in. Avoid flashing "Loading session #id…" by keeping a brief
-        // grace window and an update-consistent label if reconnect takes longer.
+        // already in. Avoid flashing "Loading session #id..." by keeping a
+        // brief grace window and an update-consistent label if reconnect takes
+        // longer. The spinner is the progress mark; the label carries no
+        // trailing ellipsis.
         return (
-            "Finishing update…".to_string(),
+            "Finishing update".to_string(),
             Duration::from_millis(120),
             Duration::ZERO,
         );
@@ -1773,23 +1775,40 @@ fn startup_loading_spec(
 }
 
 /// The old window's label while it hands over to the installed build. The new
-/// version comes from the installed binary's own `-upgrade-check`; without it
-/// the generic label is kept.
-fn updating_rune_label(old: &str, new: Option<&str>) -> String {
-    match new.filter(|v| !v.is_empty() && *v != old) {
-        Some(new) => format!("Updating Rune {old} > {new}…"),
-        None => "Updating Rune…".to_string(),
+/// build comes from its own `-version --json`; different versions name the
+/// release pair, while the same version names both short commits so a locally
+/// replaced `0.13.1` is still distinguishable. Without a readable build the
+/// generic label is kept. The spinner is the progress mark, so no label ends
+/// in an ellipsis.
+fn updating_rune_label(
+    old: &str,
+    old_commit: &str,
+    new: Option<&crate::build::BuildInfo>,
+) -> String {
+    let Some(new) = new else {
+        return "Updating Rune".to_string();
+    };
+    if new.version != old {
+        return format!("Updating Rune {old} > {}", new.version);
+    }
+    let old_commit = crate::build::short_commit(old_commit);
+    match new.commit.as_deref() {
+        Some(new_commit) if !old_commit.is_empty() && !new_commit.is_empty() => format!(
+            "Updating Rune {old} ({old_commit}) > {} ({new_commit})",
+            new.version
+        ),
+        _ => "Updating Rune".to_string(),
     }
 }
 
 #[cfg(not(test))]
-fn installed_rune_version(_d: &Driver) -> Option<String> {
+fn installed_rune_build(_d: &Driver) -> Option<crate::build::BuildInfo> {
     let exe = crate::build::installed().ok()?;
     crate::build::version_of(&exe)
 }
 
 #[cfg(test)]
-fn installed_rune_version(_d: &Driver) -> Option<String> {
+fn installed_rune_build(_d: &Driver) -> Option<crate::build::BuildInfo> {
     None
 }
 
@@ -1801,13 +1820,14 @@ fn start_reconnect(app: &mut App, d: &mut Driver, tx: &Sender<Msg>, session: i64
     let label = if upgrading {
         updating_rune_label(
             runeengine::DISPLAY_VERSION,
-            installed_rune_version(d).as_deref(),
+            env!("RUNE_GIT_COMMIT"),
+            installed_rune_build(d).as_ref(),
         )
     } else {
-        "Reconnecting session…".to_string()
+        "Reconnecting session".to_string()
     };
     app.begin_transition(label, Duration::from_millis(260));
-    app.note("Activating the installed Rune release; reconnecting…");
+    app.note("Activating the installed Rune release; reconnecting");
     #[cfg(not(test))]
     let launcher = d.launcher(session, &app.project).ok();
     #[cfg(not(test))]
@@ -8956,21 +8976,45 @@ mod wave3_tests {
     #[test]
     fn startup_loading_spec_uses_handover_label_and_grace_delay_during_auto_update() {
         let (label, show_after, min_dwell) = startup_loading_spec(Some(42), None, true);
-        assert_eq!(label, "Finishing update…");
+        assert_eq!(label, "Finishing update");
         assert!(
             !label.contains("Loading session"),
             "handover must not flash 'Loading session': {label}"
         );
         assert_eq!(show_after, Duration::from_millis(120));
         assert_eq!(min_dwell, Duration::ZERO);
+        let newer = crate::build::BuildInfo {
+            version: "0.13.2".to_string(),
+            commit: Some("aaaaaaa".to_string()),
+        };
         assert_eq!(
-            updating_rune_label("0.13.1", Some("0.13.2")),
-            "Updating Rune 0.13.1 > 0.13.2…"
+            updating_rune_label("0.13.1", "57800f1", Some(&newer)),
+            "Updating Rune 0.13.1 > 0.13.2"
         );
-        assert_eq!(updating_rune_label("0.13.1", None), "Updating Rune…");
         assert_eq!(
-            updating_rune_label("0.13.1", Some("0.13.1")),
-            "Updating Rune…"
+            updating_rune_label("0.13.1", "57800f1", None),
+            "Updating Rune"
+        );
+        let same = crate::build::BuildInfo {
+            version: "0.13.1".to_string(),
+            commit: Some("1c97e26".to_string()),
+        };
+        assert_eq!(
+            updating_rune_label("0.13.1", "57800f1", Some(&same)),
+            "Updating Rune 0.13.1 (57800f1) > 0.13.1 (1c97e26)"
+        );
+        let no_commit = crate::build::BuildInfo {
+            version: "0.13.1".to_string(),
+            commit: None,
+        };
+        assert_eq!(
+            updating_rune_label("0.13.1", "57800f1", Some(&no_commit)),
+            "Updating Rune"
+        );
+        assert!(
+            !updating_rune_label("0.13.1", "57800f1", Some(&newer)).ends_with('…')
+                && !updating_rune_label("0.13.1", "57800f1", Some(&same)).ends_with('…'),
+            "the spinner is the progress mark; update labels carry no ellipsis"
         );
 
         let (label_resume, show_resume, dwell_resume) = startup_loading_spec(Some(42), None, false);
