@@ -213,6 +213,28 @@ pub fn is_installed() -> bool {
     INSTALLED_BG.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The background already resolved in this process, carried in the window
+/// handover so the successor can paint its first frame without probing the
+/// terminal again.
+pub fn resolved_background() -> Option<[u8; 3]> {
+    is_installed().then(|| {
+        let bg = CURRENT_BG.read().map(|b| *b).unwrap_or(DEFAULT_BG);
+        [bg.0, bg.1, bg.2]
+    })
+}
+
+/// Install the background handed over by the previous window without waiting
+/// on the terminal's colour reply. An older handover record without it falls
+/// back to the environment or the dark default; either way `Term::enter`
+/// treats the palette as installed and skips its probe timeout.
+pub fn install_handover_background(bg: Option<[u8; 3]>) {
+    let rgb = bg
+        .map(|c| Rgb(c[0], c[1], c[2]))
+        .or_else(from_env)
+        .unwrap_or(DEFAULT_BG);
+    install(rgb);
+}
+
 /// Switch the visual theme dynamically and rebuild the active palette.
 pub fn set_theme(mode: ThemeMode) {
     if let Ok(mut m) = THEME_MODE.write() {

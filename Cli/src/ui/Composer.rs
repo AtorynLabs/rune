@@ -153,9 +153,10 @@ impl App {
             return !flush;
         }
         // Fast path: when nothing in the composer diverged from authoritative
-        // and no timer/flight is active, avoid cloning/serializing settings JSON.
-        if !flush
-            && self.composition.submits.is_empty()
+        // and no timer/flight is active, avoid cloning/serializing settings
+        // JSON. A flush with nothing to write is already saved, so the handover
+        // does not pay a blocking `ComposerGet` round trip for an idle input.
+        if self.composition.submits.is_empty()
             && self.composition.flight.is_none()
             && self.composition.dirty_since.is_none()
             && self.input == self.composition.authoritative.text

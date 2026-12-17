@@ -104,6 +104,11 @@ pub struct Window {
     /// ends is collected rather than left a zombie (`Driver::adopt_children`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<u32>,
+    /// Background colour already resolved in the previous window, so the
+    /// successor paints its first `Finishing update` frame without repeating
+    /// the terminal colour probe (up to 120 ms) across the exec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<[u8; 3]>,
 }
 
 /// The panel a window had open.
@@ -298,6 +303,7 @@ fn format_1(get: impl Fn(&str) -> Option<String>) -> Option<Handover> {
                     .unwrap_or(0),
             },
             children: Vec::new(),
+            background: None,
         });
     (window.is_some() || !sessions.is_empty()).then_some(Handover {
         window,
@@ -336,6 +342,7 @@ mod tests {
                 at: 1_791_000_000,
             },
             children: Vec::new(),
+            background: None,
         }
     }
 
@@ -393,6 +400,7 @@ mod tests {
         let record = Handover {
             window: Some(Window {
                 children: vec![4242],
+                background: Some([17, 19, 26]),
                 ..window()
             }),
             sessions: vec![1, 9],

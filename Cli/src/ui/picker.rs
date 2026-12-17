@@ -1426,6 +1426,13 @@ pub(super) fn resume_loading_label(session: i64, during_update: bool) -> Option<
     (!during_update).then(|| format!("Loading session #{session}…"))
 }
 
+/// The update handover trusts the workspace its previous window launched it
+/// for; no blocking `SessionList` lookup while the `Finishing update` frame
+/// must keep animating.
+fn handover_workspace(current: &str, during_update: bool) -> Option<String> {
+    during_update.then(|| current.to_string())
+}
+
 /// Resolve which workspace `-resume <session>` opens.
 ///
 /// Returns `Some((project, term))` when the resume may proceed — the caller
@@ -1462,6 +1469,15 @@ pub fn resume_workspace(
             term::enter_or_report(true)?
         }
     };
+    // The update handover already carries the session and the workspace the
+    // window was in. Resolving it through SessionList here ran a blocking
+    // full-session scan on the UI thread after the early Finishing frame was
+    // painted; the field and lock wait could hold that frame still for
+    // seconds. Trust the handed workspace and let the animated startup
+    // transition reattach to the session.
+    if let Some(project) = handover_workspace(&current, during_update) {
+        return Ok(Some((project, Some(term))));
+    }
     let looked = if let Some(label) = resume_loading_label(session, during_update) {
         super::draw::run_with_loading_transition(
             Some(&term),
@@ -2245,5 +2261,11 @@ mod tests {
             None,
             "an update handover must go straight to the Finishing update label"
         );
+        assert_eq!(
+            handover_workspace("/work/project", true).as_deref(),
+            Some("/work/project"),
+            "the handover keeps the handed workspace and skips blocking SessionList"
+        );
+        assert_eq!(handover_workspace("/work/project", false), None);
     }
 }

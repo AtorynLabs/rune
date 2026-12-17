@@ -917,6 +917,7 @@ pub fn run(
 /// terminal continues into [`run_with_term`] without being taken twice.
 pub fn start_driver_with_loading(
     options: crate::driver::Options,
+    background: Option<[u8; 3]>,
 ) -> Result<(Driver, Option<term::Term>), String> {
     if !term::is_tty() {
         return Ok((crate::driver::Driver::start(options)?, None));
@@ -927,6 +928,11 @@ pub fn start_driver_with_loading(
     if let Some(tm) = theme::ThemeMode::parse(&initial_limits.theme()) {
         theme::set_theme(tm);
     }
+    // The previous window already resolved the terminal background (or an
+    // older record left it to the environment/default). Install it before
+    // `Term::enter` so the successor paints `Finishing update` immediately
+    // instead of waiting up to 120 ms for a colour probe it does not need.
+    theme::install_handover_background(background);
     term::guard_panics();
     let term = term::enter_or_report(initial_limits.mouse())?;
     let d = draw::run_with_loading_transition(
@@ -1741,6 +1747,7 @@ impl App {
             chain,
             // Filled by the handover itself: only the driver knows them.
             children: Vec::new(),
+            background: theme::resolved_background(),
         }
     }
 

@@ -242,7 +242,8 @@ fn run(args: args::Args) -> Result<bool, String> {
     let handover_ui = matches!(args.cmd, Cmd::Ui | Cmd::Resume { .. })
         && (handed.window.is_some() || refused.is_some());
     let (mut d, early_term) = if handover_ui {
-        ui::start_driver_with_loading(options)?
+        let background = handed.window.as_ref().and_then(|w| w.background);
+        ui::start_driver_with_loading(options, background)?
     } else {
         (driver::Driver::start(options)?, None)
     };
