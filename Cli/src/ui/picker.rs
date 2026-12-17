@@ -144,6 +144,10 @@ pub struct SessionPicker {
     pub pending_rename: Option<(i64, String)>,
     pub pending_branch_rename: Option<(i64, String, String)>,
     rename_branch_target: Option<(i64, String)>,
+    /// Set when the branch view opens: the session list carries branch
+    /// summaries without reading transcripts, so the full view loads the one
+    /// selected session's live turn counts.
+    pub branches_load: Option<i64>,
     prev_frame: Vec<String>,
     /// Last drawn row → filtered item; never guess layout in the input path.
     hit_rows: Vec<Option<usize>>,
@@ -157,6 +161,35 @@ impl SessionPicker {
     /// Margin from visible top/bottom boundary where auto-scrolling begins.
     #[cfg(test)]
     pub const SCROLL_MARGIN: usize = 3;
+
+    /// Branches parsed from a `SessionBranches` reply, active first like the
+    /// session-list summary.
+    pub fn branches_from_json(v: &serde_json::Value) -> Vec<BranchItem> {
+        let mut branches: Vec<BranchItem> = v
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(BranchItem::from_json)
+            .collect();
+        branches.sort_by_key(|b| std::cmp::Reverse(b.active));
+        branches
+    }
+
+    /// Replace one session's branch summary with the full branch view data.
+    pub fn apply_branches(&mut self, session_id: i64, mut branches: Vec<BranchItem>) {
+        if branches.is_empty() {
+            return;
+        }
+        branches.sort_by_key(|b| std::cmp::Reverse(b.active));
+        if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
+            session.branches = branches;
+            if self.branch_view == Some(session_id) {
+                self.branch_selected = self
+                    .branch_selected
+                    .min(session.branches.len().saturating_sub(1));
+            }
+        }
+    }
 
     pub fn new(sessions: Vec<SessionItem>, project: Option<String>) -> Self {
         Self {
@@ -182,6 +215,7 @@ impl SessionPicker {
             pending_rename: None,
             pending_branch_rename: None,
             rename_branch_target: None,
+            branches_load: None,
             prev_frame: Vec::new(),
             hit_rows: Vec::new(),
             selection: None,
@@ -436,6 +470,7 @@ impl SessionPicker {
                 Key::Alt('s') | Key::Esc => {
                     self.branch_view = None;
                     self.branch_selected = 0;
+                    self.branches_load = None;
                 }
                 Key::Alt('r' | 'R') => {
                     if let Some(s) = self.sessions.iter().find(|s| s.id == sid) {
@@ -511,6 +546,7 @@ impl SessionPicker {
                     let s = &self.sessions[idx];
                     self.branch_view = Some(s.id);
                     self.branch_selected = s.branches.iter().position(|b| b.active).unwrap_or(0);
+                    self.branches_load = Some(s.id);
                 }
             }
             Key::Alt('r' | 'R') => {
@@ -1059,6 +1095,7 @@ pub fn pick(
     let mut activation_failed = false;
     // Keys taken from the reader, counted as it counts them (`input::sent`).
     let mut applied: u64 = 0;
+    let mut last_key_at: Option<std::time::Instant> = None;
     while !picker.done {
         ticks = ticks.wrapping_add(1);
         let key_opt = match rx.recv_timeout(Duration::from_millis(50)) {
@@ -1074,25 +1111,54 @@ pub fn pick(
             cols = c;
         }
 
-        if let Some(key) = key_opt {
-            if crate::ui::input::is_typed(&key) {
-                applied += 1;
-            }
-            picker.on_key(key, rows, cols);
-            if let Some((sid, new_title)) = picker.pending_rename.take() {
-                let _ = d.call(|id| Command::SessionRename {
-                    id,
-                    session: sid,
-                    title: new_title,
-                });
-            }
-            if let Some((sid, branch, label)) = picker.pending_branch_rename.take() {
-                let _ = d.call(|id| Command::SessionBranchRename {
-                    id,
-                    session: sid,
-                    branch,
-                    label,
-                });
+        if key_opt.is_some() {
+            last_key_at = Some(std::time::Instant::now());
+            let mut first = true;
+            let mut burst = 0usize;
+            // A held arrow arrives as a stream of events: apply the queued
+            // burst and paint once, instead of composing and writing the whole
+            // list for every repeated key.
+            while burst < 128 {
+                let key = if first {
+                    first = false;
+                    key_opt.clone().expect("key_opt checked above")
+                } else {
+                    match rx.try_recv() {
+                        Ok(key) => key,
+                        Err(_) => break,
+                    }
+                };
+                burst += 1;
+                if crate::ui::input::is_typed(&key) {
+                    applied += 1;
+                }
+                picker.on_key(key, rows, cols);
+                if let Some((sid, new_title)) = picker.pending_rename.take() {
+                    let _ = d.call(|id| Command::SessionRename {
+                        id,
+                        session: sid,
+                        title: new_title,
+                    });
+                }
+                if let Some((sid, branch, label)) = picker.pending_branch_rename.take() {
+                    let _ = d.call(|id| Command::SessionBranchRename {
+                        id,
+                        session: sid,
+                        branch,
+                        label,
+                    });
+                }
+                if let Some(sid) = picker.branches_load.take() {
+                    if let Ok(out) = d.call(|id| Command::SessionBranches { id, session: sid }) {
+                        let branches = SessionPicker::branches_from_json(
+                            out.get("branches").unwrap_or(&serde_json::Value::Null),
+                        );
+                        picker.apply_branches(sid, branches);
+                    }
+                }
+                if picker.done {
+                    break;
+                }
             }
             if picker.done {
                 break;
@@ -1100,11 +1166,13 @@ pub fn pick(
             picker.paint(rows, cols, false);
         } else {
             let input_waiting = crate::ui::input::sent() != applied;
+            let idle = last_key_at.is_none_or(|at| at.elapsed() >= Duration::from_millis(900));
             // A release came while the list was up: the picker activates it as
             // a window does, when nothing typed here would be lost — and comes
             // back as the same list on the new build.
             if !activation_failed
                 && !input_waiting
+                && idle
                 && ticks.is_multiple_of(20)
                 && picker.renaming.is_none()
                 && picker.query.is_empty()
@@ -1133,7 +1201,8 @@ pub fn pick(
             }
             if !input_waiting
                 && crate::ui::input::sent() == applied
-                && ticks.is_multiple_of(20)
+                && idle
+                && ticks.is_multiple_of(40)
                 && picker.renaming.is_none()
                 && picker.query.is_empty()
             {
@@ -1973,6 +2042,14 @@ mod tests {
 
         picker.on_key(Key::Alt('s'), 24, 120);
         assert_eq!(picker.branch_view, Some(1));
+        assert_eq!(picker.branches_load, Some(1));
+        let loaded = SessionPicker::branches_from_json(&serde_json::json!([
+            {"branch_id": "main", "label": "current", "turns": 9, "created_at": 1000, "active": true},
+            {"branch_id": "b1", "label": "before rewind to turn 2", "turns": 7, "created_at": 2000, "active": false}
+        ]));
+        picker.apply_branches(1, loaded);
+        assert_eq!(picker.sessions[0].branches[0].turns, 9);
+        assert_eq!(picker.sessions[0].branches[1].turns, 7);
         let branch_frame = picker.compose(24, 120).join("\n");
         assert!(branch_frame.contains("Session #1"));
         assert!(branch_frame.contains("b1"));

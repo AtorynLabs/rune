@@ -229,6 +229,9 @@ pub enum Awaiting {
     Context,
     /// Live background shell processes and their output tails (`/shells`).
     Shells,
+    /// Branch rows (including live turn counts) for the session picker's
+    /// branch view, loaded when that view opens.
+    SessionBranches(i64),
     /// Delegated sub-agents spawned in this session (`/sub-agent`).
     SubAgents,
     /// The session's view, asked for after a reconnect.
@@ -1204,6 +1207,10 @@ pub fn run_with_term(
                 ..
             }))
         );
+        let is_nav_burst = matches!(
+            &msg,
+            Msg::Key(Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Home | Key::End)
+        );
         let mut repaint = match msg {
             Msg::Key(Key::Terminal(report)) => {
                 screen.heard(report);
@@ -1284,7 +1291,13 @@ pub fn run_with_term(
         // a larger batch of queued wheel notches so we paint the newest scroll
         // position instead of lagging behind stale intermediate frames.
         let mut drained = 0usize;
-        let max_drain = if is_wheel_burst { 128 } else { 16 };
+        let max_drain = if is_wheel_burst {
+            128
+        } else if is_nav_burst {
+            64
+        } else {
+            16
+        };
         while drained < max_drain {
             if app.session != previous_session || app.pending_session_switch.is_some() {
                 // `/new` must switch sockets before accepting the next key:
@@ -6214,6 +6227,14 @@ impl App {
                 picker.fast_scroll = self.fast_scroll;
                 self.session_picker = Some(picker);
                 self.resync = true;
+            }
+            Awaiting::SessionBranches(session) => {
+                let branches = picker::SessionPicker::branches_from_json(
+                    data.get("branches").unwrap_or(&Value::Null),
+                );
+                if let Some(active) = self.session_picker.as_mut() {
+                    active.apply_branches(session, branches);
+                }
             }
             Awaiting::Logs => {
                 self.finish_panel_loading();

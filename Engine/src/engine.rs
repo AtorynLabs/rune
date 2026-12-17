@@ -834,18 +834,11 @@ impl Engine {
                 let sessions_json: Vec<Value> = list
                     .into_iter()
                     .map(|row| {
-                        let branches = db.list_branches(row.id).unwrap_or_default();
+                        let branches = db.jsonl.list_branches_summary(row.id).unwrap_or_default();
                         let active_branch = branches
                             .iter()
                             .find(|b| b.active)
                             .map(|b| b.branch_id.clone())
-                            .or_else(|| {
-                                db.jsonl
-                                    .read_meta(row.id)
-                                    .ok()
-                                    .flatten()
-                                    .and_then(|m| m.active_branch)
-                            })
                             .unwrap_or_else(|| "main".into());
                         let mut v = serde_json::to_value(&row).unwrap_or(Value::Null);
                         v["active_branch"] = json!(active_branch);

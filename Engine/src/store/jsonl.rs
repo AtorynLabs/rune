@@ -762,18 +762,36 @@ impl JsonlStore {
     }
 
     pub fn list_branches(&self, session_id: i64) -> Result<Vec<BranchInfo>> {
-        let meta = self.read_meta(session_id)?;
-        let active_id = meta
-            .as_ref()
-            .and_then(|m| m.active_branch.as_deref())
-            .unwrap_or("main")
-            .to_string();
         let current_turns = self
             .read_messages_shared(session_id)?
             .iter()
             .map(|m| m.turn)
             .max()
             .unwrap_or(0);
+        self.read_branches(session_id, Some(current_turns))
+    }
+
+    /// Branches for the session picker's list: branch labels and the active
+    /// branch come from `meta.json` and `branch.json` alone. The active
+    /// branch's live turn count needs `session.jsonl`, so it stays `0` (or the
+    /// snapshot's count) until the branch view asks for [`Self::list_branches`].
+    /// Reading every session's transcript here made listing hundreds of
+    /// sessions take seconds and froze the picker's periodic refresh.
+    pub fn list_branches_summary(&self, session_id: i64) -> Result<Vec<BranchInfo>> {
+        self.read_branches(session_id, None)
+    }
+
+    fn read_branches(
+        &self,
+        session_id: i64,
+        current_turns: Option<i64>,
+    ) -> Result<Vec<BranchInfo>> {
+        let meta = self.read_meta(session_id)?;
+        let active_id = meta
+            .as_ref()
+            .and_then(|m| m.active_branch.as_deref())
+            .unwrap_or("main")
+            .to_string();
         let current_created = meta.as_ref().map_or(0, |m| m.created_at);
 
         let mut branches = Vec::new();
@@ -789,7 +807,9 @@ impl JsonlStore {
             }
             info.active = active_id == "main";
             if info.active {
-                info.turns = current_turns;
+                if let Some(turns) = current_turns {
+                    info.turns = turns;
+                }
             }
             if info.created_at == 0 {
                 info.created_at = current_created;
@@ -800,7 +820,7 @@ impl JsonlStore {
                 branch_id: "main".into(),
                 label: "current".into(),
                 parent_turn: None,
-                turns: current_turns,
+                turns: current_turns.unwrap_or(0),
                 created_at: current_created,
                 active: active_id == "main",
             }
@@ -817,7 +837,9 @@ impl JsonlStore {
                     if let Ok(mut info) = serde_json::from_slice::<BranchInfo>(&bytes) {
                         info.active = info.branch_id == active_id;
                         if info.active {
-                            info.turns = current_turns;
+                            if let Some(turns) = current_turns {
+                                info.turns = turns;
+                            }
                         }
                         branches.push(info);
                     }
@@ -1380,6 +1402,23 @@ mod tests {
         crate::platform::fixture::symlink(&dir, dir.join("tools_result/loop")).unwrap();
         assert_eq!(store.session_size_bytes(1), 14);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn branch_summary_keeps_active_and_labels_and_defers_transcript_turns() {
+        let (s, root) = store("branch-summary");
+        s.write_meta(&meta(1, "/p", 100)).unwrap();
+        s.append_message(1, &message(1, "turn one")).unwrap();
+        let summary = s.list_branches_summary(1).unwrap();
+        assert_eq!(summary[0].branch_id, "main");
+        assert!(summary[0].active);
+        assert_eq!(
+            summary[0].turns, 0,
+            "summary must not read session.jsonl for turns"
+        );
+        let full = s.list_branches(1).unwrap();
+        assert_eq!(full[0].turns, 1);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

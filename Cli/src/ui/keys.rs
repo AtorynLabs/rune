@@ -2229,6 +2229,7 @@ impl App {
                     self.preferences.height.max(8) as u16,
                     super::term::cols() as u16,
                 );
+                let branches_load = picker.branches_load.take();
                 if let Some((session, title)) = picker.pending_rename.take() {
                     d.ask(|id| Command::SessionRename { id, session, title });
                 }
@@ -2255,6 +2256,11 @@ impl App {
                             std::time::Duration::from_millis(80),
                         );
                     }
+                    return;
+                }
+                if let Some(session) = branches_load {
+                    let id = d.ask(|id| Command::SessionBranches { id, session });
+                    self.awaiting.insert(id, Awaiting::SessionBranches(session));
                 }
                 return;
             }

@@ -722,6 +722,12 @@ impl Db {
     /// drafts first: cleaning up an empty session never loses what a person
     /// wrote.
     pub fn delete_if_empty(&self, id: i64) -> Result<bool> {
+        // The overwhelming majority of sessions hold a transcript: a metadata
+        // check answers that without taking run locks or probing a socket for
+        // every row on every SessionList refresh.
+        if self.has_any_message(id) {
+            return Ok(false);
+        }
         let lease = super::run_files::lease(self.jsonl.root(), id);
         let _lease = match crate::lock::exclusive(&lease, crate::lock::Wait::No) {
             Ok(file) => file,
