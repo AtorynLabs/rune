@@ -1194,6 +1194,7 @@ pub fn run_with_term(
                     && !app.working()
                     && app.queued_prompt.is_none()
                     && !d.reconnecting
+                    && app.transition.is_none()
                     && app.frame.is_multiple_of(60)
                     && perform_cli_handover(&mut app, &mut d, &mut terminal)
                 {
@@ -1317,7 +1318,8 @@ pub fn run_with_term(
                 }
             }
         }
-        if std::mem::take(&mut app.handover_due)
+        if app.transition.is_none()
+            && std::mem::take(&mut app.handover_due)
             && perform_cli_handover(&mut app, &mut d, &mut terminal)
         {
             return Ok(());
@@ -1624,6 +1626,7 @@ impl App {
     pub(crate) fn handover_waits(&self) -> bool {
         self.quit
             || self.quit_armed
+            || self.transition.is_some()
             || self.working()
             || self.queued_prompt.is_some()
             || self.pending.is_some()
@@ -7676,6 +7679,33 @@ mod wheel_tests {
         assert!(!app.handover_waits(), "an idle window may hand over");
         app.composition.promotion = Some("token".into());
         assert!(app.handover_waits());
+    }
+
+    /// A visible update transition must keep the UI thread free to animate the
+    /// spinner: the synchronous handover probe/exec waits until the transition
+    /// has finished instead of freezing its frame.
+    #[test]
+    fn a_visible_transition_defers_window_handover_and_keeps_the_spinner_ticking() {
+        let mut app = App::for_test();
+        app.begin_transition("Updating Rune", Duration::from_millis(260));
+        assert!(
+            app.handover_waits(),
+            "handover must not block the transition"
+        );
+        let before_spin = crate::ui::pulse::spinner(app.frame);
+        let mut changed = false;
+        for _ in 0..6 {
+            changed |= app.tick();
+        }
+        assert!(
+            changed && crate::ui::pulse::spinner(app.frame) != before_spin,
+            "the transition spinner must advance on its ticks"
+        );
+        app.transition = None;
+        assert!(
+            !app.handover_waits(),
+            "the idle window hands over afterwards"
+        );
     }
 
     /// Typed text and attachments no longer hold a window on its build
