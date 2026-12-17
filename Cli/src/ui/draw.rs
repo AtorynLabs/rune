@@ -5042,16 +5042,19 @@ fn truncate_dots(s: &str, cols: usize) -> String {
 /// it pushed off by a long plan.
 ///
 /// FILE CHANGE lives here too, below the plan, in the **same** scroll window —
-/// the owner's decision: one area, one wheel, no per-section size rules. Its
-/// heading travels **with its section** instead of being pinned: pinned, it
-/// sat glued under the PLAN heading while its own rows ran off the bottom, and
-/// the two lists read as one merged blob — the owner's call after seeing that
-/// frame. The plan's heading stays pinned, because `done/total` is the number
-/// a reader glances for from anywhere. The rows beneath the FILE CHANGE
-/// heading are the engine's own tally — one per path the session has ever
-/// touched, measured against the file's state before the session first
-/// reached it — so the panel repeats no arithmetic a second renderer could get
-/// differently.
+/// the owner's decision: one area, one wheel, no per-section size rules. One
+/// pinned heading slot stays above the body: `PLAN done/total` while the plan
+/// is in view, switching to `FILES CHANGED` once file rows take over (or when
+/// there is no plan). The scroll markers always sit **below** that heading:
+/// scrolling may never replace the heading with `↑ N rows above`, and a
+/// files-only panel keeps its heading pinned just as a plan-only panel keeps
+/// its count. The FILE CHANGE heading is drawn inline only while its rows are
+/// still travelling below the plan in the same window. The plan's heading
+/// stays pinned, because `done/total` is the number a reader glances for from
+/// anywhere. The rows beneath the FILE CHANGE heading are the engine's own
+/// tally — one per path the session has ever touched, measured against the
+/// file's state before the session first reached it — so the panel repeats no
+/// arithmetic a second renderer could get differently.
 fn plan(app: &mut App, width: usize, rows: usize) -> Sink {
     let has_plan = !app.tasks.is_empty();
     let has_files = !app.file_changes.is_empty();
@@ -5063,13 +5066,11 @@ fn plan(app: &mut App, width: usize, rows: usize) -> Sink {
     let total = app.tasks.len();
     let done = app.tasks.iter().filter(|t| t["status"] == "done").count();
 
-    // Every item's rows, kept beside the item each belongs to. The pairing is
-    // the whole point of the anchor: it is what lets the next frame find item
-    // 20 again after the plan has grown and its heading has changed. FILE
-    // CHANGE continues the numbering below the plan: its heading is one item,
-    // and its rows — append-only too, first-touch order, one per path, whatever
-    // the session does to the file — continue after it, so an anchor number
-    // keeps meaning while either section grows.
+    // Every plan item keeps its row pairing; file rows follow with item
+    // numbers after the plan so an anchor survives growth in either section.
+    // Section headings are never body rows: pinned headings are chrome, and
+    // the FILE CHANGE heading is drawn inline only while its rows are still
+    // travelling below the plan in the same window.
     let mut body: Vec<(usize, Vec<String>)> = app
         .tasks
         .iter()
@@ -5077,28 +5078,28 @@ fn plan(app: &mut App, width: usize, rows: usize) -> Sink {
         .map(|(i, t)| (i, panels::task_lines(t, width)))
         .collect();
     let file_base = total;
+    let plan_rows: usize = body.iter().map(|(_, lines)| lines.len()).sum();
     if has_files {
-        body.push((
-            file_base,
-            vec![
-                String::new(),
-                panels::heading(&file_change_heading(app), width),
-            ],
-        ));
         for (i, row) in file_change_rows(app, width).into_iter().enumerate() {
-            body.push((file_base + 1 + i, vec![row]));
+            body.push((file_base + i, vec![row]));
         }
     }
     let body_rows: usize = body.iter().map(|(_, r)| r.len()).sum();
 
     let auto_scroll = auto_scroll_enabled(app);
-    // Pinned chrome: the plan's heading — with the blank line that frames it —
-    // stays where a reader can always find it. The FILE CHANGE heading is not
-    // chrome: it scrolls with its own section, so it is counted in the body
-    // above rather than reserved here.
-    let chrome = 2 * usize::from(has_plan);
-    let room = rows.saturating_sub(chrome);
-    let max = max_plan_scroll(body_rows, room);
+    // One pinned heading slot (PLAN while the plan is in view, FILES CHANGED
+    // once file rows take over, or FILES CHANGED when there is no plan) takes
+    // two rows. With both sections, while the window is still in the plan the
+    // inline FILE CHANGE heading adds two display rows near the seam, so the
+    // far end reserves them until the switch to the pinned file heading.
+    let base_max = max_plan_scroll(body_rows, rows.saturating_sub(2));
+    let max = if has_plan && has_files && base_max < plan_rows {
+        body_rows
+            .saturating_sub(rows.saturating_sub(5))
+            .min(plan_rows)
+    } else {
+        base_max
+    };
     if rows == 0 {
         app.plan_scroll = if max > 0 && app.plan_scroll >= max && auto_scroll {
             usize::MAX
@@ -5140,24 +5141,20 @@ fn plan(app: &mut App, width: usize, rows: usize) -> Sink {
     }
     scrolled = scrolled.min(max);
 
-    let plan_rows: usize = body
-        .iter()
-        .filter(|(item, _)| *item < file_base)
-        .map(|(_, lines)| lines.len())
-        .sum();
     let files_active = has_plan && has_files && scrolled >= plan_rows;
+    let chrome = 2;
+    let room = rows.saturating_sub(chrome);
+
     let mut out = Sink::default();
-    if has_plan {
-        let heading = if files_active {
-            file_change_heading(app)
-        } else {
-            format!("PLAN {done}/{total}")
-        };
-        if rows >= 2 {
-            out.push(String::new());
-        }
-        panels::heading_into(&mut out, "", &heading, width);
+    if rows >= 2 {
+        out.push(String::new());
     }
+    let heading = if !has_plan || files_active {
+        file_change_heading(app)
+    } else {
+        format!("PLAN {done}/{total}")
+    };
+    panels::heading_into(&mut out, "", &heading, width);
     if room == 0 {
         app.plan_anchor = None;
         app.plan_scroll = if max > 0 && scrolled >= max && auto_scroll {
@@ -5170,27 +5167,22 @@ fn plan(app: &mut App, width: usize, rows: usize) -> Sink {
     }
 
     // The window is sized so the panel fills the rows it was given *exactly*.
-    // This is the arithmetic the old panel got wrong: it drew everything and
-    // let `compose` keep what fitted, so the tail vanished with nothing to say
-    // it had. Here the number of items comes from the space, not from the list.
-    //
-    // The order is the whole correctness argument. The top marker spends its
-    // row *inside* the room, so the body's capacity is the room minus that one
-    // row — and "more below" is tested against that capacity, never against a
-    // marker-inclusive allowance: a test on the wrong number answers a
-    // question nobody asked, and at the far end it once passed while the last
-    // row was still cut. Only after the bottom question is answered does the
-    // bottom marker charge its own row out of the drawing allowance. A marker
-    // that says "more below" when the list has just ended — or when the
-    // wheel, already at its limit, cannot reach what the marker names — is
-    // the same lie this scroll exists to stop.
+    // The top marker spends its row *inside* the room, below the pinned
+    // heading; only after the bottom question is answered does the bottom
+    // marker charge its own row out of the drawing allowance. While both
+    // sections are present and the window has not yet reached the files, the
+    // inline FILE CHANGE heading spends its two rows out of the same
+    // allowance.
+    let inline_file_heading = has_plan && has_files && !files_active;
     let hide_above = scrolled > 0;
     let body_capacity = if hide_above {
         room.saturating_sub(1)
     } else {
         room
     };
-    let hide_below = scrolled + body_capacity < body_rows;
+    let remaining = body_rows.saturating_sub(scrolled);
+    let needed = remaining.saturating_add(2 * usize::from(inline_file_heading));
+    let hide_below = needed > body_capacity;
     let budget = if hide_below {
         room.saturating_sub(1)
     } else {
@@ -5200,10 +5192,27 @@ fn plan(app: &mut App, width: usize, rows: usize) -> Sink {
 
     let mut skipped = 0usize;
     let mut shown = 0usize;
-    let mut body_shown = 0usize;
+    let mut content_shown = 0usize;
+    let mut inline_drawn = false;
+    let mut stop = false;
     for (item, lines) in &body {
+        let file_item = *item >= file_base;
+        if file_item && inline_file_heading && !inline_drawn && !stop {
+            if shown.saturating_add(2) > budget {
+                stop = true;
+            } else {
+                out.push(String::new());
+                panels::heading_into(&mut out, "", &file_change_heading(app), width);
+                shown += 2;
+                inline_drawn = true;
+            }
+        }
+        if stop {
+            break;
+        }
         for (row, line) in lines.iter().enumerate() {
             if shown >= budget {
+                stop = true;
                 break;
             }
             if skipped < scrolled {
@@ -5224,33 +5233,29 @@ fn plan(app: &mut App, width: usize, rows: usize) -> Sink {
                     app.plan_anchor = None;
                 }
                 if shown >= budget {
+                    stop = true;
                     break;
                 }
             }
-            if !(files_active && *item == file_base && row == 1) {
-                if *item == file_base && row == 1 {
-                    panels::heading_into(&mut out, "", &file_change_heading(app), width);
-                } else {
-                    out.push(line.clone());
-                }
-                shown += 1;
-            }
-            body_shown += 1;
+            out.push(line.clone());
+            shown += 1;
+            content_shown += 1;
         }
-        if shown >= budget {
+        if stop {
             break;
         }
     }
     if hide_below {
-        // `skipped` is the index of the first row actually drawn (it counted
-        // every row above the window on its way past); `body_shown` counts
-        // body rows only, because the top marker spent a row of the budget
-        // without being a row of the list. What is below is what is left.
-        let left = body_rows.saturating_sub(skipped + body_shown);
-        out.push(format!(
-            "{MUTED}↓ {left} rows below · wheel here{}",
-            ansi::RESET
-        ));
+        // `content_shown` counts list rows only: the top marker and the
+        // inline heading spent budget without being rows of the list, so what
+        // is below is what remains.
+        let left = remaining.saturating_sub(content_shown);
+        if left > 0 {
+            out.push(format!(
+                "{MUTED}↓ {left} rows below · wheel here{}",
+                ansi::RESET
+            ));
+        }
     }
     app.plan_scroll = if max > 0 && scrolled >= max && auto_scroll {
         usize::MAX
@@ -8854,6 +8859,142 @@ mod tests {
             "the first file is unreachable: {top}"
         );
         assert!(top.contains("rows below"), "{top}");
+    }
+
+    #[test]
+    fn files_only_keeps_the_file_change_heading_when_scrolled() {
+        let mut app = test_app();
+        app.sidebar = true;
+        app.file_changes = (0..35)
+            .map(|n| {
+                json!({ "path": format!("f{N:02}.txt", N = n), "change": "created",
+                        "added": 1, "removed": 0 })
+            })
+            .collect();
+        let _ = frame_text(&mut app, 24, 120);
+        let max = app.plan_max;
+        assert!(max > 2, "the list must overflow by more than two rows");
+        app.plan_scroll_by(true, max, max);
+        let top = frame_text(&mut app, 24, 120);
+        assert!(top.contains("35 FILES CHANGED"), "{top}");
+        assert!(!top.contains("rows above"), "{top}");
+        assert!(top.contains("rows below"), "{top}");
+
+        app.plan_scroll_by(false, 2, max);
+        let mid = frame_text(&mut app, 24, 120);
+        let lines: Vec<&str> = mid.lines().collect();
+        let heading = lines
+            .iter()
+            .position(|l| l.contains("35 FILES CHANGED"))
+            .unwrap_or_else(|| panic!("heading disappeared after scrolling: {mid}"));
+        let above = lines
+            .iter()
+            .position(|l| l.contains("↑ 2 rows above · wheel here"))
+            .unwrap_or_else(|| panic!("exact marker row missing below heading: {mid}"));
+        assert!(
+            heading < above,
+            "rows above must sit below the pinned heading: {mid}"
+        );
+        assert!(
+            !mid.contains("PLAN "),
+            "files-only has no plan heading: {mid}"
+        );
+    }
+
+    #[test]
+    fn plan_only_keeps_plan_n_over_n_above_the_rows_above_mark() {
+        let mut app = test_app();
+        app.sidebar = true;
+        app.tasks = (0..30)
+            .map(|n| json!({ "text": format!("step {n}"), "status": "todo" }))
+            .collect();
+        let _ = frame_text(&mut app, 24, 120);
+        let max = app.plan_max;
+        app.plan_scroll_by(true, max, max);
+        let _ = frame_text(&mut app, 24, 120);
+        app.plan_scroll_by(false, 3, max);
+        let text = frame_text(&mut app, 24, 120);
+        let lines: Vec<&str> = text.lines().collect();
+        let plan = lines
+            .iter()
+            .position(|l| l.contains("PLAN 0/30"))
+            .unwrap_or_else(|| panic!("plan heading missing: {text}"));
+        let above = lines
+            .iter()
+            .position(|l| l.contains("↑ 3 rows above · wheel here"))
+            .unwrap_or_else(|| panic!("marker missing: {text}"));
+        assert!(plan < above, "rows above must be below PLAN N/N: {text}");
+    }
+
+    #[test]
+    fn both_sections_keep_the_smart_heading_above_the_scroll_markers() {
+        let mut app = test_app();
+        app.sidebar = true;
+        app.tasks = (0..30)
+            .map(|n| json!({ "text": format!("step {n}"), "status": "todo" }))
+            .collect();
+        app.file_changes = (0..30)
+            .map(|n| {
+                json!({ "path": format!("f{N:02}.txt", N = n), "change": "created",
+                        "added": 1, "removed": 0 })
+            })
+            .collect();
+
+        // The live end is in the file rows: FILES CHANGED replaces PLAN, and
+        // the marker sits below the heading rather than replacing it.
+        let bottom = frame_text(&mut app, 24, 120);
+        assert!(bottom.contains("30 FILES CHANGED"), "{bottom}");
+        assert!(!bottom.contains("PLAN 0/30"), "{bottom}");
+        let lines: Vec<&str> = bottom.lines().collect();
+        let heading = lines
+            .iter()
+            .position(|l| l.contains("30 FILES CHANGED"))
+            .expect("file heading");
+        let above = lines
+            .iter()
+            .position(|l| l.contains("rows above"))
+            .expect("rows above marker");
+        assert!(heading < above, "marker must sit below heading: {bottom}");
+
+        // At the top the pinned heading is PLAN; scrolling within the plan
+        // keeps PLAN above the marker.
+        let max = app.plan_max;
+        app.plan_scroll_by(true, max, max);
+        let top = frame_text(&mut app, 24, 120);
+        assert!(top.contains("PLAN 0/30"), "{top}");
+        assert!(top.contains("step 0"), "{top}");
+        app.plan_scroll_by(false, 3, max);
+        let mid = frame_text(&mut app, 24, 120);
+        let lines: Vec<&str> = mid.lines().collect();
+        let plan = lines
+            .iter()
+            .position(|l| l.contains("PLAN 0/30"))
+            .unwrap_or_else(|| panic!("plan heading missing: {mid}"));
+        let above = lines
+            .iter()
+            .position(|l| l.contains("↑ 3 rows above · wheel here"))
+            .unwrap_or_else(|| panic!("marker missing: {mid}"));
+        assert!(plan < above, "marker must be below PLAN: {mid}");
+
+        // Once the plan itself is scrolled away, the single pinned slot
+        // switches to FILES CHANGED (never to the marker), with the marker
+        // below it.
+        app.plan_scroll_by(true, max, max);
+        let _ = frame_text(&mut app, 24, 120);
+        app.plan_scroll_by(false, 30, max);
+        let seam = frame_text(&mut app, 24, 120);
+        assert!(seam.contains("30 FILES CHANGED"), "{seam}");
+        assert!(!seam.contains("PLAN 0/30"), "{seam}");
+        let lines: Vec<&str> = seam.lines().collect();
+        let heading = lines
+            .iter()
+            .position(|l| l.contains("30 FILES CHANGED"))
+            .expect("file heading at seam");
+        let above = lines
+            .iter()
+            .position(|l| l.contains("↑ 30 rows above · wheel here"))
+            .unwrap_or_else(|| panic!("marker missing at seam: {seam}"));
+        assert!(heading < above, "marker must be below heading: {seam}");
     }
 
     /// One scroll window over both sections: scrolling past the plan reaches

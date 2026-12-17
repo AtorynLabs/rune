@@ -435,9 +435,9 @@ pub struct App {
     /// guessed.
     ///
     /// When it *is* `Some`, it is an **item number over the combined list**,
-    /// not the text of the row: plan items count `0..n`, the FILE CHANGE
-    /// heading is one item at `n`, and its rows continue `n+1..n+1+m` in
-    /// first-touch order. A row's text changes under the reader while they are
+    /// not the text of the row: plan items count `0..n`, and the FILE CHANGE
+    /// rows continue `n..n+m` in first-touch order (section headings are
+    /// chrome, not list items). A row's text changes under the reader while they are
     /// looking at it — `○` becomes `◐` becomes `●`, and the heading's count
     /// moves with it — so a text anchor loses its own line and the panel
     /// jumps. An item's number never moves: both sections are append-only and
