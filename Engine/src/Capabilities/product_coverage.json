@@ -939,6 +939,8 @@
    "ConnectModel",
    "SubAgentToggle",
    "SubAgentAdd",
+   "SubAgentApply",
+   "SubAgentCancel",
    "UiBool",
    "UiScrollLines"
   ]

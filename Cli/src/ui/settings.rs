@@ -5732,16 +5732,7 @@ pub fn hint(app: &App) -> String {
     } else if app.preferences.location.page == Page::Models {
         match app.preferences.location.focus {
             ModelFocus::Providers => "↑↓ provider · → models · Tab sections · Esc back".into(),
-            ModelFocus::Search => {
-                if model_provider(app) != "all" {
-                    let cfg = super::runtime_configuration().snapshot();
-                    let r = super::shortcuts::active_chord("refresh_model_catalog", &cfg);
-                    let m = super::shortcuts::active_chord("enter_model_id", &cfg);
-                    format!("←→ cursor · ↑↓ results · {r} refresh · {m} model ID · Esc back")
-                } else {
-                    "←→ cursor · ↑↓ results · Enter apply · Esc back".into()
-                }
-            }
+            ModelFocus::Search => "←→ cursor · ↑↓ results · Enter apply · Esc back".into(),
             ModelFocus::List => {
                 if model_provider(app) != "all" {
                     let cfg = super::runtime_configuration().snapshot();
@@ -6374,34 +6365,36 @@ fn key_inner(app: &mut App, key: &Key, keyboard: bool, d: &mut Driver) -> bool {
     if app.preferences.location.page == Page::Models {
         let focus = app.preferences.location.focus;
         let cfg = super::runtime_configuration().snapshot();
-        if let Some(action) = super::shortcuts::resolve_models(key, &cfg) {
-            let provider = model_provider(app).to_string();
-            match action {
-                "refresh_model_catalog" => {
-                    if provider == "all" {
-                        notice(
-                            app,
-                            "Select a provider on the left to refresh its catalog.",
-                            Tone::Error,
-                        );
-                    } else {
-                        trigger_refresh_catalog(app, d, &provider);
+        if focus != ModelFocus::Search {
+            if let Some(action) = super::shortcuts::resolve_models(key, &cfg) {
+                let provider = model_provider(app).to_string();
+                match action {
+                    "refresh_model_catalog" => {
+                        if provider == "all" {
+                            notice(
+                                app,
+                                "Select a provider on the left to refresh its catalog.",
+                                Tone::Error,
+                            );
+                        } else {
+                            trigger_refresh_catalog(app, d, &provider);
+                        }
+                        return true;
                     }
-                    return true;
-                }
-                "enter_model_id" => {
-                    if provider == "all" {
-                        notice(
-                            app,
-                            "Select a provider on the left to enter a model ID.",
-                            Tone::Error,
-                        );
-                    } else {
-                        trigger_enter_model_id(app, &provider);
+                    "enter_model_id" => {
+                        if provider == "all" {
+                            notice(
+                                app,
+                                "Select a provider on the left to enter a model ID.",
+                                Tone::Error,
+                            );
+                        } else {
+                            trigger_enter_model_id(app, &provider);
+                        }
+                        return true;
                     }
-                    return true;
+                    _ => {}
                 }
-                _ => {}
             }
         }
         match key {
