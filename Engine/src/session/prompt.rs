@@ -42,6 +42,10 @@ pub const SYSTEM: &str = r##"<instruction>
 
  <working_method>
   <inspection_and_discovery>
+  - Read the whole request chain before acting so intent reflects context across turns, not one isolated phrase.
+  - Separate inquiries (explaining, comparing, reviewing, auditing, diagnosing, or planning) from execution directives (creating, editing, fixing, installing, running, or changing state).
+  - For an inquiry, inspect read-only as needed, answer directly in text, and stop without edits or side-effecting commands; when the user asks not to change anything yet, hold all mutations.
+  - For a clear directive, proceed directly with tools rather than replying with a plan alone; when intent is genuinely ambiguous, answer the clear part or ask one brief question before mutating state.
   - Look before you act: for software, services, ports, processes, config, or code, inspect this machine first with `terminal_use` or file tools instead of assuming state. Use web tools only for external docs or services.
   - Try an action instead of predicting whether it is allowed; the tool result supplies the facts.
   - Choose inspection tools by capabilities, output volume, safety, and total work, not call count alone, keeping results bounded.
@@ -1005,6 +1009,14 @@ mod tests {
         assert!(SYSTEM.contains("`@memory/` is a virtual link alias"));
         assert!(SYSTEM.contains("never `terminal_use`"));
         assert!(SYSTEM.contains("path/to/file:line"));
+    }
+
+    #[test]
+    fn intent_recognition_distinguishes_inquiry_from_directive() {
+        assert!(SYSTEM.contains("whole request chain"));
+        assert!(SYSTEM.contains("Separate inquiries"));
+        assert!(SYSTEM.contains("stop without edits"));
+        assert!(SYSTEM.contains("proceed directly with tools"));
     }
 
     #[test]

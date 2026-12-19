@@ -1026,6 +1026,80 @@ fn a_notification_raised_between_turns_waits_for_the_turn_that_reads_it() {
 }
 
 #[test]
+fn a_withdrawn_notification_is_removed_for_watchers_and_joining_windows_alike() {
+    let s = SESSION;
+    let wake =
+        "<system_notification>Sub-agent web-es (id sa_4) finished (done) in 21 step(s)</system_notification>";
+    let events = vec![
+        Event::TurnStart {
+            session: s,
+            turn: 2,
+            text: Some("Run workers".into()),
+            notification: false,
+            media: Vec::new(),
+            at: 20_000,
+        },
+        Event::Text {
+            session: s,
+            delta: "Working".into(),
+        },
+        Event::Notification {
+            session: s,
+            text: wake.into(),
+            at: 20_100,
+        },
+        Event::Text {
+            session: s,
+            delta: " more".into(),
+        },
+        Event::NotificationWithdrawn {
+            session: s,
+            text: wake.into(),
+        },
+        Event::ToolCall {
+            session: s,
+            id: "t_after".into(),
+            name: "terminal_use".into(),
+            action: "run tests".into(),
+            args: json!({"action": "run tests", "command": "cargo test"}),
+            at: 20_200,
+        },
+        Event::Text {
+            session: s,
+            delta: "All good.".into(),
+        },
+    ];
+    assert_parity(&base_view(), &events);
+    let mut watcher = window();
+    watcher.apply_view(&base_view());
+    for event in &events {
+        watcher.on_event(event.clone());
+    }
+    assert!(watcher.queued_notifications.is_empty());
+    assert!(
+        watcher
+            .blocks
+            .iter()
+            .all(|b| !matches!(b, Block::Notification { .. })),
+        "withdrawn wake must not remain in the watcher's blocks"
+    );
+    let text_at = watcher
+        .blocks
+        .iter()
+        .position(|b| matches!(b, Block::Text { text } if text.contains("Working more")))
+        .expect("streamed text block");
+    let tool_at = watcher
+        .blocks
+        .iter()
+        .position(|b| matches!(b, Block::Tool(t) if t.id == "t_after"))
+        .expect("later tool block");
+    assert!(
+        text_at < tool_at,
+        "later tool call must follow streamed text, not be pinned above a ghost wake"
+    );
+}
+
+#[test]
 fn a_notification_a_background_command_and_an_mcp_request_are_shown_alike() {
     let s = SESSION;
     let events = vec![

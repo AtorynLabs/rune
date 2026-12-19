@@ -258,6 +258,19 @@ fn fold_account(account: &mut Account, event: &Event) {
             Some(run) => run.events.push(event.clone()),
             None => account.waiting.push(event.clone()),
         },
+        // A withdrawn notification was never read by the model: remove it from
+        // what a joining window is handed, matching the window that watched it
+        // draw and then remove it.
+        Event::NotificationWithdrawn { text, .. } => {
+            account.waiting.retain(|held| {
+                !matches!(held, Event::Notification { text: held_text, .. } if held_text == text)
+            });
+            if let Some(run) = account.run.as_mut() {
+                run.events.retain(|held| {
+                    !matches!(held, Event::Notification { text: held_text, .. } if held_text == text)
+                });
+            }
+        }
         Event::TurnStart { turn, .. } => {
             let waiting = std::mem::take(&mut account.waiting);
             let run = account.run.get_or_insert_with(|| Run {
@@ -478,6 +491,72 @@ mod tests {
         })
         .unwrap();
         assert!(bus.run_of(1).is_none(), "its words are on disk now");
+    }
+
+    #[test]
+    fn a_withdrawn_notification_is_removed_from_waiting_and_run_accounts() {
+        let (bus, rx) = bus();
+        let text = "<system_notification>Sub-agent web-es finished</system_notification>";
+        // Raised while no turn runs: kept in `waiting` until a turn starts.
+        bus.send(Event::Notification {
+            session: 1,
+            text: text.into(),
+            at: 10,
+        })
+        .unwrap();
+        assert!(bus
+            .account_of(1)
+            .waiting
+            .iter()
+            .any(|e| matches!(e, Event::Notification { text: held, .. } if held == text)));
+        bus.send(Event::NotificationWithdrawn {
+            session: 1,
+            text: text.into(),
+        })
+        .unwrap();
+        assert!(
+            bus.account_of(1)
+                .waiting
+                .iter()
+                .all(|e| !matches!(e, Event::Notification { text: held, .. } if held == text)),
+            "a withdrawn waiting notification must not be handed to a joining window"
+        );
+
+        // Raised while a run is in flight: kept in `run.events` until done.
+        bus.send(turn(1)).unwrap();
+        bus.send(Event::Notification {
+            session: 1,
+            text: text.into(),
+            at: 20,
+        })
+        .unwrap();
+        bus.send(Event::Notification {
+            session: 1,
+            text: "other".into(),
+            at: 21,
+        })
+        .unwrap();
+        bus.send(Event::NotificationWithdrawn {
+            session: 1,
+            text: text.into(),
+        })
+        .unwrap();
+        let run = bus.run_of(1).unwrap();
+        assert!(
+            run.events
+                .iter()
+                .all(|e| !matches!(e, Event::Notification { text: held, .. } if held == text)),
+            "a withdrawn in-flight notification must be removed from the run account"
+        );
+        assert!(run
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Notification { text: held, .. } if held == "other")));
+        // The live stream still carries the withdrawal for windows that watched it.
+        let seen: Vec<Event> = rx.try_iter().collect();
+        assert!(seen.iter().any(
+            |e| matches!(e, Event::NotificationWithdrawn { session: 1, text: held } if held == text)
+        ));
     }
 
     #[test]

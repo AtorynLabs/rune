@@ -293,13 +293,29 @@ impl Engine {
                         let skill=result["skill"].as_str().unwrap_or_default();
                         let text=crate::frame::block("skill_activation",&[("id",skill),("note","the user activated this skill through Rune")],content);
                         let db=panic::lock(&database);
-                        db.append_message(state.id,NewMessage::context(db.max_turn(state.id)?,&text,ContextMeta::named(ContextKind::Skill,skill)))?;
+                        let turn=db.max_turn(state.id)?;
+                        db.append_message(state.id,NewMessage::context(turn,&text,ContextMeta::named(ContextKind::Skill,skill)))?;
+                        let _=events.send(crate::proto::Event::Context{
+                            session:state.id,
+                            turn,
+                            kind:"skill".into(),
+                            note:skill.into(),
+                            at:crate::store::now_ms(),
+                        });
                     }
                     if request.group=="mcp" && request.operation=="prompt" {
                         let source=request.arguments.first().cloned().unwrap_or_default();
                         let text=crate::frame::block("mcp_prompt",&[("server",&source),("note","the user ran this MCP server prompt; its content comes from the server")],&serde_json::to_string(&result["messages"])?);
                         let db=panic::lock(&database);
-                        db.append_message(state.id,NewMessage::context(db.max_turn(state.id)?,&text,ContextMeta::named(ContextKind::McpPrompt,&source)))?;
+                        let turn=db.max_turn(state.id)?;
+                        db.append_message(state.id,NewMessage::context(turn,&text,ContextMeta::named(ContextKind::McpPrompt,&source)))?;
+                        let _=events.send(crate::proto::Event::Context{
+                            session:state.id,
+                            turn,
+                            kind:"mcp_prompt".into(),
+                            note:source,
+                            at:crate::store::now_ms(),
+                        });
                     }
                     Ok(result)
                 }).and_then(|r|r);
@@ -3354,9 +3370,18 @@ impl crate::session::background::SessionWakeNotifier for EngineNotifier {
     }
 
     fn withdraw(&self, text: &str) -> bool {
-        self.state
-            .upgrade()
-            .is_some_and(|state| state.withdraw_queued(text))
+        let Some(state) = self.state.upgrade() else {
+            return false;
+        };
+        if state.withdraw_queued(text) {
+            let _ = self.rt.events.send(Event::NotificationWithdrawn {
+                session: state.id,
+                text: text.to_string(),
+            });
+            true
+        } else {
+            false
+        }
     }
 
     fn queued(&self) -> usize {
@@ -4020,5 +4045,81 @@ mod tests {
         assert_eq!(xs["top_p"], json!(0.85));
         assert_eq!(xs["max_output"], json!(4096));
         assert_eq!(xs["stop"], json!(["END", "HALT"]));
+    }
+
+    #[test]
+    fn withdrawing_a_queued_notification_emits_withdrawn_once() {
+        let mut t = TestEngine::new("notification-withdrawn", Vec::new());
+        let project = t.project("app");
+        let opened = t.engine.open(&project).unwrap();
+        let state = opened.state;
+        let session = state.id;
+        let text = "<system_notification>\nSub-agent web-es finished\n</system_notification>";
+        state.requeue_front(vec![crate::session::Queued {
+            manual_shell: false,
+            text: text.into(),
+            media: Vec::new(),
+            committed: None,
+            origin: crate::session::Origin::Rune,
+            arrived_at: std::time::Instant::now(),
+        }]);
+        while t.events.try_recv().is_ok() {}
+
+        let notifier = EngineNotifier {
+            rt: t.engine.rt.clone(),
+            state: Arc::downgrade(&state),
+        };
+        use crate::session::background::SessionWakeNotifier as _;
+        assert!(
+            notifier.withdraw(text),
+            "the queued notification must be taken back"
+        );
+        let ev = t
+            .events
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("withdrawn event must reach the stream");
+        assert!(
+            matches!(&ev, Event::NotificationWithdrawn { session: s, text: held } if *s == session && held == text),
+            "unexpected event: {ev:?}"
+        );
+        // Nothing is left in the queue: a second withdraw is a no-op with no event.
+        assert!(!notifier.withdraw(text));
+        assert!(t.events.try_recv().is_err());
+    }
+
+    #[test]
+    fn skill_activation_emits_context_event_so_windows_show_the_notice_live() {
+        let mut t = TestEngine::new("skill-activation-event", Vec::new());
+        let project = t.project("app");
+        let skill_dir = std::path::Path::new(&project).join(".rune/skills/demo");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo\ndescription: Demo skill\n---\nFollow the demo steps.\n",
+        )
+        .unwrap();
+        let (session, skill_id) = {
+            let opened = t.engine.open(&project).unwrap();
+            let id = opened.state.capabilities.select_skill("demo").unwrap().id;
+            (opened.state.id, id)
+        };
+        let (ack, seen) = t.send(|id| Command::CapabilityManage {
+            id,
+            session,
+            request: crate::capabilities::manage::Request {
+                group: "skills".into(),
+                operation: "activate".into(),
+                arguments: vec![skill_id.clone()],
+            },
+        });
+        assert_eq!(ack["skill"], json!(skill_id));
+        assert!(
+            seen.iter().any(|ev| matches!(
+                ev,
+                Event::Context { session: s, kind, note, .. }
+                    if *s == session && kind == "skill" && note == &skill_id
+            )),
+            "activating a skill must broadcast Event::Context live: {seen:?}"
+        );
     }
 }

@@ -9,7 +9,7 @@ Settings UI is opened with Ctrl+G or `/settings`. Not every advanced TOML option
 - Tool limits, retry/network settings and auxiliary-model choices are global.
 - Models selection and the main Generation controls apply to the current session. Saved preferences can be recalled when returning to a model.
 - `[generation]` in rune.toml supplies starting defaults; editing it does not overwrite every existing session's choices.
-- New-session fallback selects a starting provider for new sessions, not the provider for every open conversation.
+- New-session fallback is used only when no valid last-used model exists (global last-used first, then most recent valid session, then this fallback provider using its default model). It does not switch open conversations or fail over errors.
 
 Do not confuse a model's capability ceiling with the output length requested for one conversation.
 

@@ -11,7 +11,7 @@ Use Settings → Connections for endpoint and API-key access. Add connection ask
 | `timeout` | Optional request timeout in whole seconds 5–3600. Edit under Runtime; empty/default removes the override. |
 | `models` | Configured models and explicit model settings. Use Models and Alt+C where available. |
 
-`providers.default` is the fallback provider for new sessions. `providers.excluded_models` lists hidden model IDs; use model Delete/re-add rather than changing it casually.
+`providers.default` is the fallback provider for new sessions when no valid last-used model exists (global last-used first, then most recent valid session, then this provider using its default model); it never switches open conversations or fails over errors. `providers.excluded_models` lists hidden model IDs; use model Delete/re-add rather than changing it casually.
 
 ## Advanced TOML-only options
 These do not have extra controls in the Connections page. Preserve working preset values unless you have a specific compatibility requirement.

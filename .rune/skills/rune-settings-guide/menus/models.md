@@ -12,7 +12,7 @@ Ctrl+F returns to search. Arrows move between panes/results; Home/End and PageUp
 | T on a result | Send a real model test. It can cost money; ask before testing. |
 | Enter model ID… | Add/select an exact custom model ID. This alone does not prove it works. Unknown limits stay unknown. |
 | Refresh catalog | Update available models and published information. Does not switch the active session. Makes a network request. |
-| New-session fallback | Set this provider as the starting fallback for new sessions. Existing choices stay unchanged. |
+| New-session fallback | Fallback provider used only when no valid last-used model exists (starts with that provider's default model). Does not switch open sessions or fail over errors. |
 | Delete on a result | Hide/remove the model from Rune's list and forget its custom model settings. Does not delete an upstream model. Ask before removing. |
 
 Re-adding a removed model uses available catalog information again; do not promise its previous custom choices will return.

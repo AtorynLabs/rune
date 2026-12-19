@@ -3084,12 +3084,17 @@ fn draw_steps_with(
     sink: &mut Sink,
     mut cache: Option<&mut StepCache>,
 ) {
-    if indices.is_empty() {
+    let visible: Vec<usize> = indices
+        .iter()
+        .copied()
+        .filter(|&i| !matches!(&app.blocks[i], Block::Tool(tool) if tool.hidden))
+        .collect();
+    if visible.is_empty() {
         return;
     }
     sink.blank();
-    for (idx, i) in indices.iter().copied().enumerate() {
-        let is_last = idx + 1 == indices.len();
+    for (idx, i) in visible.iter().copied().enumerate() {
+        let is_last = idx + 1 == visible.len();
         let stamp = cache.as_ref().and_then(|cache| {
             let (ambient, stamps) = cache.ambient.as_ref()?;
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -3121,6 +3126,7 @@ fn draw_steps_with(
 
 fn draw_one_step(app: &App, i: usize, is_last: bool, inner: usize, sink: &mut Sink) {
     match &app.blocks[i] {
+        Block::Tool(tool) if tool.hidden => {}
         Block::Tool(tool) => draw_step(app, i, tool, is_last, inner, sink),
         Block::Thinking {
             text,
@@ -3560,8 +3566,44 @@ fn format_bullet_row(
     format!("{spine}{MUTED}{verb_part}{TEXT}{target}{RESET}{note}")
 }
 
+fn format_bullet_rows_wrapped(bullet: &steps::Bullet, spine: &str, max_cols: usize) -> Vec<String> {
+    let note = format_bullet_note(bullet.verb, &bullet.note);
+    let note_w = ansi::width(&note);
+    let verb_part = format!("{:<8} ", bullet.verb);
+    let spine_w = ansi::width(spine);
+    let verb_w = ansi::width(&verb_part);
+    let prefix_w = spine_w + verb_w;
+    let avail = max_cols.saturating_sub(prefix_w).max(8);
+    let mut wrapped = ansi::wrap(&bullet.target, avail);
+    if wrapped.is_empty() {
+        wrapped.push(String::new());
+    }
+    let indent = " ".repeat(verb_w);
+    let mut lines = Vec::with_capacity(wrapped.len() + 1);
+    for (idx, chunk) in wrapped.into_iter().enumerate() {
+        if idx == 0 {
+            lines.push(format!("{spine}{MUTED}{verb_part}{TEXT}{chunk}{RESET}"));
+        } else {
+            lines.push(format!("{spine}{indent}{TEXT}{chunk}{RESET}"));
+        }
+    }
+    if !note.is_empty() {
+        if let Some(last) = lines.last_mut() {
+            if ansi::width(last) + note_w <= max_cols {
+                last.push_str(&note);
+            } else {
+                lines.push(format!("{spine}{indent}{note}"));
+            }
+        }
+    }
+    lines
+}
+
 /// One step: the model's sentence, then what the engine actually did.
 fn draw_step(app: &App, at: usize, tool: &Tool, is_last: bool, inner: usize, sink: &mut Sink) {
+    if tool.hidden {
+        return;
+    }
     let is_processing = (!tool.state.finished() || tool.state == ToolState::Asking) && app.busy;
     let ok = matches!(tool.state, ToolState::Ok | ToolState::Backgrounded);
     let bullet = if tool.state == ToolState::Queued {
@@ -3640,14 +3682,23 @@ fn draw_step(app: &App, at: usize, tool: &Tool, is_last: bool, inner: usize, sin
             "inspect_file" | "create_file" | "patch_file"
         );
         let is_write = matches!(tool.name.as_str(), "create_file" | "patch_file");
+        let is_web_bullet = matches!(tool.name.as_str(), "web_search" | "web_fetch");
         for bullet in &bullets {
-            let line = format_bullet_row(bullet, &spine, is_file_tool, inner + 2);
-            let first = ansi::width(&spine);
-            sink.push_ranges(
-                ansi::truncate(&line, inner + 2),
-                Hit::Block(at),
-                vec![Span::new(first..inner + 2)],
-            );
+            if is_web_bullet {
+                let first = ansi::width(&spine);
+                for line in format_bullet_rows_wrapped(bullet, &spine, inner + 2) {
+                    let end = ansi::width(&line).max(first);
+                    sink.push_ranges(line, Hit::Block(at), vec![Span::new(first..end)]);
+                }
+            } else {
+                let line = format_bullet_row(bullet, &spine, is_file_tool, inner + 2);
+                let first = ansi::width(&spine);
+                sink.push_ranges(
+                    ansi::truncate(&line, inner + 2),
+                    Hit::Block(at),
+                    vec![Span::new(first..inner + 2)],
+                );
+            }
             // A write that failed, or a read whose path was not found, says so
             // cleanly via its red bullet — never leaking model-facing
             // `<tool_notice>` path hints into a giant yellow box under the path.
@@ -17033,5 +17084,93 @@ mod tests {
             chat.scroll_anchor.as_ref().map(|a| &a.text),
             Some(&anchor.text)
         );
+    }
+
+    #[test]
+    fn hidden_terminal_tool_stays_invisible_until_command_streams() {
+        let mut app = test_app();
+        let session = app.session.unwrap();
+        app.busy = true;
+        app.on_event(runeengine::proto::Event::ToolArgs {
+            session,
+            id: "term_stream_1".into(),
+            name: "terminal_use".into(),
+            delta: r#"{"action":"Run check""#.into(),
+            shell: None,
+            index: 0,
+        });
+        assert!(app.tool_by_id("term_stream_1").unwrap().hidden);
+        let hidden_frame = frame_text(&mut app, 24, 100);
+        assert!(
+            !hidden_frame.contains("Run check"),
+            "hidden terminal_use heading must not render before command arrives: {hidden_frame}"
+        );
+        assert!(
+            !hidden_frame.contains("Terminal"),
+            "hidden terminal_use box must not render before command arrives: {hidden_frame}"
+        );
+
+        // Streaming the command reveals the step while keeping streaming active.
+        app.on_event(runeengine::proto::Event::ToolArgs {
+            session,
+            id: "term_stream_1".into(),
+            name: "terminal_use".into(),
+            delta: r#","command":"echo hi"}"#.into(),
+            shell: None,
+            index: 0,
+        });
+        assert!(!app.tool_by_id("term_stream_1").unwrap().hidden);
+        let shown_frame = frame_text(&mut app, 24, 100);
+        assert!(
+            shown_frame.contains("echo hi"),
+            "terminal_use must render as soon as command streams: {shown_frame}"
+        );
+    }
+
+    #[test]
+    fn web_search_and_web_fetch_bullets_wrap_without_ellipsis() {
+        let query = "MyRepublic Indonesia add-on IP publik statis aktivasi teknisi datang ke rumah atau remote reboot ONT pengalaman";
+        let url = "https://docs.example.com/very/long/path/reference/configuration/settings/models/new-session-fallback";
+        for (name, args_json, verb, expected_tail) in [
+            (
+                "web_search",
+                json!({"action": "Search", "query": query}),
+                "Look up",
+                "pengalaman",
+            ),
+            (
+                "web_fetch",
+                json!({"action": "Fetch", "url": url}),
+                "Fetch",
+                "new-session-fallback",
+            ),
+        ] {
+            let mut app = test_app();
+            app.sidebar = false;
+            let mut tool = Tool::new("w1".into(), name.into(), "Check docs".into());
+            tool.settle(&args_json);
+            tool.state = ToolState::Ok;
+            app.blocks.push(Block::of(tool));
+            let text = frame_text(&mut app, 24, 52);
+            let step_lines: Vec<&str> = text
+                .lines()
+                .skip_while(|l| !l.contains(verb))
+                .take_while(|l| !l.trim().is_empty())
+                .collect();
+            let step_text = step_lines.join("\n");
+            assert!(step_text.contains(verb), "{name} missing verb: {text}");
+            assert!(
+                step_text.contains(expected_tail),
+                "{name} truncated tail {expected_tail:?}: {step_text}"
+            );
+            assert!(
+                step_lines.len() >= 2,
+                "{name} should wrap across multiple lines: {step_text}"
+            );
+            assert!(
+                !step_text.contains('…'),
+                "{name} must wrap instead of truncating with ellipsis: {step_text}"
+            );
+        }
     }
 }

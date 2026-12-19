@@ -186,6 +186,8 @@ pub struct State {
     notice: Option<Notice>,
     health: HashMap<String, Notice>,
     pub(super) pending: Option<u64>,
+    pub(super) catalogue_pending: Option<(u64, String)>,
+    pub(super) sub_agent_draft: Option<Vec<(String, String, bool)>>,
     pub(crate) serial: u64,
     pub(crate) deferred_apply: Vec<DeferredApply>,
     pub(crate) deferred_config: Vec<DeferredConfig>,
@@ -246,6 +248,9 @@ impl State {
         if !matches!(page, Page::Setup(_)) {
             self.setup = None;
         }
+        if !matches!(page, Page::SubAgentModels) {
+            self.sub_agent_draft = None;
+        }
     }
 
     /// False only at the root: the caller then closes Settings.
@@ -276,9 +281,14 @@ impl State {
             return true;
         }
         if let Some(parent) = self.parents.pop() {
+            let left_sub_agents =
+                self.location.page == Page::SubAgentModels && parent.page != Page::SubAgentModels;
             self.location = parent;
             self.tabs = false;
             self.setup = None;
+            if left_sub_agents {
+                self.sub_agent_draft = None;
+            }
             true
         } else {
             false
@@ -1055,6 +1065,8 @@ pub enum Kind {
         provider: String,
         id: String,
     },
+    SubAgentApply,
+    SubAgentCancel,
 }
 
 pub struct Row {
@@ -1996,36 +2008,52 @@ fn model_rows(app: &App) -> Vec<Row> {
                 "Try another search or refresh this provider's catalog.".into(),
             ));
         }
+        let cfg = super::runtime_configuration().snapshot();
+        let enter_chord = super::shortcuts::active_chord("enter_model_id", &cfg);
+        let refresh_chord = super::shortcuts::active_chord("refresh_model_catalog", &cfg);
+        let refreshing_this = app
+            .preferences
+            .catalogue_pending
+            .as_ref()
+            .is_some_and(|(_, p)| p == name);
         out.push(
             Row::new(
                 Kind::Edit(Field::Model),
                 "Enter model ID…",
-                format!("via {name}"),
+                format!("via {name} ({enter_chord})"),
             )
-            .help("Enter an exact custom model ID for this provider."),
+            .help("Enter an exact custom model ID for this provider. Customizable shortcut in Appearance -> Shortcuts."),
         );
         out.push(
             Row::new(
                 Kind::Default(name.into()),
                 "New-session fallback",
                 if p["default"].as_bool().unwrap_or(false) {
-                    "Active fallback default"
+                    "Active fallback"
                 } else {
                     "Set as fallback ↵"
                 }
                 .into(),
             )
             .help(
-                "The initial provider for new sessions; existing session choices stay unchanged.",
+                "Used only when no valid last-used model exists (starts with this provider's default model). Never switches open sessions or fails over errors.",
             ),
         );
         out.push(
             Row::new(
                 Kind::Refresh(name.into()),
                 "Refresh catalog",
-                "Update available models".into(),
+                if refreshing_this {
+                    format!("{} Refreshing…", super::pulse::spinner(app.frame))
+                } else {
+                    format!("Update models ({refresh_chord})")
+                },
             )
-            .help("Fetch the model list without changing the active session."),
+            .help(if refreshing_this {
+                "• Refreshing catalog — repeat presses are ignored until this completes."
+            } else {
+                "Fetch the model list without changing the active session. Customizable shortcut in Appearance -> Shortcuts."
+            }),
         );
     } else {
         out.push(Row::new(
@@ -2517,14 +2545,92 @@ fn active_sub_agent_using<'a>(app: &'a App, provider: &str, id: &str) -> Option<
         .map(|sa| sa.name.as_str())
 }
 
+fn sub_agent_view_pool(app: &App) -> Vec<(String, String, bool)> {
+    app.preferences
+        .sub_agent_draft
+        .clone()
+        .unwrap_or_else(|| sub_agent_pool(app))
+}
+
+fn sub_agent_draft_dirty(app: &App) -> bool {
+    app.preferences
+        .sub_agent_draft
+        .as_ref()
+        .is_some_and(|draft| draft != &sub_agent_pool(app))
+}
+
+fn stage_sub_agent_pool(app: &mut App, entries: Vec<(String, String, bool)>) {
+    if entries == sub_agent_pool(app) {
+        app.preferences.sub_agent_draft = None;
+    } else {
+        app.preferences.sub_agent_draft = Some(entries);
+    }
+}
+
+fn apply_sub_agent_draft(app: &mut App, d: &mut Driver) {
+    let Some(draft) = app.preferences.sub_agent_draft.clone() else {
+        notice(app, "No pending sub-agent model changes.", Tone::Good);
+        return;
+    };
+    let saved = sub_agent_pool(app);
+    if draft == saved {
+        app.preferences.sub_agent_draft = None;
+        notice(app, "No pending sub-agent model changes.", Tone::Good);
+        return;
+    }
+    // Re-check active sub-agents against the full draft before persisting anything.
+    for (p, id, was_on) in &saved {
+        if *was_on {
+            let next_on = draft
+                .iter()
+                .find(|(dp, did, _)| dp == p && did == id)
+                .map(|(_, _, en)| *en);
+            if next_on != Some(true) {
+                if let Some(worker) = active_sub_agent_using(app, p, id) {
+                    let action = if next_on.is_none() {
+                        "remove"
+                    } else {
+                        "disable"
+                    };
+                    notice(
+                        app,
+                        &format!("Cannot {action} {p}:{id} while sub-agent `{worker}` is active."),
+                        Tone::Error,
+                    );
+                    return;
+                }
+            }
+        }
+    }
+    let count = draft.len();
+    app.preferences.sub_agent_draft = None;
+    save_sub_agent_pool(app, &draft, d);
+    settle(app);
+    notice(
+        app,
+        &format!("Saved sub-agent model pool ({count} entries)."),
+        Tone::Good,
+    );
+}
+
 fn sub_agent_model_rows(app: &App) -> Vec<Row> {
-    let pool = sub_agent_pool(app);
-    let mut out = vec![Row::new(Kind::Fact, "ADDED MODELS", String::new())];
+    let saved = sub_agent_pool(app);
+    let pool = sub_agent_view_pool(app);
+    let dirty = pool != saved;
+    let mut out = vec![Row::new(
+        Kind::Fact,
+        if dirty {
+            "ADDED MODELS (UNSAVED)"
+        } else {
+            "ADDED MODELS"
+        },
+        String::new(),
+    )];
     if pool.is_empty() {
         out.push(Row::new(
             Kind::Fact,
             "(none added yet)",
-            "Select a model below to add (default disabled)".into(),
+            "Select a model below to stage (default disabled)".into(),
         ));
     } else {
         for (idx, (p, id, on)) in pool.iter().enumerate() {
@@ -2544,9 +2650,27 @@ fn sub_agent_model_rows(app: &App) -> Vec<Row> {
                     &format!("{}. {mark} {p}:{id}", idx + 1),
                     state.into(),
                 )
-                .help("Space/Enter toggle enabled · Del/Backspace remove (locked while active)"),
+                .help("Space/Enter stages toggle · Del/Backspace stages remove · Apply saves once"),
             );
         }
+    }
+    if dirty {
+        out.push(
+            Row::new(
+                Kind::SubAgentApply,
+                "[ Apply changes ]",
+                "Save staged sub-agent models once".into(),
+            )
+            .help("Saves all staged add, remove, and toggle changes in one update."),
+        );
+        out.push(
+            Row::new(
+                Kind::SubAgentCancel,
+                "[ Cancel ]",
+                "Discard unsaved changes".into(),
+            )
+            .help("Reverts staged changes back to the saved sub-agent model pool."),
+        );
     }
     out.push(Row::new(Kind::Fact, "ALL MODELS", String::new()));
     let q = app.preferences.location.query.trim().to_ascii_lowercase();
@@ -2581,7 +2705,7 @@ fn sub_agent_model_rows(app: &App) -> Vec<Row> {
                     &full,
                     status.to_string(),
                 )
-                .help("Enter adds (disabled by default) or removes if already added"),
+                .help("Enter stages add (disabled) or remove · press Apply to save"),
             );
         }
     }
@@ -2653,6 +2777,33 @@ fn sub_agent_models_body(app: &App, rows: &[Row], width: usize) -> (Sink, usize)
                     Hit::Settings(Target::Row(i)),
                 );
             }
+            Kind::SubAgentApply | Kind::SubAgentCancel => {
+                let is_sel = list_focused && i == selected;
+                let chev = if is_sel {
+                    format!("{ACCENT}›{RESET}")
+                } else {
+                    " ".to_string()
+                };
+                let ink = if matches!(row.kind, Kind::SubAgentApply) {
+                    if is_sel {
+                        format!("{OK}{BOLD}")
+                    } else {
+                        OK.to_string()
+                    }
+                } else if is_sel {
+                    format!("{REMOVED}{BOLD}")
+                } else {
+                    MUTED.to_string()
+                };
+                body.push_at(
+                    format!(
+                        "  {chev} {ink}{}{RESET}  {MUTED}{}{RESET}",
+                        safe(&row.label),
+                        safe(&row.value)
+                    ),
+                    Hit::Settings(Target::Row(i)),
+                );
+            }
             Kind::SubAgentAdd { .. } => {
                 has_all_models = true;
                 let is_sel = list_focused && i == selected;
@@ -2716,9 +2867,9 @@ fn provider_rows(app: &App) -> Vec<Row> {
             .unwrap_or_else(|| "Standard API".to_string());
         let models_cnt = p["models"].as_array().map(|a| a.len()).unwrap_or(0);
         let status_desc = match (is_active, is_default) {
-            (true, true) => "Active session · Default fallback",
+            (true, true) => "Active session · Fallback (if no history)",
             (true, false) => "Active session",
-            (false, true) => "Configured · Default fallback",
+            (false, true) => "Configured · Fallback (if no history)",
             (false, false) => "Configured on this device",
         };
         let mut out = vec![
@@ -5581,11 +5732,35 @@ pub fn hint(app: &App) -> String {
     } else if app.preferences.location.page == Page::Models {
         match app.preferences.location.focus {
             ModelFocus::Providers => "↑↓ provider · → models · Tab sections · Esc back".into(),
-            ModelFocus::Search => "←→ cursor · ↑↓ results · Enter apply · Esc back".into(),
-            ModelFocus::List => {
-                "↑↓ model · ← providers · Enter apply · Alt+C configure · 't' test · Del delete"
-                    .into()
+            ModelFocus::Search => {
+                if model_provider(app) != "all" {
+                    let cfg = super::runtime_configuration().snapshot();
+                    let r = super::shortcuts::active_chord("refresh_model_catalog", &cfg);
+                    let m = super::shortcuts::active_chord("enter_model_id", &cfg);
+                    format!("←→ cursor · ↑↓ results · {r} refresh · {m} model ID · Esc back")
+                } else {
+                    "←→ cursor · ↑↓ results · Enter apply · Esc back".into()
+                }
             }
+            ModelFocus::List => {
+                if model_provider(app) != "all" {
+                    let cfg = super::runtime_configuration().snapshot();
+                    let r = super::shortcuts::active_chord("refresh_model_catalog", &cfg);
+                    let m = super::shortcuts::active_chord("enter_model_id", &cfg);
+                    format!(
+                        "↑↓ model · ↵ apply · Alt+C cfg · 't' test · Del · {r} refresh · {m} ID"
+                    )
+                } else {
+                    "↑↓ model · ← providers · Enter apply · Alt+C configure · 't' test · Del delete"
+                        .into()
+                }
+            }
+        }
+    } else if app.preferences.location.page == Page::SubAgentModels {
+        if sub_agent_draft_dirty(app) {
+            "Space/Enter stage · Del remove · Apply/Cancel unsaved changes · Esc discard".into()
+        } else {
+            "Space/Enter stage toggle · Del/Backspace stage remove · Esc ← Generation".into()
         }
     } else if app.preferences.location.page == Page::Appearance
         && rows(app)
@@ -6144,7 +6319,7 @@ fn key_inner(app: &mut App, key: &Key, keyboard: bool, d: &mut Driver) -> bool {
                         _ => None,
                     };
                     if let Some((provider, id)) = target {
-                        let mut pool = sub_agent_pool(app);
+                        let mut pool = sub_agent_view_pool(app);
                         if pool.iter().any(|(p, m, _)| p == &provider && m == &id) {
                             if let Some(worker) = active_sub_agent_using(app, &provider, &id) {
                                 let msg = format!(
@@ -6154,11 +6329,13 @@ fn key_inner(app: &mut App, key: &Key, keyboard: bool, d: &mut Driver) -> bool {
                                 return true;
                             }
                             pool.retain(|(p, m, _)| !(p == &provider && m == &id));
-                            save_sub_agent_pool(app, &pool, d);
+                            stage_sub_agent_pool(app, pool);
                             settle(app);
                             notice(
                                 app,
-                                &format!("Removed {provider}:{id} from sub-agent pool."),
+                                &format!(
+                                    "Staged removal of {provider}:{id}. Select Apply to save."
+                                ),
                                 Tone::Good,
                             );
                         }
@@ -6196,6 +6373,37 @@ fn key_inner(app: &mut App, key: &Key, keyboard: bool, d: &mut Driver) -> bool {
     }
     if app.preferences.location.page == Page::Models {
         let focus = app.preferences.location.focus;
+        let cfg = super::runtime_configuration().snapshot();
+        if let Some(action) = super::shortcuts::resolve_models(key, &cfg) {
+            let provider = model_provider(app).to_string();
+            match action {
+                "refresh_model_catalog" => {
+                    if provider == "all" {
+                        notice(
+                            app,
+                            "Select a provider on the left to refresh its catalog.",
+                            Tone::Error,
+                        );
+                    } else {
+                        trigger_refresh_catalog(app, d, &provider);
+                    }
+                    return true;
+                }
+                "enter_model_id" => {
+                    if provider == "all" {
+                        notice(
+                            app,
+                            "Select a provider on the left to enter a model ID.",
+                            Tone::Error,
+                        );
+                    } else {
+                        trigger_enter_model_id(app, &provider);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
         match key {
             Key::Tab | Key::ShiftTab => app.preferences.tabs = true,
             Key::Left | Key::Right if focus != ModelFocus::Search => {
@@ -6847,13 +7055,7 @@ pub fn open(app: &mut App, row: &Row, d: &mut Driver) {
         }
         Kind::Refresh(name) => {
             let name = name.clone();
-            send(
-                app,
-                d,
-                Operation::Catalogue(name.clone()),
-                "Refreshing model catalog…",
-                |id| Command::ProviderModels { id, name },
-            );
+            trigger_refresh_catalog(app, d, &name);
         }
         Kind::Default(name) => {
             let is_already = provider_list(app)
@@ -6864,7 +7066,9 @@ pub fn open(app: &mut App, row: &Row, d: &mut Driver) {
             if is_already {
                 notice(
                     app,
-                    &format!("{name} is already the fallback for new sessions. Select another provider to change."),
+                    &format!(
+                        "{name} is already the fallback (used only when no valid last-used model exists)."
+                    ),
                     Tone::Good,
                 );
                 return;
@@ -6874,7 +7078,7 @@ pub fn open(app: &mut App, row: &Row, d: &mut Driver) {
                 app,
                 d,
                 Operation::Registry(format!(
-                    "{name} is now the default fallback for new sessions."
+                    "{name} set as fallback for new sessions with no valid last-used model."
                 )),
                 "Saving fallback…",
                 |id| Command::ProviderDefault { id, name },
@@ -7049,7 +7253,7 @@ pub fn open(app: &mut App, row: &Row, d: &mut Driver) {
             ),
         },
         Kind::SubAgentToggle { provider, id } => {
-            let mut pool = sub_agent_pool(app);
+            let mut pool = sub_agent_view_pool(app);
             if let Some(entry) = pool.iter_mut().find(|(p, m, _)| p == provider && m == id) {
                 if entry.2 {
                     if let Some(worker) = active_sub_agent_using(app, provider, id) {
@@ -7063,11 +7267,11 @@ pub fn open(app: &mut App, row: &Row, d: &mut Driver) {
                 entry.2 = !entry.2;
                 let now_on = entry.2;
                 let (p, m) = (provider.clone(), id.clone());
-                save_sub_agent_pool(app, &pool, d);
+                stage_sub_agent_pool(app, pool);
                 notice(
                     app,
                     &format!(
-                        "{p}:{m} {} for sub-agents.",
+                        "Staged {p}:{m} as {}. Select Apply to save.",
                         if now_on { "enabled" } else { "disabled" }
                     ),
                     Tone::Good,
@@ -7075,7 +7279,7 @@ pub fn open(app: &mut App, row: &Row, d: &mut Driver) {
             }
         }
         Kind::SubAgentAdd { provider, id } => {
-            let mut pool = sub_agent_pool(app);
+            let mut pool = sub_agent_view_pool(app);
             if let Some(idx) = pool.iter().position(|(p, m, _)| p == provider && m == id) {
                 if let Some(worker) = active_sub_agent_using(app, provider, id) {
                     let msg = format!(
@@ -7086,27 +7290,99 @@ pub fn open(app: &mut App, row: &Row, d: &mut Driver) {
                 }
                 let (p, m) = (provider.clone(), id.clone());
                 pool.remove(idx);
-                save_sub_agent_pool(app, &pool, d);
+                stage_sub_agent_pool(app, pool);
                 settle(app);
                 notice(
                     app,
-                    &format!("Removed {p}:{m} from sub-agent pool."),
+                    &format!("Staged removal of {p}:{m}. Select Apply to save."),
                     Tone::Good,
                 );
             } else {
                 let (p, m) = (provider.clone(), id.clone());
                 pool.push((p.clone(), m.clone(), false));
-                save_sub_agent_pool(app, &pool, d);
+                stage_sub_agent_pool(app, pool);
+                settle(app);
                 notice(
                     app,
                     &format!(
-                        "Added {p}:{m} (disabled by default). Enable it in ADDED MODELS above."
+                        "Staged {p}:{m} (disabled). Enable in ADDED MODELS and select Apply to save."
                     ),
                     Tone::Good,
                 );
             }
         }
+        Kind::SubAgentApply => apply_sub_agent_draft(app, d),
+        Kind::SubAgentCancel => {
+            app.preferences.sub_agent_draft = None;
+            settle(app);
+            notice(
+                app,
+                "Discarded pending sub-agent model changes.",
+                Tone::Good,
+            );
+        }
     }
+}
+
+fn trigger_refresh_catalog(app: &mut App, d: &mut Driver, name: &str) {
+    if let Some((_, active)) = &app.preferences.catalogue_pending {
+        let active = active.clone();
+        notice(
+            app,
+            &format!("• Catalog refresh for {active} is already running. Wait until it finishes."),
+            Tone::Busy,
+        );
+        return;
+    }
+    if app.preferences.pending.is_some() {
+        notice(
+            app,
+            "• Another operation is still running. Wait until it finishes.",
+            Tone::Busy,
+        );
+        return;
+    }
+    let name_owned = name.to_string();
+    let msg = format!("Refreshing {name_owned} model catalog…");
+    send(
+        app,
+        d,
+        Operation::Catalogue(name_owned.clone()),
+        &msg,
+        |id| Command::ProviderModels {
+            id,
+            name: name_owned,
+        },
+    );
+    if let Some(tok) = app.preferences.pending {
+        app.preferences.catalogue_pending = Some((tok, name.to_string()));
+    }
+}
+
+fn trigger_enter_model_id(app: &mut App, name: &str) {
+    if app.preferences.editor.is_some() || app.preferences.shortcut_capture.is_some() {
+        notice(
+            app,
+            "• Close the active input before entering another model ID.",
+            Tone::Busy,
+        );
+        return;
+    }
+    if app.preferences.pending.is_some() {
+        notice(
+            app,
+            "• Wait for the current operation to finish before entering a model ID.",
+            Tone::Busy,
+        );
+        return;
+    }
+    let row = Row::new(
+        Kind::Edit(Field::Model),
+        "Enter model ID…",
+        format!("via {name}"),
+    )
+    .help("Enter an exact custom model ID for this provider.");
+    open_editor(app, Field::Model, &row);
 }
 
 fn next_editor_id() -> u64 {
@@ -9167,6 +9443,14 @@ pub fn ack(app: &mut App, request: Request, ok: bool, error: Option<String>, dat
     }
     if app.preferences.pending == Some(request.token) {
         app.preferences.pending = None;
+    }
+    if app
+        .preferences
+        .catalogue_pending
+        .as_ref()
+        .is_some_and(|(tok, _)| *tok == request.token)
+    {
+        app.preferences.catalogue_pending = None;
     }
     let data = data.unwrap_or(Value::Null);
     if let Some(registry) = data.get("registry") {
@@ -13314,7 +13598,7 @@ mod tests {
         );
         assert_eq!(
             hint(&app),
-            "↑↓ navigate · Enter open · Tab sections · Esc back"
+            "Space/Enter stage toggle · Del/Backspace stage remove · Esc ← Generation"
         );
 
         let (sink, _) = render_interactive(&mut app, 100, 30);
@@ -13345,27 +13629,40 @@ mod tests {
         );
         click(&mut app, Target::Row(target_idx), 10, &mut d);
         assert_eq!(app.model(), before_model);
+        // Staged only: saved pool is untouched until Apply is activated.
         assert_eq!(
             app.settings["configuration"]["sub_agent"]["models"],
-            json!([{"provider": "9router", "id": "bzl/gpt-5.4", "enabled": false}])
+            json!([])
         );
 
-        // Now ADDED MODELS contains `1. [ ] 9router:bzl/gpt-5.4` inline; 2-click toggles enabled.
-        let rs2 = rows(&app);
-        let toggle_idx = rs2
+        // Now ADDED MODELS contains `1. [ ] 9router:bzl/gpt-5.4` inline plus Apply/Cancel.
+        let toggle_idx = rows(&app)
             .iter()
             .position(|r| matches!(r.kind, Kind::SubAgentToggle { .. }))
             .unwrap();
+        // Because Apply/Cancel shifted ALL MODELS onto the old row index,
+        // settle() lands focus on the newly staged row (toggle_idx).
+        assert_eq!(app.preferences.location.row, toggle_idx);
         click(&mut app, Target::Row(toggle_idx), 10, &mut d);
         assert_eq!(
             app.settings["configuration"]["sub_agent"]["models"],
-            json!([{"provider": "9router", "id": "bzl/gpt-5.4", "enabled": false}])
+            json!([])
         );
-        click(&mut app, Target::Row(toggle_idx), 10, &mut d);
+        assert!(rows(&app)
+            .get(toggle_idx)
+            .is_some_and(|r| r.value == "enabled"));
+        let apply_idx = rows(&app)
+            .iter()
+            .position(|r| r.kind == Kind::SubAgentApply)
+            .expect("Apply row should appear while draft is dirty");
+        assert!(rows(&app).iter().any(|r| r.kind == Kind::SubAgentCancel));
+        click(&mut app, Target::Row(apply_idx), 10, &mut d);
+        click(&mut app, Target::Row(apply_idx), 10, &mut d);
         assert_eq!(
             app.settings["configuration"]["sub_agent"]["models"],
             json!([{"provider": "9router", "id": "bzl/gpt-5.4", "enabled": true}])
         );
+        assert!(rows(&app).iter().all(|r| r.kind != Kind::SubAgentApply));
 
         // Active sub-agent guard: while a worker is running on `9router:bzl/gpt-5.4`,
         // neither disabling in ADDED MODELS nor Enter-to-remove in ALL MODELS is allowed.
@@ -13411,14 +13708,115 @@ mod tests {
             "active sub-agent model must not be removed"
         );
 
-        // Once worker finishes, pressing Enter again in ALL MODELS removes it from pool.
+        // Once worker finishes, pressing Enter stages removal; Cancel restores saved state.
         app.sub_agents[0].status = "done".into();
         key(&mut app, &Key::Enter, &mut d);
         assert_eq!(
             app.settings["configuration"]["sub_agent"]["models"],
-            json!([]),
-            "Enter again in ALL MODELS must remove an already-added inactive model"
+            json!([{"provider": "9router", "id": "bzl/gpt-5.4", "enabled": true}])
         );
+        let cancel_idx = rows(&app)
+            .iter()
+            .position(|r| r.kind == Kind::SubAgentCancel)
+            .expect("Cancel row should appear while removal is staged");
+        app.preferences.location.row = cancel_idx;
+        key(&mut app, &Key::Enter, &mut d);
+        assert_eq!(
+            app.settings["configuration"]["sub_agent"]["models"],
+            json!([{"provider": "9router", "id": "bzl/gpt-5.4", "enabled": true}])
+        );
+        assert!(rows(&app).iter().all(|r| r.kind != Kind::SubAgentApply));
+
+        // Staging removal again and pressing Apply removes it from the saved pool.
+        let all_target_idx = rows(&app)
+            .iter()
+            .position(|r| matches!(r.kind, Kind::SubAgentAdd { ref id, .. } if id == "bzl/gpt-5.4"))
+            .unwrap();
+        app.preferences.location.row = all_target_idx;
+        key(&mut app, &Key::Enter, &mut d);
+        let apply_idx = rows(&app)
+            .iter()
+            .position(|r| r.kind == Kind::SubAgentApply)
+            .unwrap();
+        app.preferences.location.row = apply_idx;
+        key(&mut app, &Key::Enter, &mut d);
+        assert_eq!(
+            app.settings["configuration"]["sub_agent"]["models"],
+            json!([]),
+            "Apply after staging removal must remove an inactive model"
+        );
+
+        // Leaving the page discards unsaved draft changes and keeps the saved pool.
+        app.preferences.navigate(Page::SubAgentModels);
+        let add_idx = rows(&app)
+            .iter()
+            .position(|r| matches!(r.kind, Kind::SubAgentAdd { .. }))
+            .unwrap();
+        app.preferences.location.row = add_idx;
+        key(&mut app, &Key::Enter, &mut d);
+        assert!(app.preferences.sub_agent_draft.is_some());
+        assert!(app.preferences.back());
+        assert!(app.preferences.sub_agent_draft.is_none());
+        assert_eq!(
+            app.settings["configuration"]["sub_agent"]["models"],
+            json!([])
+        );
+
+        d.engine.shutdown();
+    }
+
+    #[test]
+    fn model_page_shortcuts_trigger_refresh_and_model_id_with_anti_spam() {
+        let mut app = app();
+        let mut d = super::super::test_driver("model-shortcuts-antispam");
+        app.preferences.navigate(Page::Models);
+        app.preferences.location.provider = "alpha".into();
+        app.preferences.location.focus = ModelFocus::List;
+        settle(&mut app);
+
+        // Alt+I opens the custom model ID editor and repeated Alt+I does not replace it.
+        assert!(key(&mut app, &Key::Alt('i'), &mut d));
+        let editor_id = app.preferences.editor.as_ref().unwrap().id;
+        assert!(matches!(
+            app.preferences.editor.as_ref().unwrap().field,
+            Field::Model
+        ));
+        assert!(key(&mut app, &Key::Alt('i'), &mut d));
+        assert_eq!(app.preferences.editor.as_ref().unwrap().id, editor_id);
+        app.preferences.editor = None;
+
+        // Alt+R starts catalog refresh; repeat Alt+R and Alt+I are ignored with bullet feedback.
+        assert!(key(&mut app, &Key::Alt('r'), &mut d));
+        let (tok, who) = app.preferences.catalogue_pending.clone().unwrap();
+        assert_eq!(who, "alpha");
+        let serial_after_first = app.preferences.serial;
+        let refresh_row = rows(&app)
+            .into_iter()
+            .find(|r| matches!(r.kind, Kind::Refresh(_)))
+            .unwrap();
+        assert!(refresh_row.value.contains("Refreshing"));
+        assert!(refresh_row.help.contains("• "));
+
+        assert!(key(&mut app, &Key::Alt('r'), &mut d));
+        assert_eq!(app.preferences.serial, serial_after_first);
+        assert_eq!(app.preferences.catalogue_pending.as_ref().unwrap().0, tok);
+        assert!(app
+            .preferences
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.text.contains("• ") && n.text.contains("already running")));
+        assert!(key(&mut app, &Key::Alt('i'), &mut d));
+        assert!(app.preferences.editor.is_none());
+        assert!(app.preferences.notice.as_ref().is_some_and(
+            |n| n.text.contains("• ") && n.text.contains("Wait for the current operation")
+        ));
+
+        // Fallback help clarifies actual precedence (last-used valid model wins).
+        let fallback_row = rows(&app)
+            .into_iter()
+            .find(|r| matches!(r.kind, Kind::Default(_)))
+            .unwrap();
+        assert!(fallback_row.help.contains("no valid last-used model"));
 
         d.engine.shutdown();
     }

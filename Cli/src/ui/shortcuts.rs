@@ -12,6 +12,7 @@ use super::input::{Direction, Key};
 pub enum Kind {
     Global(&'static str),
     Editing(EditAction),
+    Models(&'static str),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -94,6 +95,21 @@ pub const ALL: &[ShortcutDef] = &[
         default_chord: "Ctrl+F",
         description: "Toggle faster mouse wheel scrolling",
         kind: Kind::Global("toggle_fast_scroll"),
+    },
+    // Settings -> Models shortcuts (scoped to Models page)
+    ShortcutDef {
+        id: "refresh_model_catalog",
+        title: "Refresh catalog",
+        default_chord: "Alt+R",
+        description: "Refresh the selected provider model catalog",
+        kind: Kind::Models("refresh_model_catalog"),
+    },
+    ShortcutDef {
+        id: "enter_model_id",
+        title: "Enter model ID",
+        default_chord: "Alt+I",
+        description: "Open the custom model ID input",
+        kind: Kind::Models("enter_model_id"),
     },
     // Text editing shortcuts
     ShortcutDef {
@@ -433,11 +449,34 @@ pub fn resolve_editing(
     None
 }
 
+pub fn resolve_models(
+    key: &Key,
+    config: &runeengine::settings::configuration::Configuration,
+) -> Option<&'static str> {
+    for def in ALL {
+        if let Kind::Models(action_id) = def.kind {
+            if active_key(def.id, config).as_ref() == Some(key) {
+                return Some(action_id);
+            }
+        }
+    }
+    None
+}
+
+fn scope_of(kind: Kind) -> u8 {
+    match kind {
+        Kind::Global(_) | Kind::Editing(_) => 0,
+        Kind::Models(_) => 1,
+    }
+}
+
 fn surface_conflict(id: &str, key: &Key, chord: &str) -> Option<String> {
     match key {
         Key::Alt(c) => match c.to_ascii_lowercase() {
             'f' => Some("Alt+F is used for Search in Settings.".into()),
-            'r' if id != "edit_redo" => Some("Alt+R is used for Rename in SessionPicker.".into()),
+            'r' if !matches!(id, "edit_redo" | "refresh_model_catalog") => {
+                Some("Alt+R is used for Rename in SessionPicker.".into())
+            }
             's' => Some(
                 "Alt+S is used for Branches in SessionPicker and Diff toggle in Undo/Redo.".into(),
             ),
@@ -527,8 +566,9 @@ pub fn validate_rebind(
             ));
         }
     }
+    let target_scope = find(id).map(|d| scope_of(d.kind)).unwrap_or(0);
     for def in ALL {
-        if def.id == id {
+        if def.id == id || scope_of(def.kind) != target_scope {
             continue;
         }
         if active_key(def.id, config).as_ref() == Some(&canonical) {
@@ -587,7 +627,7 @@ mod tests {
                 )
             });
             assert!(
-                seen.insert(format!("{parsed:?}")),
+                seen.insert((scope_of(def.kind), format!("{parsed:?}"))),
                 "duplicate default chord for {}",
                 def.id
             );
@@ -651,6 +691,20 @@ mod tests {
             validate_rebind("edit_redo", &Key::Alt('r'), &cfg).unwrap(),
             "Alt+R"
         );
+        assert_eq!(
+            validate_rebind("refresh_model_catalog", &Key::Alt('r'), &cfg).unwrap(),
+            "Alt+R"
+        );
+        assert_eq!(
+            validate_rebind("enter_model_id", &Key::Alt('i'), &cfg).unwrap(),
+            "Alt+I"
+        );
+        assert_eq!(
+            resolve_models(&Key::Alt('r'), &cfg),
+            Some("refresh_model_catalog")
+        );
+        assert_eq!(resolve_models(&Key::Alt('i'), &cfg), Some("enter_model_id"));
+        assert!(validate_rebind("enter_model_id", &Key::Alt('r'), &cfg).is_err());
     }
 
     #[test]
@@ -660,12 +714,22 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(
             home.join("rune.toml"),
-            "[shortcuts]\nopen_settings = \"Alt+G\"\nedit_redo = \"Alt+Z\"\n",
+            "[shortcuts]\nopen_settings = \"Alt+G\"\nedit_redo = \"Alt+Z\"\nrefresh_model_catalog = \"Alt+B\"\nenter_model_id = \"Alt+M\"\n",
         )
         .unwrap();
         let cfg = runeengine::settings::configuration::Shared::load(&home)
             .unwrap()
             .snapshot();
+
+        // Scoped Models shortcuts resolve from their saved overrides.
+        assert_eq!(active_chord("refresh_model_catalog", &cfg), "Alt+B");
+        assert_eq!(active_chord("enter_model_id", &cfg), "Alt+M");
+        assert_eq!(
+            resolve_models(&Key::Alt('b'), &cfg),
+            Some("refresh_model_catalog")
+        );
+        assert_eq!(resolve_models(&Key::Alt('m'), &cfg), Some("enter_model_id"));
+        assert_eq!(resolve_models(&Key::Alt('r'), &cfg), None);
 
         // Even after open_settings moves to Alt+G, Ctrl+G remains reserved by Settings
         // and Alt+G is blocked as a conflict with open_settings.

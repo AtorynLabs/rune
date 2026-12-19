@@ -17,7 +17,7 @@ use serde_json::Value;
 /// changed field. A frontend compares it with the `protocol` its session host
 /// reports and hands itself over to the installed build on a mismatch, instead
 /// of silently skipping lines it cannot parse.
-pub const PROTOCOL: u32 = 26;
+pub const PROTOCOL: u32 = 27;
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // FRONTEND → ENGINE
@@ -1143,6 +1143,12 @@ pub enum Event {
         at: i64,
     },
 
+    /// A notification raised earlier was withdrawn from the queue before the
+    /// model read it (for example, `sub_agent_status` reported the same worker
+    /// directly). The window that drew it removes the block at once.
+    #[serde(rename = "notification_withdrawn")]
+    NotificationWithdrawn { session: i64, text: String },
+
     /// Model reasoning, when the provider exposes it.
     #[serde(rename = "thinking")]
     Thinking { session: i64, delta: String },
@@ -1613,6 +1619,7 @@ impl Event {
             | Event::TurnStart { session, .. }
             | Event::Context { session, .. }
             | Event::Notification { session, .. }
+            | Event::NotificationWithdrawn { session, .. }
             | Event::Thinking { session, .. }
             | Event::Text { session, .. }
             | Event::ToolArgs { session, .. }
@@ -1808,6 +1815,23 @@ mod tests {
             serde_json::to_string(&e).unwrap(),
             r#"{"t":"text","session":1,"delta":"ok"}"#
         );
+    }
+
+    #[test]
+    fn notification_withdrawn_round_trips_and_carries_session() {
+        let ev = Event::NotificationWithdrawn {
+            session: 7,
+            text: "<system_notification>sub-agent done</system_notification>".into(),
+        };
+        let wire = serde_json::to_string(&ev).unwrap();
+        assert!(wire.contains(r#""t":"notification_withdrawn""#), "{wire}");
+        let parsed: Event = serde_json::from_str(&wire).unwrap();
+        assert_eq!(parsed.session(), Some(7));
+        assert!(matches!(
+            parsed,
+            Event::NotificationWithdrawn { session: 7, ref text }
+                if text == "<system_notification>sub-agent done</system_notification>"
+        ));
     }
 
     #[test]

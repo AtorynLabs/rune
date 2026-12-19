@@ -5173,9 +5173,53 @@ impl App {
                     self.transcript_dirty = true;
                 }
             }
-            // What Rune told the model behind the conversation draws nothing:
-            // it stays in `/context` and `/logs` (the replay above agrees).
-            Event::Context { .. } => {}
+            // A queued notification was withdrawn before the model read it
+            // (`sub_agent_status` reported the worker directly): remove its
+            // pinned block so it neither lingers below later steps nor keeps
+            // `live_tail_limit()` above it.
+            Event::NotificationWithdrawn { text, .. } => {
+                if let Some(pos) = self
+                    .queued_notifications
+                    .iter()
+                    .position(|qn| qn.text == text)
+                {
+                    let qn = self.queued_notifications.remove(pos);
+                    let idx = qn.block_idx;
+                    if idx < self.blocks.len()
+                        && matches!(&self.blocks[idx], Block::Notification { text: shown, .. } if shown == &text)
+                    {
+                        self.blocks.remove(idx);
+                        if let Some(queued) = &mut self.queued_prompt {
+                            if queued.first_user_block > idx {
+                                queued.first_user_block -= 1;
+                            }
+                        }
+                        for other in &mut self.queued_notifications {
+                            if other.block_idx > idx {
+                                other.block_idx -= 1;
+                            }
+                        }
+                        self.transcript_dirty = true;
+                    }
+                }
+                if let Some(at) = self.notified.iter().position(|shown| shown == &text) {
+                    self.notified.remove(at);
+                }
+            }
+            // What Rune told the model behind the conversation draws nothing,
+            // except user-triggered skill activations and MCP prompts (matching
+            // replay above).
+            Event::Context { kind, note, .. } => match kind.as_str() {
+                "skill" => self.push_block(Block::Notice {
+                    text: format!("Skill {note} activated for this conversation."),
+                    bad: false,
+                }),
+                "mcp_prompt" => self.push_block(Block::Notice {
+                    text: format!("Prompt from MCP server {note} added to the conversation."),
+                    bad: false,
+                }),
+                _ => {}
+            },
             Event::TurnStart {
                 session,
                 turn,
@@ -6703,6 +6747,30 @@ mod animation_tests {
             });
         }
         assert_eq!(app.blocks.len(), before, "a context row drew a box");
+        app.on_event(Event::Context {
+            session,
+            turn: 2,
+            kind: "skill".into(),
+            note: "rune-sub-agents:67298328b8c06745".into(),
+            at: 2,
+        });
+        assert!(matches!(
+            app.blocks.last(),
+            Some(Block::Notice { text, bad: false })
+                if text == "Skill rune-sub-agents:67298328b8c06745 activated for this conversation."
+        ));
+        app.on_event(Event::Context {
+            session,
+            turn: 2,
+            kind: "mcp_prompt".into(),
+            note: "docs".into(),
+            at: 3,
+        });
+        assert!(matches!(
+            app.blocks.last(),
+            Some(Block::Notice { text, bad: false })
+                if text == "Prompt from MCP server docs added to the conversation."
+        ));
         app.on_event(Event::Notification {
             session,
             text: "<system_notification>Background task bg_1 finished.</system_notification>"
@@ -8784,6 +8852,128 @@ mod wave3_tests {
             })
             .collect();
         assert_eq!(kinds, vec!["text", "notif", "text"]);
+    }
+
+    #[test]
+    fn withdrawn_notification_removes_ghost_block_and_later_tools_follow_the_stream() {
+        let mut app = App::for_test();
+        app.session = Some(1);
+        app.stored_turn = 0;
+        let wake = "<system_notification>\nSub-agent web-es finished\n</system_notification>";
+        app.on_event(Event::TurnStart {
+            session: 1,
+            turn: 1,
+            text: Some("Run workers".into()),
+            notification: false,
+            media: Vec::new(),
+            at: 1000,
+        });
+        app.on_event(Event::Text {
+            session: 1,
+            delta: "Working part 1".into(),
+        });
+        app.on_event(Event::Notification {
+            session: 1,
+            text: wake.into(),
+            at: 2000,
+        });
+        app.on_event(Event::Text {
+            session: 1,
+            delta: " and part 2".into(),
+        });
+        assert_eq!(app.queued_notifications.len(), 1);
+        assert!(matches!(
+            app.blocks.last(),
+            Some(Block::Notification { .. })
+        ));
+
+        // Engine withdraws the queued wake because sub_agent_status reported it directly.
+        app.on_event(Event::NotificationWithdrawn {
+            session: 1,
+            text: wake.into(),
+        });
+        assert!(app.queued_notifications.is_empty());
+        assert!(!app.notified.iter().any(|shown| shown == wake));
+        assert!(
+            app.blocks
+                .iter()
+                .all(|b| !matches!(b, Block::Notification { .. })),
+            "withdrawn notification must leave no ghost block: {:?}",
+            app.blocks.len()
+        );
+
+        // A later tool call is appended after the stream, never pinned above a ghost wake.
+        app.on_event(Event::ToolCall {
+            session: 1,
+            id: "t_after".into(),
+            name: "terminal_use".into(),
+            action: "run tests".into(),
+            args: serde_json::json!({"action": "run tests", "command": "cargo test"}),
+            at: 3000,
+        });
+        let kinds: Vec<&str> = app
+            .blocks
+            .iter()
+            .map(|b| match b {
+                Block::User { .. } => "user",
+                Block::Text { .. } => "text",
+                Block::Tool(_) => "tool",
+                Block::Notification { .. } => "notif",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec!["user", "text", "tool"],
+            "tool call must come after the streamed text once the notification is withdrawn"
+        );
+    }
+
+    #[test]
+    fn withdrawn_notification_shifts_queued_steer_and_remaining_notification_indices() {
+        let mut app = App::for_test();
+        app.session = Some(3);
+        let wake_a = "<system_notification>A</system_notification>";
+        let wake_b = "<system_notification>B</system_notification>";
+        app.on_event(Event::Text {
+            session: 3,
+            delta: "Working".into(),
+        });
+        app.push_queued_steer(
+            Block::user_timed("Steer", Some("10:00".into()), Vec::new()),
+            QueuedSteer {
+                text: "Steer".into(),
+                manual_shell: false,
+                remote: false,
+                pending_id: None,
+            },
+        );
+        app.on_event(Event::Notification {
+            session: 3,
+            text: wake_a.into(),
+            at: 10,
+        });
+        app.on_event(Event::Notification {
+            session: 3,
+            text: wake_b.into(),
+            at: 11,
+        });
+        assert_eq!(app.queued_prompt.as_ref().unwrap().first_user_block, 1);
+        assert_eq!(app.queued_notifications[0].block_idx, 2);
+        assert_eq!(app.queued_notifications[1].block_idx, 3);
+
+        app.on_event(Event::NotificationWithdrawn {
+            session: 3,
+            text: wake_a.into(),
+        });
+        assert_eq!(app.queued_notifications.len(), 1);
+        assert_eq!(app.queued_notifications[0].text, wake_b);
+        assert_eq!(
+            app.queued_notifications[0].block_idx, 2,
+            "remaining notification index must shift left after removal"
+        );
+        assert_eq!(app.queued_prompt.as_ref().unwrap().first_user_block, 1);
+        assert!(matches!(&app.blocks[2], Block::Notification { text, .. } if text == wake_b));
     }
 
     #[test]
