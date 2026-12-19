@@ -520,6 +520,14 @@ fn commit_prepared(
     // the snapshot, so the model holds today's memory, rules, skills, status and
     // plan without the history that used to carry them.
     let snapshot = super::context::snapshot(rt, st, settings, true);
+    let selected_skills = preserved_skill_blocks(rows, prepared.through_id);
+    let mut fresh_context = snapshot.text;
+    if !selected_skills.is_empty() {
+        if !fresh_context.is_empty() {
+            fresh_context.push_str("\n\n");
+        }
+        fresh_context.push_str(&selected_skills);
+    }
     super::log::record(
         rt,
         st.id,
@@ -548,7 +556,7 @@ fn commit_prepared(
                 after_message_id,
                 summary: prepared.summary.clone(),
                 created_at: crate::store::now_ms().max(prepared.created_at),
-                context: snapshot.text,
+                context: fresh_context,
                 status: snapshot.status,
                 sources: snapshot.sources,
             },
@@ -565,6 +573,43 @@ fn commit_prepared(
             .len(),
         summary: prepared.summary,
     }))
+}
+
+/// Full skill activation blocks mentioned in the transcript, deduplicated by
+/// skill ID (latest content wins). Compaction keeps them out of the summary
+/// model and re-hands them verbatim in the fresh context after the cut.
+fn preserved_skill_blocks(rows: &[Row], through_id: i64) -> String {
+    use crate::store::sessions::ContextKind;
+    let mut selected: Vec<(String, String)> = Vec::new();
+    for row in rows {
+        if row.id > through_id {
+            continue;
+        }
+        let Some(meta) = row.context.as_ref() else {
+            continue;
+        };
+        if meta.kind != ContextKind::Skill {
+            continue;
+        }
+        let body = row.content.trim();
+        if body.is_empty() {
+            continue;
+        }
+        let key = meta
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("row-{}", row.id));
+        if let Some(pos) = selected.iter().position(|(id, _)| id == &key) {
+            selected[pos].1 = body.to_string();
+        } else {
+            selected.push((key, body.to_string()));
+        }
+    }
+    selected
+        .into_iter()
+        .map(|(_, body)| body)
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 /// What the person answered when a compaction a turn needed failed.
@@ -1863,6 +1908,40 @@ mod tests {
             commit_prepared(&f2.rt, &f2.st, &f2.settings, &rewound_rows, stale)
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn preserved_skill_blocks_keep_full_latest_content_deduplicated() {
+        use crate::store::sessions::{ContextKind, ContextMeta};
+        let mut a = row(
+            2,
+            1,
+            Role::Context,
+            "<skill_activation id=\"demo:123\">FIRST FULL PROMPT</skill_activation>",
+        );
+        a.context = Some(ContextMeta::named(ContextKind::Skill, "demo:123"));
+        let mut b = row(
+            5,
+            2,
+            Role::Context,
+            "<skill_activation id=\"demo:123\">UPDATED FULL PROMPT</skill_activation>",
+        );
+        b.context = Some(ContextMeta::named(ContextKind::Skill, "demo:123"));
+        let mut c = row(
+            6,
+            2,
+            Role::Context,
+            "<skill_activation id=\"other:456\">OTHER FULL PROMPT</skill_activation>",
+        );
+        c.context = Some(ContextMeta::named(ContextKind::Skill, "other:456"));
+        let rows = vec![row(1, 1, Role::User, "hi"), a, b, c];
+        let preserved = preserved_skill_blocks(&rows, 6);
+        assert!(preserved.contains("UPDATED FULL PROMPT"), "{preserved}");
+        assert!(preserved.contains("OTHER FULL PROMPT"), "{preserved}");
+        assert!(
+            !preserved.contains("FIRST FULL PROMPT"),
+            "older duplicate of the same skill is replaced: {preserved}"
         );
     }
 }

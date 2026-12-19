@@ -49,8 +49,8 @@
 use std::io::Write;
 
 use super::ansi::{
-    self, ACCENT, ADDED, BOLD, CODE, CODE_KEYWORD, CODE_NUMBER, FAINT, MUTED, OK, REMOVED, RESET,
-    RULE, TEXT, THINK, USER, WARN,
+    self, ACCENT, ADDED, BOLD, CODE, CODE_KEYWORD, CODE_NUMBER, FAINT, MENTION, MUTED, OK, REMOVED,
+    RESET, RULE, TEXT, THINK, USER, WARN,
 };
 use super::blocks::{Block, Tool, ToolState};
 use super::{markdown, panels, pulse, steps, Anchor, App, Panel, Place, PlanAnchor};
@@ -662,6 +662,36 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
         app.cancel_selection();
     }
     app.selection_size = Some((rows, cols));
+    // A visible full-screen transition owns every screen — the session picker
+    // and Settings included. Both returned below before the overlay was ever
+    // reached, hiding the update/reconnect indicator entirely while their
+    // frames won (owner, 2026-12-20); every other frame was already drawn
+    // under it, so this is the same rule applied to the two exceptions.
+    if app.transition.as_ref().is_some_and(|t| !t.is_panel) {
+        if let Some(label) = app.active_loading_label().map(String::from) {
+            let rows = rows.max(8) as usize;
+            let cols = cols.max(20) as usize;
+            let spin = pulse::spinner(app.frame);
+            let msg = format!("{ACCENT}{BOLD}{spin}{RESET}  {MUTED}{label}{RESET}");
+            let msg_w = ansi::width(&msg);
+            app.sidebar_cols = None;
+            let pad_left = cols.saturating_sub(msg_w) / 2;
+            let centered = format!("{}{msg}", " ".repeat(pad_left));
+            let mid_row = rows / 2;
+            let mut lines = Vec::with_capacity(rows);
+            for i in 0..rows {
+                if i == mid_row {
+                    lines.push(ansi::truncate(&centered, cols));
+                } else {
+                    lines.push(String::new());
+                }
+            }
+            app.hits = vec![Hit::None; rows];
+            app.jump_hint = None;
+            app.cursor_terminal = None;
+            return finish_frame(app, lines, vec![Vec::new(); rows]);
+        }
+    }
     if let Some(picker) = app.session_picker.as_mut() {
         app.preferences.height = rows as usize;
         let lines = picker.compose(rows, cols);
@@ -776,27 +806,11 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
     };
 
     if let Some(loading_label) = app.active_loading_label().map(String::from) {
-        let is_panel = app.transition.as_ref().is_some_and(|t| t.is_panel);
+        // A full-screen transition already returned at the top of compose;
+        // what reaches here is a panel-scoped load's in-frame banner.
         let spin = pulse::spinner(app.frame);
         let msg = format!("{ACCENT}{BOLD}{spin}{RESET}  {MUTED}{loading_label}{RESET}");
         let msg_w = ansi::width(&msg);
-        if !is_panel {
-            app.sidebar_cols = None;
-            let pad_left = cols.saturating_sub(msg_w) / 2;
-            let centered = format!("{}{msg}", " ".repeat(pad_left));
-            let mid_row = rows / 2;
-            let mut lines = Vec::with_capacity(rows);
-            for i in 0..rows {
-                if i == mid_row {
-                    lines.push(ansi::truncate(&centered, cols));
-                } else {
-                    lines.push(String::new());
-                }
-            }
-            app.hits = vec![Hit::None; rows];
-            app.jump_hint = None;
-            return finish_frame(app, lines, vec![Vec::new(); rows]);
-        }
         let show_sidebar = split;
         let right = if show_sidebar {
             let panel_rows = (content_rows + panel_extra).saturating_sub(1);
@@ -1593,7 +1607,14 @@ fn draw_group(app: &App, group: &Group, width: usize, cache: &mut StepCache) -> 
             } else {
                 0
             };
-            draw_block(&app.blocks[*i], *i, available, running_shells, &mut sink);
+            draw_block(
+                &app.blocks[*i],
+                *i,
+                available,
+                running_shells,
+                &app.skill_names,
+                &mut sink,
+            );
             // A message and a notification both fold: the row that offers
             // "Click to open all" must answer a click (owner, 2026-11-03).
             if matches!(
@@ -2644,7 +2665,38 @@ fn group(blocks: &[Block]) -> Vec<Group> {
     out
 }
 
-fn draw_block(block: &Block, at: usize, inner: usize, running_shells: usize, sink: &mut Sink) {
+fn paint_user_mentions(line: &str, skill_names: &std::collections::HashSet<String>) -> String {
+    // Only the mention names the engine's catalogue resolves paint blue; an
+    // `@token` that is not a real skill stays the user's normal ink.
+    let ranges: Vec<_> = ansi::mention_ranges(line)
+        .into_iter()
+        .filter(|range| skill_names.contains(&line[range.start + 1..range.end]))
+        .collect();
+    if ranges.is_empty() {
+        return format!("{USER}{line}{RESET}");
+    }
+    let mut out = String::new();
+    let mut at = 0;
+    for range in ranges {
+        out.push_str(&format!(
+            "{USER}{}{MENTION}{}{USER}",
+            &line[at..range.start],
+            &line[range.start..range.end]
+        ));
+        at = range.end;
+    }
+    out.push_str(&format!("{USER}{}{RESET}", &line[at..]));
+    out
+}
+
+fn draw_block(
+    block: &Block,
+    at: usize,
+    inner: usize,
+    running_shells: usize,
+    skill_names: &std::collections::HashSet<String>,
+    sink: &mut Sink,
+) {
     match block {
         Block::User {
             text,
@@ -2671,7 +2723,12 @@ fn draw_block(block: &Block, at: usize, inner: usize, running_shells: usize, sin
             let lines = ansi::wrap(text, text_wrap);
             let shown = lines.len().min(super::viewport::preview_rows(*open));
             for line in &lines[..shown] {
-                sink.boxed("", &format!("{USER}{line}{RESET}"), text_wrap, Hit::None);
+                sink.boxed(
+                    "",
+                    &paint_user_mentions(line, skill_names),
+                    text_wrap,
+                    Hit::None,
+                );
             }
             let omitted = lines.len() - shown;
             if omitted > 0 {
@@ -3749,6 +3806,9 @@ fn draw_step(app: &App, at: usize, tool: &Tool, is_last: bool, inner: usize, sin
                 &tool.content
             };
             if !has_body && !content.trim().is_empty() && (tool.state.finished() || open) {
+                if is_web_bullet {
+                    sink.content(&spine, "", "", Hit::Block(at));
+                }
                 if tool.name == "discover_capabilities" {
                     draw_capabilities_preview(content, open, &spine, inner, sink, at);
                 } else if tool.name == "computer_use" {
@@ -5739,7 +5799,10 @@ fn composer(app: &mut App, cols: usize, max_rows: usize) -> (Sink, Option<(usize
             cursor_target = Some((out.lines.len(), col));
         }
         let row_geometry = projection.row(*start, text, 5);
-        let styled = row_geometry.styled(app.input_editor.selected(&app.input, app.cursor));
+        let styled = row_geometry.styled_mentions(
+            app.input_editor.selected(&app.input, app.cursor),
+            &app.skill_names,
+        );
         let body = format!("{USER}{styled}{RESET}");
         let mut line_content = format!("{caret} {body}");
         // Nothing typed yet: say what this is for, once.
@@ -6395,6 +6458,10 @@ fn draw_folded_preview(
 
 fn style_preview_row(line: &str) -> String {
     let trimmed = line.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("ANSWER:") {
+        let leading = &line[..line.len().saturating_sub(trimmed.len())];
+        return format!("{leading}{MUTED}ANSWER:{RESET}{TEXT}{rest}{RESET}");
+    }
     if trimmed.starts_with("### ") || trimmed.starts_with("- ") {
         format!("{TEXT}{BOLD}{line}{RESET}")
     } else {
@@ -10424,7 +10491,7 @@ mod tests {
             bad: false,
         });
         let mut sink = Sink::default();
-        draw_block(&app.blocks[0], 0, 80, 0, &mut sink);
+        draw_block(&app.blocks[0], 0, 80, 0, &Default::default(), &mut sink);
         let rendered = sink
             .lines
             .iter()
@@ -13108,7 +13175,7 @@ mod tests {
             text: "a sentence from the model".into(),
         });
         let mut sink = Sink::default();
-        draw_block(&app.blocks[0], 0, 60, 0, &mut sink);
+        draw_block(&app.blocks[0], 0, 60, 0, &Default::default(), &mut sink);
         let body = sink.lines.first().expect("the answer must be drawn");
         assert!(
             !body.contains('│'),
@@ -13133,7 +13200,7 @@ mod tests {
             text: "word ".repeat(120),
         });
         let mut sink = Sink::default();
-        draw_block(&app.blocks[0], 0, 300, 0, &mut sink);
+        draw_block(&app.blocks[0], 0, 300, 0, &Default::default(), &mut sink);
         assert!(
             sink.lines.iter().any(|line| ansi::width(line) > 92),
             "the removed measure still cuts the answer: {:?}",
@@ -16170,7 +16237,7 @@ mod tests {
             open: false,
         };
         let mut sink = Sink::default();
-        draw_block(&block, 7, 90, 0, &mut sink);
+        draw_block(&block, 7, 90, 0, &Default::default(), &mut sink);
         let rendered: String = sink
             .lines
             .iter()
@@ -16199,7 +16266,7 @@ mod tests {
             open: true,
         };
         let mut open_sink = Sink::default();
-        draw_block(&open, 7, 90, 0, &mut open_sink);
+        draw_block(&open, 7, 90, 0, &Default::default(), &mut open_sink);
         let expanded: String = open_sink
             .lines
             .iter()
@@ -16924,7 +16991,14 @@ mod tests {
             .map(|i| format!("user line {i}"))
             .collect::<Vec<_>>()
             .join("\n");
-        draw_block(&Block::user(&long_user), 4, 80, 0, &mut user_sink);
+        draw_block(
+            &Block::user(&long_user),
+            4,
+            80,
+            0,
+            &Default::default(),
+            &mut user_sink,
+        );
         let cut_row = user_sink
             .lines
             .iter()
@@ -17172,5 +17246,147 @@ mod tests {
                 "{name} must wrap instead of truncating with ellipsis: {step_text}"
             );
         }
+    }
+
+    /// A visible full-screen transition owns the whole screen: Settings and
+    /// the session picker returned before the overlay was reached and hid the
+    /// update/reconnect indicator entirely (owner, 2026-12-20). The overlay
+    /// now wins over both, and leaves no stray hardware cursor behind.
+    #[test]
+    fn a_full_screen_transition_wins_over_settings_and_the_session_picker() {
+        let mut app = test_app();
+        app.panel = super::Panel::Settings;
+        app.begin_transition("Updating Rune", std::time::Duration::ZERO);
+        let text = frame_text(&mut app, 24, 80);
+        assert!(
+            text.contains("Updating Rune"),
+            "the overlay is shown over Settings: {text}"
+        );
+        assert!(
+            !text.contains("/ SETTINGS"),
+            "Settings chrome sits under the overlay: {text}"
+        );
+        assert!(
+            app.cursor_terminal.is_none(),
+            "no stray cursor on the full-screen overlay"
+        );
+
+        let mut app = test_app();
+        let items = vec![super::super::picker::SessionItem {
+            id: 1,
+            title: "Session 1".into(),
+            project: "/project".into(),
+            created_at: 1,
+            updated_at: 1,
+            active_seconds: 1,
+            model: None,
+            size_bytes: 1,
+            branches: Vec::new(),
+        }];
+        app.session_picker = Some(super::super::picker::SessionPicker::new(items, None));
+        app.begin_transition("Updating Rune", std::time::Duration::ZERO);
+        let text = frame_text(&mut app, 24, 80);
+        assert!(
+            text.contains("Updating Rune"),
+            "the overlay is shown over the session picker: {text}"
+        );
+        assert!(app.cursor_terminal.is_none());
+    }
+    #[test]
+    fn skill_mentions_render_blue_only_for_a_real_skill() {
+        // The composer paints a mention blue only when the engine's own
+        // catalogue resolves its name; an unknown `@token` stays normal text.
+        let mut app = test_app();
+        app.skill_names.insert("demo".into());
+        app.input = "@demo @not-a-skill ask about this".into();
+        app.cursor = app.input.len();
+        let (sink, _) = composer(&mut app, 80, 8);
+        let raw = sink.lines.join("\n");
+        assert!(
+            raw.contains(&format!("{MENTION}@demo")),
+            "a real skill mention must use blue ink: {raw:?}"
+        );
+        assert!(
+            !raw.contains(&format!("{MENTION}@not-a-skill")),
+            "an unknown name must not be blue: {raw:?}"
+        );
+        assert!(
+            raw.contains(&format!("{USER} @not-a-skill")),
+            "an unknown name stays in the run of user ink: {raw:?}"
+        );
+
+        // The transcript behaves the same way.
+        let mut app = test_app();
+        app.skill_names.insert("demo".into());
+        app.blocks.push(Block::User {
+            text: "ask @demo and @missing now".into(),
+            time: None,
+            media: Vec::new(),
+            open: false,
+        });
+        let mut sink = Sink::default();
+        draw_block(&app.blocks[0], 0, 80, 0, &app.skill_names, &mut sink);
+        let raw = sink.lines.join("\n");
+        assert!(
+            raw.contains(&format!("{MENTION}@demo")),
+            "a real skill mention must stay blue in the transcript: {raw:?}"
+        );
+        assert!(
+            !raw.contains(&format!("{MENTION}@missing")),
+            "an unknown name must not be blue in the transcript: {raw:?}"
+        );
+
+        // With no catalogue at all, nothing is blue.
+        let mut app = test_app();
+        app.input = "@demo".into();
+        app.cursor = app.input.len();
+        let (sink, _) = composer(&mut app, 80, 8);
+        let raw = sink.lines.join("\n");
+        assert!(
+            !raw.contains(&format!("{MENTION}@demo")),
+            "without a catalogue no mention is blue: {raw:?}"
+        );
+    }
+
+    #[test]
+    fn web_search_has_one_blank_row_and_answer_uses_the_look_up_ink() {
+        let mut app = test_app();
+        app.sidebar = false;
+        let mut tool = Tool::new("w1".into(), "web_search".into(), "Search".into());
+        tool.settle(&json!({"action": "Search", "query": "teknologi terbaru indonesia"}));
+        tool.state = ToolState::Ok;
+        tool.content = "ANSWER: Memasuki akhir tahun 2026.\nbaris berikutnya".into();
+        app.blocks.push(Block::of(tool));
+        let text = frame_text(&mut app, 30, 80);
+        let lines: Vec<&str> = text.lines().collect();
+        let lookup = lines
+            .iter()
+            .position(|l| l.contains("Look up"))
+            .expect("Look up row");
+        let answer = lines
+            .iter()
+            .position(|l| l.contains("ANSWER:"))
+            .expect("ANSWER row");
+        assert_eq!(
+            answer,
+            lookup + 2,
+            "there must be exactly one blank row between Look up and ANSWER:\n{text}"
+        );
+        assert!(
+            lines[lookup + 1].trim().is_empty(),
+            "the gap row must be blank: {:?}",
+            lines[lookup + 1]
+        );
+        // The ANSWER label shares the muted system ink of `Look up`; the rest
+        // of the answer stays normal text.
+        let styled = style_preview_row("ANSWER: Memasuki akhir tahun 2026.");
+        assert!(
+            styled.contains(&format!("{MUTED}ANSWER:{RESET}")),
+            "ANSWER label must use Look up ink: {styled:?}"
+        );
+        assert!(
+            styled.contains("Memasuki akhir tahun 2026."),
+            "answer content must stay intact: {styled}"
+        );
     }
 }

@@ -73,14 +73,7 @@ pub fn render(app: &App, width: usize) -> Sink {
                             .as_str()
                             .or(entry["id"].as_str())
                             .unwrap_or("Capability");
-                        let state =
-                            entry["status"]
-                                .as_str()
-                                .unwrap_or(if entry["disabled"] == true {
-                                    "disabled"
-                                } else {
-                                    "available"
-                                });
+                        let state = entry["status"].as_str().unwrap_or("available");
                         out.push(format!(
                             "  {ACCENT}{}{} · {MUTED}{}{}",
                             ansi::plain(name),

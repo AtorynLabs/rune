@@ -304,7 +304,7 @@ PROVIDER & MODEL
     rune -set <key>=<value>            temperature, top_p, max_output, thinking, …
 
 CAPABILITIES
-    rune -skills [list|show|enable|disable|install|update|activate|deactivate|reload] [args]
+    rune -skills [list|show|install|update|reload] [args]
     rune -mcp [list|status|add|import|approve|remove|enable|disable|validate|connect|test|disconnect|login|login-status|prompts|prompt|token|secret|reload] [args]
     Add --scope user|project|private-project to configuration changes
 

@@ -118,6 +118,53 @@ impl Row {
         out
     }
 
+    /// Like [`Row::styled`], and paints `@skill` mentions in the blue mention
+    /// ink only when the name resolves to a real skill in `skill_names`;
+    /// everything else stays the user's normal ink.
+    pub fn styled_mentions(
+        &self,
+        selected: Option<std::ops::Range<usize>>,
+        skill_names: &std::collections::HashSet<String>,
+    ) -> String {
+        let ranges: Vec<_> = ansi::mention_ranges(&self.text)
+            .into_iter()
+            .filter(|range| skill_names.contains(&self.text[range.start + 1..range.end]))
+            .collect();
+        let mut out = String::new();
+        let mut active = false;
+        let mut mentioning = false;
+        for (offset, glyph, _) in ansi::editor_glyphs(&self.text) {
+            let marked = selected.as_ref().is_some_and(|selected| {
+                let from = self.start + self.source[offset];
+                let to = self.start + self.source[offset + glyph.len()];
+                from < selected.end && to > selected.start
+            });
+            if marked != active {
+                out.push_str(if marked { "\x1b[7m" } else { "\x1b[27m" });
+                active = marked;
+            }
+            let in_mention = ranges
+                .iter()
+                .any(|range| range.start <= offset && offset < range.end);
+            if in_mention != mentioning {
+                if in_mention {
+                    out.push_str(&ansi::MENTION.to_string());
+                } else {
+                    out.push_str(&ansi::USER.to_string());
+                }
+                mentioning = in_mention;
+            }
+            out.push_str(glyph);
+        }
+        if active {
+            out.push_str("\x1b[27m");
+        }
+        if mentioning {
+            out.push_str(&ansi::USER.to_string());
+        }
+        out
+    }
+
     pub fn caret_at(&self, col: u16) -> usize {
         let column = (col as usize).saturating_sub(self.first_col);
         self.start + self.source[ansi::byte_at_column(&self.text, column)]

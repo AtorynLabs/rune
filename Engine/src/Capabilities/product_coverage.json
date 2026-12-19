@@ -840,7 +840,6 @@
     "root",
     "servers",
     "approved_servers",
-    "disabled_skills",
     "skill_roots"
    ]
   },

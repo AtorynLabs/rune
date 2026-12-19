@@ -294,6 +294,8 @@ pub(super) fn spec_of_mode(role: Role, mode: ThemeMode) -> Spec {
 
         // USER: What the user themselves typed — crisp neutral white as requested.
         Role::User => spec(None, 0.03, 15.0),
+        // MENTION: Skill mentions in the composer and user message — blue.
+        Role::Mention => spec(Some(215.0), 0.82, 6.2),
 
         // ACCENT: Bold, punchy, intensely saturated signature brand color!
         Role::Accent => match mode {

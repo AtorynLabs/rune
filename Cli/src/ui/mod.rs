@@ -363,6 +363,13 @@ pub struct App {
     pending_model_selection: Option<(Option<i64>, String, String)>,
     pub mcp_input: Option<mcp_input::Form>,
     pub capability_view: Value,
+    /// The skill names an `@mention` resolves to, from the engine's own
+    /// catalogue. The composer and transcript paint a mention blue only when
+    /// its name is here; everything else stays the user's normal ink.
+    pub skill_names: std::collections::HashSet<String>,
+    /// The engine said the skill list changed (`Event::Context`); ask for the
+    /// fresh catalogue once the driver is reachable again.
+    pub skill_catalog_refresh_due: bool,
     pub blocks: Vec<Block>,
     pub input: String,
     pub(super) input_editor: editing::State,
@@ -1125,6 +1132,22 @@ pub fn run_with_term(
     }
     theme::set_theme(app.theme);
     app.providers = providers;
+    // The mentionable skill names from the engine's own catalogue: from the
+    // session view (a resumed session) or the draft-open response (a fresh
+    // draft), so the composer paints mentions accurately before any turn runs.
+    if let Some(Ok(view)) = session_view.as_ref() {
+        if let Some(skills) = view["skills"].as_array() {
+            app.skill_names = skills
+                .iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect();
+        }
+    } else if let Some(skills) = resume_res.as_ref().and_then(|v| v["skills"].as_array()) {
+        app.skill_names = skills
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+    }
     if session.is_some() {
         if let Some(st) = session_settings {
             app.take_settings(st);
@@ -1483,6 +1506,33 @@ pub fn run_with_term(
                 project,
                 token,
             });
+        }
+        // The engine said the skill list changed; ask for the fresh catalogue
+        // once this turn is over (the engine refuses capability work while one
+        // runs) so mentions keep matching what actually resolves.
+        if app.skill_catalog_refresh_due && !app.busy {
+            if let Some(session) = app.session {
+                if !app
+                    .awaiting
+                    .values()
+                    .any(|pending| matches!(pending, Awaiting::Capabilities))
+                {
+                    app.skill_catalog_refresh_due = false;
+                    app.request(&mut d, Awaiting::Capabilities, |id| {
+                        Command::CapabilityManage {
+                            id,
+                            session,
+                            request: runeengine::capabilities::manage::Request {
+                                group: "skills".into(),
+                                operation: "list".into(),
+                                arguments: Vec::new(),
+                            },
+                        }
+                    });
+                }
+            } else {
+                app.skill_catalog_refresh_due = false;
+            }
         }
         if terminal.is_some() && std::mem::take(&mut app.mouse_dirty) {
             term::set_mouse(app.mouse);
@@ -2180,6 +2230,8 @@ impl App {
             verbose: false,
             panel: Panel::None,
             capability_view: Value::Null,
+            skill_names: std::collections::HashSet::new(),
+            skill_catalog_refresh_due: false,
             mcp_input: None,
             panel_row: 0,
             preferences: settings::State::default(),
@@ -3068,6 +3120,12 @@ impl App {
         if let Some(mode) = view["mode"].as_str() {
             self.mode = mode.to_string();
         }
+        if let Some(skills) = view["skills"].as_array() {
+            self.skill_names = skills
+                .iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect();
+        }
         if !view["classifier"].is_null() {
             self.settings["classifier_status"] = view["classifier"].clone();
         }
@@ -3538,10 +3596,7 @@ impl App {
                                 open: false,
                             });
                         }
-                        "skill" => self.blocks.push(Block::Notice {
-                            text: format!("Skill {name} activated for this conversation."),
-                            bad: false,
-                        }),
+                        "skill" => {}
                         "mcp_prompt" => self.blocks.push(Block::Notice {
                             text: format!(
                                 "Prompt from MCP server {name} added to the conversation."
@@ -4706,6 +4761,24 @@ impl App {
         self.transcript_dirty = true;
     }
 
+    /// The label of the session-list load (`/session`). The guards around it
+    /// never mistake a full-screen transition begun elsewhere — an update, a
+    /// reconnect — for this one, and never end one by mistake.
+    const SESSIONS_LOADING: &str = "Loading sessions…";
+
+    /// End the session-list load's own indicator if that is what is on
+    /// screen. A transition begun elsewhere is left alone.
+    fn end_sessions_loading(&mut self) {
+        if self
+            .transition
+            .as_ref()
+            .is_some_and(|t| t.label == Self::SESSIONS_LOADING)
+        {
+            self.transition = None;
+            self.transcript_dirty = true;
+        }
+    }
+
     pub fn begin_panel_loading(&mut self, label: impl Into<String>) {
         let now = Instant::now();
         self.transition = Some(Transition {
@@ -5209,17 +5282,20 @@ impl App {
             // What Rune told the model behind the conversation draws nothing,
             // except user-triggered skill activations and MCP prompts (matching
             // replay above).
-            Event::Context { kind, note, .. } => match kind.as_str() {
-                "skill" => self.push_block(Block::Notice {
-                    text: format!("Skill {note} activated for this conversation."),
-                    bad: false,
-                }),
-                "mcp_prompt" => self.push_block(Block::Notice {
-                    text: format!("Prompt from MCP server {note} added to the conversation."),
-                    bad: false,
-                }),
-                _ => {}
-            },
+            Event::Context { kind, note, .. } => {
+                if kind == "mcp_prompt" {
+                    self.push_block(Block::Notice {
+                        text: format!("Prompt from MCP server {note} added to the conversation."),
+                        bad: false,
+                    });
+                }
+                // The engine told the model the skill list changed: pull the
+                // fresh catalogue so mentions paint blue only for names that
+                // still resolve.
+                if kind == "context_update" && note.to_lowercase().contains("skill list") {
+                    self.skill_catalog_refresh_due = true;
+                }
+            }
             Event::TurnStart {
                 session,
                 turn,
@@ -5977,11 +6053,16 @@ impl App {
             return;
         }
         if !ok {
-            if matches!(
+            if matches!(what, Awaiting::Sessions) {
+                // Only the session list's own indicator ends here.
+                self.end_sessions_loading();
+            } else if matches!(what, Awaiting::View) {
+                // A View flow owns the non-panel transition on screen; its
+                // failure ends that flow's indicator.
+                self.transition = None;
+            } else if matches!(
                 what,
-                Awaiting::View
-                    | Awaiting::Sessions
-                    | Awaiting::Logs
+                Awaiting::Logs
                     | Awaiting::Context
                     | Awaiting::Shells
                     | Awaiting::SubAgents
@@ -5990,7 +6071,10 @@ impl App {
                     | Awaiting::UndoDiff { .. }
                     | Awaiting::Capabilities
                     | Awaiting::DraftOpened
-            ) {
+            ) && self.transition.as_ref().is_some_and(|t| t.is_panel)
+            {
+                // Panel loads own a panel indicator only; a full-screen
+                // transition (an update, a reconnect) is never theirs to clear.
                 self.transition = None;
             }
             if matches!(what, Awaiting::Promoted) {
@@ -6119,6 +6203,16 @@ impl App {
             Awaiting::Capabilities => {
                 self.finish_panel_loading();
                 self.capability_view = data;
+                // A skill install/reload just changed the catalog: refresh the
+                // mention names the composer highlights. Shadowed duplicates
+                // never resolve, so they never paint blue.
+                if let Some(skills) = self.capability_view["skills"].as_array() {
+                    self.skill_names = skills
+                        .iter()
+                        .filter(|v| v["kind"] == "skill" && v["shadowed"] != true)
+                        .filter_map(|v| v["name"].as_str().map(String::from))
+                        .collect();
+                }
                 self.note("Capabilities updated");
             }
             Awaiting::Prompt { .. } => {
@@ -6258,6 +6352,12 @@ impl App {
                     {
                         self.take_draft(draft, data.get("settings").cloned());
                     }
+                    if let Some(skills) = data.get("skills").and_then(|v| v.as_array()) {
+                        self.skill_names = skills
+                            .iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect();
+                    }
                     self.note(
                         session.map_or_else(
                             || "Project draft".into(),
@@ -6267,7 +6367,7 @@ impl App {
                 }
             }
             Awaiting::Sessions => {
-                self.transition = None;
+                self.end_sessions_loading();
                 let sessions = data["sessions"]
                     .as_array()
                     .into_iter()
@@ -6600,6 +6700,73 @@ pub fn thinking_label(thinking: bool, effort: Option<&str>) -> Option<&str> {
 }
 
 #[cfg(test)]
+mod overlay_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The session-list load never replaces or ends a full-screen transition
+    /// begun elsewhere, its own indicator never sticks when another screen
+    /// replaces the load, and a panel load never steals the screen's owner
+    /// (owner, 2026-12-20).
+    #[test]
+    fn the_session_list_flow_never_touches_another_full_screen_transition() {
+        let mut app = App::for_test();
+        let mut d = test_driver("sessions-vs-update");
+
+        // A running update owns the screen: /session must not replace its
+        // indicator, and the list's ack must not end it either.
+        app.begin_transition("Updating Rune", std::time::Duration::ZERO);
+        app.slash("session", &mut d);
+        assert_eq!(
+            app.transition.as_ref().map(|t| t.label.as_str()),
+            Some("Updating Rune"),
+            "the session list's indicator never replaces a running update"
+        );
+        let id = app
+            .awaiting
+            .iter()
+            .find(|(_, what)| matches!(what, Awaiting::Sessions))
+            .map(|(id, _)| *id)
+            .expect("the session list was requested");
+        app.on_event(Event::Ack {
+            id,
+            ok: true,
+            error: None,
+            data: Some(json!({"sessions": [], "drafts": []})),
+        });
+        assert_eq!(
+            app.transition.as_ref().map(|t| t.label.as_str()),
+            Some("Updating Rune"),
+            "the sessions ack never ends another transition"
+        );
+        assert!(app.session_picker.is_some(), "the picker still opens");
+
+        // Esc cancelling the load ends only that load's own indicator.
+        let mut app = App::for_test();
+        app.begin_transition("Updating Rune", std::time::Duration::ZERO);
+        app.awaiting.insert(91, Awaiting::Sessions);
+        app.on_key(Key::Esc, &mut d);
+        assert_eq!(
+            app.transition.as_ref().map(|t| t.label.as_str()),
+            Some("Updating Rune"),
+            "Esc never ends another transition"
+        );
+
+        // Replacing the screen while the list is loading drops the request;
+        // its indicator must go with it instead of sticking forever.
+        let mut app = App::for_test();
+        app.begin_transition("Loading sessions…", std::time::Duration::ZERO);
+        app.awaiting.insert(92, Awaiting::Sessions);
+        app.show_panel(Panel::Settings);
+        assert!(
+            app.transition.is_none(),
+            "the session list's own indicator never outlives its request"
+        );
+
+        d.engine.shutdown();
+    }
+}
+#[cfg(test)]
 mod animation_tests {
     use super::*;
 
@@ -6754,11 +6921,11 @@ mod animation_tests {
             note: "rune-sub-agents:67298328b8c06745".into(),
             at: 2,
         });
-        assert!(matches!(
-            app.blocks.last(),
-            Some(Block::Notice { text, bad: false })
-                if text == "Skill rune-sub-agents:67298328b8c06745 activated for this conversation."
-        ));
+        assert_eq!(
+            app.blocks.len(),
+            before,
+            "a skill mention draws no notice box in the chat"
+        );
         app.on_event(Event::Context {
             session,
             turn: 2,
@@ -6783,6 +6950,47 @@ mod animation_tests {
         ));
     }
 
+    /// The engine telling the model the skill list changed also asks the UI
+    /// for the fresh catalogue, so mention blue never goes stale; every other
+    /// context row still draws nothing.
+    #[test]
+    fn a_skill_list_context_update_requests_a_fresh_mention_catalogue() {
+        let mut app = App::for_test();
+        let session = app.session.unwrap();
+        let before = app.blocks.len();
+
+        // A skill-list change sets the refresh flag and draws no box.
+        app.on_event(Event::Context {
+            session,
+            turn: 2,
+            kind: "context_update".into(),
+            note: "skill list changed; the model was told to read it again.".into(),
+            at: 1,
+        });
+        assert!(app.skill_catalog_refresh_due);
+        assert_eq!(app.blocks.len(), before, "a context row drew a box");
+
+        // Other context updates do not ask for the skill catalogue.
+        app.skill_catalog_refresh_due = false;
+        app.on_event(Event::Context {
+            session,
+            turn: 2,
+            kind: "context_update".into(),
+            note: "AGENTS.md changed; the model was told to read it again.".into(),
+            at: 2,
+        });
+        assert!(!app.skill_catalog_refresh_due);
+
+        // A user skill activation is not a catalogue change either.
+        app.on_event(Event::Context {
+            session,
+            turn: 2,
+            kind: "skill".into(),
+            note: "rune-sub-agents:67298328b8c06745".into(),
+            at: 3,
+        });
+        assert!(!app.skill_catalog_refresh_due);
+    }
     #[test]
     fn a_late_panel_answer_never_reopens_a_closed_overlay() {
         let mut app = App::for_test();

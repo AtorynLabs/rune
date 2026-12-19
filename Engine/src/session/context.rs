@@ -731,11 +731,11 @@ fn tell(rt: &Runtime, st: &SessionState, told: Told<'_>) -> Result<()> {
 pub fn reading_order(mut rows: Vec<Message>) -> Vec<Message> {
     let mut i = 0;
     while i < rows.len() {
-        let opening = rows[i]
+        let before_request = rows[i]
             .context
             .as_ref()
-            .is_some_and(|meta| meta.kind == ContextKind::Session);
-        if opening {
+            .is_some_and(|meta| matches!(meta.kind, ContextKind::Session | ContextKind::Skill));
+        if before_request {
             let turn = rows[i].turn;
             if let Some(request) = rows[..i]
                 .iter()

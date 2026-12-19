@@ -100,10 +100,14 @@ mod tests {
             Some(super::super::VERSION)
         );
         let text = std::fs::read_to_string(home.join("rune.toml")).unwrap();
-        assert!(!text.contains("approved_skills") && text.contains("team-style:0123"));
+        assert!(
+            !text.contains("approved_skills") && !text.contains("disabled_skills"),
+            "{text}"
+        );
+        assert!(text.contains("root = \"/work/a\""), "{text}");
         let configuration = crate::settings::configuration::Configuration::load(&home).unwrap();
         let settings = crate::capabilities::config::Settings::from_config(&configuration).unwrap();
-        assert_eq!(settings.projects["a"].disabled_skills, ["team-style:0123"]);
+        assert_eq!(settings.projects["a"].root, std::path::Path::new("/work/a"));
         assert_eq!(
             std::fs::read(session.join("session.jsonl")).unwrap(),
             history

@@ -509,9 +509,7 @@ impl SubAgentManager {
         let mut models = Vec::new();
         for e in entries.iter() {
             if matches!(e.status.as_str(), "running" | "waiting_permission")
-                && !models
-                    .iter()
-                    .any(|m: &String| m.eq_ignore_ascii_case(&e.model))
+                && !models.contains(&e.model)
             {
                 models.push(e.model.clone());
             }

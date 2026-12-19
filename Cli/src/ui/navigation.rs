@@ -4,6 +4,10 @@ use super::{App, Awaiting, Panel};
 
 impl App {
     pub(super) fn show_panel(&mut self, panel: Panel) {
+        let dropped_sessions = self
+            .awaiting
+            .values()
+            .any(|request| matches!(request, Awaiting::Sessions));
         self.awaiting.retain(|_, request| {
             !matches!(
                 request,
@@ -21,6 +25,13 @@ impl App {
         self.panel = panel;
         if self.transition.as_ref().is_some_and(|t| t.is_panel) {
             self.transition = None;
+        }
+        // Replacing the screen drops the session-list request; its indicator
+        // must go with it, or "Loading sessions…" would outlive the load and
+        // stick on screen. A full-screen transition begun elsewhere is not
+        // this request's and stays.
+        if dropped_sessions {
+            self.end_sessions_loading();
         }
         self.panel_row = 0;
         self.panel_view.reset();

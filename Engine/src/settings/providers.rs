@@ -3259,6 +3259,23 @@ mod tests {
     }
 
     #[test]
+    fn provider_names_are_case_sensitive_like_linux() {
+        let h = home("case-distinct");
+        let mut p = load(&h).unwrap();
+        let mut upper = preset("ollama").unwrap().build("");
+        upper.name = "Abc".into();
+        let mut lower = preset("ollama").unwrap().build("");
+        lower.name = "abc".into();
+        p.add(upper).unwrap();
+        p.add(lower).unwrap();
+        let again = load(&h).unwrap();
+        assert_eq!(again.list.len(), 2);
+        assert!(again.get("Abc").is_some());
+        assert!(again.get("abc").is_some());
+        assert!(again.get("ABC").is_none());
+    }
+
+    #[test]
     fn a_base_url_that_is_not_a_url_is_refused_at_the_door() {
         let h = home("bad");
         let mut p = load(&h).unwrap();

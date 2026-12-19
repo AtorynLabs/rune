@@ -7591,7 +7591,20 @@ fn the_read_skill_record_is_written_only_when_it_changes() {
         b"sentinel",
         "nothing changed, so nothing was written"
     );
-    state.capabilities.deactivate("all").unwrap();
+    // Reading a second vetted skill adds a new record, so the file changes.
+    let second = h.project.join(".agents/skills/second");
+    std::fs::create_dir_all(&second).unwrap();
+    std::fs::write(
+        second.join("SKILL.md"),
+        "---\nname: second\ndescription: Second workflow\n---\nKeep the second procedure.\n",
+    )
+    .unwrap();
+    state.capabilities.refresh().unwrap();
+    state
+        .capabilities
+        .read_skill(&second.join("SKILL.md").to_string_lossy(), true)
+        .unwrap()
+        .unwrap();
     assert_ne!(
         std::fs::read(&file).unwrap(),
         b"sentinel",
@@ -8051,9 +8064,22 @@ fn skill_zip_install_update_and_script_changes_are_integrity_checked() {
         .unwrap()
     };
     let skill = state.capabilities.select_skill("workflow").unwrap().id;
-    let disabled = manage("skills", "disable", vec![skill]);
-    assert_eq!(disabled["scope"], "private-project");
-    assert_eq!(disabled["reload_required"], true);
+    let retired = runeengine::capabilities::manage::execute(
+        &state.capabilities,
+        &state.registry,
+        &runeengine::capabilities::manage::Request {
+            group: "skills".into(),
+            operation: "disable".into(),
+            arguments: vec![skill],
+        },
+        &state.cancel,
+        &|_, _| Ok(()),
+    )
+    .unwrap_err();
+    assert!(
+        retired.to_string().contains("Unknown skills operation"),
+        "{retired}"
+    );
     let server = manage(
         "mcp",
         "add",

@@ -75,12 +75,19 @@ impl super::App {
 
     pub fn note(&mut self, text: impl Into<String>) {
         let now = Instant::now();
+        let text = text.into();
         self.note_at(
-            text.into(),
+            text.clone(),
             now,
             Timing::current(),
             self.footer_covered(now),
         );
+        // Settings draws its full frame with no footer: carry the same status
+        // into the page's own notice area, or it would expire unseen while
+        // preferences are open (owner, 2026-12-20).
+        if self.panel == super::Panel::Settings {
+            super::settings::carry(self, &text);
+        }
     }
 
     /// Say how this window came to show its session. Shown now, and again

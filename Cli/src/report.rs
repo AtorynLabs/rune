@@ -695,7 +695,7 @@ fn render_help_all_rich(width: usize) -> String {
     out.push_str(&help_row(
         "rune -skills",
         "<op> [args]",
-        "list, show, enable, disable, install, update, activate, deactivate, reload",
+        "list, show, install, update, reload",
         "",
         col_w,
         true,
@@ -1102,14 +1102,6 @@ fn render_help_topic(topic: &str, width: usize, rich: bool) -> Option<String> {
             out.push_str(&cli_ui::section("Change", width, rich));
             out.push('\n');
             out.push_str(&help_row(
-                "enable | disable",
-                "<id>",
-                "toggle skill availability for this project",
-                "",
-                w,
-                rich,
-            ));
-            out.push_str(&help_row(
                 "install",
                 "<source>",
                 "add a skill folder or zip",
@@ -1121,16 +1113,6 @@ fn render_help_topic(topic: &str, width: usize, rich: bool) -> Option<String> {
                 "update",
                 "<source>",
                 "refresh an installed skill",
-                "",
-                w,
-                rich,
-            ));
-            out.push_str(&cli_ui::section("This conversation", width, rich));
-            out.push('\n');
-            out.push_str(&help_row(
-                "activate | deactivate",
-                "<id>",
-                "load or unload a skill",
                 "",
                 w,
                 rich,
@@ -3011,16 +2993,11 @@ fn render_capabilities_rich(group: &str, operation: &str, result: &Value, width:
                             .or_else(|| s["name"].as_str())
                             .unwrap_or("?");
                         let scope = s["scope"].as_str().unwrap_or("user");
-                        let disabled = s["disabled"]
-                            .as_bool()
-                            .unwrap_or_else(|| s["enabled"].as_bool().is_some_and(|e| !e));
                         let active = result["active"]
                             .as_array()
                             .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(id)));
                         let status = if active {
                             format!("{} {}", Badge::Active.styled(true), tint(ACCENT, "active"))
-                        } else if disabled {
-                            format!("{} {}", Badge::Inactive.styled(true), dim("disabled"))
                         } else {
                             format!("{} {}", Badge::Ok.styled(true), dim("enabled"))
                         };
@@ -3052,7 +3029,7 @@ fn render_capabilities_rich(group: &str, operation: &str, result: &Value, width:
             ));
             out.push_str("\n\n");
         }
-        ("skills", "show" | "activate") => {
+        ("skills", "show") => {
             let title = result["skill"]["id"]
                 .as_str()
                 .or_else(|| result["skill"]["name"].as_str())
@@ -3065,15 +3042,6 @@ fn render_capabilities_rich(group: &str, operation: &str, result: &Value, width:
                     out.push_str(&format!("  {line}\n"));
                 }
             }
-            out.push('\n');
-        }
-        ("skills", "deactivate") => {
-            let id = result["deactivated"].as_str().unwrap_or("skill");
-            out.push_str(&cli_ui::notice(
-                Badge::Ok,
-                &format!("Deactivated skill {id}."),
-                true,
-            ));
             out.push('\n');
         }
         ("mcp", "list" | "status" | "reload") => {
@@ -3941,9 +3909,9 @@ mod tests {
             "list",
             &json!({
                 "skills": [
-                    {"id": "rust-refactor", "scope": "user", "disabled": false, "description": "Refactor Rust safely with full details preserved across wide terminals"},
-                    {"id": "builtin-guide", "scope": "product", "disabled": false, "description": "Help users configure Rune"},
-                    {"id": "spelling", "scope": "user", "disabled": true, "description": "Quiet one"}
+                    {"id": "rust-refactor", "scope": "user", "description": "Refactor Rust safely with full details preserved across wide terminals"},
+                    {"id": "builtin-guide", "scope": "product", "description": "Help users configure Rune"},
+                    {"id": "spelling", "scope": "user", "description": "Quiet one"}
                 ],
                 "active": ["rust-refactor"]
             }),
@@ -3953,7 +3921,7 @@ mod tests {
         let skills_plain = ansi::plain(&skills_out);
         assert!(skills_plain.contains("active"));
         assert!(skills_plain.contains("enabled"));
-        assert!(skills_plain.contains("disabled"));
+        assert!(!skills_plain.contains("disabled"));
         assert!(skills_plain.contains("wide terminals"));
         let h_rule = skills_plain.lines().nth(2).unwrap().trim_start();
         let t_rule = skills_plain.lines().nth(4).unwrap().trim_start();

@@ -91,20 +91,15 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub approved_servers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub disabled_skills: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skill_roots: Vec<PathBuf>,
 }
 
 impl Project {
     /// Whether this entry says nothing but where the project is: what is left
-    /// after its last server is removed or its last disabled skill enabled,
-    /// and is not kept (`rune.toml` collected one such stub per project).
+    /// after its last server is removed, and is not kept (`rune.toml` collected
+    /// one such stub per project).
     pub fn holds_nothing(&self) -> bool {
-        self.servers.is_empty()
-            && self.approved_servers.is_empty()
-            && self.disabled_skills.is_empty()
-            && self.skill_roots.is_empty()
+        self.servers.is_empty() && self.approved_servers.is_empty() && self.skill_roots.is_empty()
     }
 }
 
@@ -229,7 +224,7 @@ impl Settings {
                 continue;
             }
             check_roots(&project.skill_roots)?;
-            if project.servers.len() > 128 || project.disabled_skills.len() > self.max_entries {
+            if project.servers.len() > 128 {
                 return Err(Error::invalid("Too many project capability entries"));
             }
             for (id, server) in &project.servers {

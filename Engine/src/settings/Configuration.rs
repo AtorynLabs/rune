@@ -106,7 +106,7 @@ Field { key:"compact.keep_recent_turns", default:"5", kind:Count(1,100), help:"T
 Field { key:"compact.fallback_context_tokens", default:"200000", kind:Count(1000,10000000), help:"Reported input-token threshold for automatic compaction when the model publishes no context window. Unknown usage is never inferred from text or media bytes." },
 Field { key:"compact.message_chars", default:"32000", kind:Count(100,1000000), help:"Unicode characters retained per old assistant/tool-result body. Original user instructions are processed whole, in batches when needed; attachments are separate." },
 Field { key:"compact.tool_chars", default:"2000", kind:Count(100,1000000), help:"Unicode characters retained per historical tool call arguments, never one limit shared by an entire call array. Identity and target metadata stay visible." },
-Field { key:"sub_agent.models", default:"[]", kind:SubAgentModels, help:"Model pool available to sub-agents ([{provider, id, enabled}]). Models added in Settings start disabled until explicitly enabled." },
+Field { key:"sub_agent.models", default:"[]", kind:SubAgentModels, help:"Model pool available to sub-agents ([{provider, id, enabled}]). Disabled additions/removals save immediately; enabling, disabling, and removing enabled entries are saved together in one update." },
 Field { key:"sub_agent.max_concurrent", default:"10", kind:Count(1,64), help:"Maximum active sub-agents allowed simultaneously in one session." },
 Field { key:"title.model", default:"null", kind:Model, help:"Omit to inherit the active request provider/model." },
 Field { key:"title.thinking", default:"null", kind:Text, help:"Reasoning configuration for session titling: auto, off, on, or specific effort level (minimal..max)." },

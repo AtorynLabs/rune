@@ -41,6 +41,7 @@ pub fn build(db: &Db, st: &SessionState, account: &Account, standing: Standing) 
     let first = account.run.as_ref().map(|run| run.first_turn);
     let mut view = from_store(db, st, first, standing)?;
     overlay(&mut view, account)?;
+    view["skills"] = json!(st.capabilities.mentionable_skill_names());
     Ok(view)
 }
 

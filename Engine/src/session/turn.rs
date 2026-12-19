@@ -48,6 +48,35 @@ pub fn persist_prompt(
     )
 }
 
+/// Inject any `@skill` mentions in a user message as full skill context rows.
+/// Used for first messages promoted from a draft, whose row was stored before
+/// a session's capabilities were open.
+pub fn inject_skill_mentions(rt: &Runtime, st: &SessionState, text: &str, turn: i64) -> Result<()> {
+    use crate::store::sessions::{ContextKind, ContextMeta};
+    for name in crate::capabilities::skills::mentions(text) {
+        let Some((skill_id, content)) = st.capabilities.mentioned_skill(&name)? else {
+            continue;
+        };
+        let body = crate::frame::block(
+            "skill_activation",
+            &[
+                ("id", skill_id.as_str()),
+                ("note", "the user selected this skill with @mention"),
+            ],
+            &content,
+        );
+        panic::lock(&rt.db).append_message(
+            st.id,
+            NewMessage::context(
+                turn,
+                &body,
+                ContextMeta::named(ContextKind::Skill, skill_id),
+            ),
+        )?;
+    }
+    Ok(())
+}
+
 pub fn persist_manual_shell(
     rt: &Runtime,
     st: &SessionState,
@@ -79,6 +108,27 @@ fn persist_prompt_as(
     continuing: bool,
     manual_shell: bool,
 ) -> Result<i64> {
+    let skill_blocks: Vec<(String, String)> = if !queued && !manual_shell {
+        let mut blocks = Vec::new();
+        for name in crate::capabilities::skills::mentions(text) {
+            match st.capabilities.mentioned_skill(&name) {
+                Ok(Some(found)) => blocks.push(found),
+                Ok(None) => {}
+                Err(error) => {
+                    super::log::warn(
+                        rt,
+                        st.id,
+                        "capability",
+                        "skill_mention",
+                        format!("Could not inject skill mention @{name}: {error}"),
+                    );
+                }
+            }
+        }
+        blocks
+    } else {
+        Vec::new()
+    };
     let db = panic::lock(&rt.db);
     let mut composer =
         db.jsonl
@@ -137,6 +187,25 @@ fn persist_prompt_as(
             Some(accepted) => super::work::for_queued(&history, message_id, accepted),
             None => super::work::for_user(&history, message_id),
         };
+        use crate::store::sessions::{ContextKind, ContextMeta};
+        for (skill_id, content) in &skill_blocks {
+            let body = crate::frame::block(
+                "skill_activation",
+                &[
+                    ("id", skill_id.as_str()),
+                    ("note", "the user selected this skill with @mention"),
+                ],
+                content,
+            );
+            db.append_message(
+                st.id,
+                NewMessage::context(
+                    turn,
+                    &body,
+                    ContextMeta::named(ContextKind::Skill, skill_id.clone()),
+                ),
+            )?;
+        }
         db.append_message(
             st.id,
             NewMessage {

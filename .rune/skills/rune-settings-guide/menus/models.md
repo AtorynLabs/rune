@@ -3,7 +3,7 @@
 ## Select a model
 Choose a configured provider on the left, or All providers. Search filters model IDs. Browsing a provider does not change the active conversation. Select a result and press Enter to use that provider/model for this session.
 
-Ctrl+F returns to search. Arrows move between panes/results; Home/End and PageUp/PageDown navigate the focused list. The active model is shown separately. A Thinking badge describes reasoning support, not whether this session currently has reasoning on.
+Alt+F returns to search. Arrows move between panes/results; Home/End and PageUp/PageDown navigate the focused list. Alt+R refreshes the selected provider catalog (or the active session provider while All providers is selected) and Alt+I opens Enter model ID for that provider; both work from any focus or row on this page, including search, except while an editor/modal is open. The active model is shown separately. A Thinking badge describes reasoning support, not whether this session currently has reasoning on.
 
 ## Other actions
 | Action | Use and consequence |

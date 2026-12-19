@@ -1,14 +1,28 @@
-# Rune
+<p align="center">
+  <img src="assets/rune-logo.png" alt="Rune logo" width="160" height="160">
+</p>
 
-Local-first AI coding agent for your terminal. Bring your own key. Runs on Linux, macOS, and Windows.
+<h1 align="center">Rune</h1>
 
-[![Rune CI](https://github.com/AtorynLabs/rune/actions/workflows/rune-ci.yml/badge.svg)](https://github.com/AtorynLabs/rune/actions/workflows/rune-ci.yml)
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
-[![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg)](https://atoryn.com/Studio)
+<p align="center">
+  <strong>Local-first AI coding agent for your terminal.</strong><br>
+  Bring your own key. Runs on Linux, macOS, and Windows.
+</p>
+
+<p align="center">
+  <a href="https://github.com/AtorynLabs/rune/actions/workflows/rune-ci.yml"><img src="https://github.com/AtorynLabs/rune/actions/workflows/rune-ci.yml/badge.svg" alt="Rune CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="License: Apache-2.0"></a>
+  <a href="https://atoryn.com/Studio"><img src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg" alt="Platforms"></a>
+</p>
+
+<p align="center">
+  <a href="https://atoryn.com/Studio"><b>Website</b></a> &nbsp;·&nbsp;
+  <a href="https://atoryn.com/Studio/docs"><b>Manual</b></a> &nbsp;·&nbsp;
+  <a href="https://atoryn.com/Studio/changelog"><b>Changelog</b></a> &nbsp;·&nbsp;
+  <a href="https://github.com/AtorynLabs/rune/releases"><b>Releases</b></a>
+</p>
 
 Rune runs inside your terminal. It reads and edits project files, executes shell commands through sandboxed permission gates, and talks directly from your machine to your chosen model provider. Sessions, history, memory, and API keys stay local.
-
-[Website](https://atoryn.com/Studio) · [Manual](https://atoryn.com/Studio/docs) · [Changelog](https://atoryn.com/Studio/changelog) · [Releases](https://github.com/AtorynLabs/rune/releases)
 
 A live recorded terminal session plays on [atoryn.com/Studio](https://atoryn.com/Studio), showing Rune plan, edit, run commands, and ask for approvals.
 

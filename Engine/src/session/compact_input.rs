@@ -52,6 +52,7 @@ pub(crate) fn documents(rows: &[&Message], config: &Configuration) -> Vec<Docume
                                 | ContextKind::Status
                                 | ContextKind::Memory
                                 | ContextKind::ContextUpdate
+                                | ContextKind::Skill
                         )
                     }) {
                         continue;
@@ -369,5 +370,30 @@ mod tests {
         );
         assert_eq!(collected[0].name, "screen.png");
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn skill_activation_rows_are_not_fed_to_the_compaction_model() {
+        let config = Configuration::default();
+        let user = row(1, Role::User, "use @demo");
+        let mut skill = row(
+            2,
+            Role::Context,
+            "<skill_activation id=\"demo:123\">FULL SKILL PROMPT</skill_activation>",
+        );
+        skill.context = Some(crate::store::sessions::ContextMeta::named(
+            crate::store::sessions::ContextKind::Skill,
+            "demo:123",
+        ));
+        let assistant = row(3, Role::Assistant, "done");
+        let docs = documents(&[&user, &skill, &assistant], &config);
+        assert!(
+            !docs
+                .iter()
+                .any(|d| d.label.starts_with("RUNE") || d.body.contains("FULL SKILL PROMPT")),
+            "skill prompt must stay out of the compaction model: {:?}",
+            docs.iter().map(|d| (&d.label, &d.body)).collect::<Vec<_>>()
+        );
+        assert!(docs.iter().any(|d| d.body.contains("use @demo")));
     }
 }

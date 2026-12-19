@@ -19,7 +19,6 @@ pub struct Skill {
     pub root: PathBuf,
     pub revision: String,
     pub instruction_revision: String,
-    pub disabled: bool,
     pub shadowed: bool,
 }
 
@@ -164,15 +163,12 @@ pub fn discover(
                     } else {
                         format!("{}:{}", meta.name, &hash_of(identity.as_bytes())[..16])
                     };
-                    let disabled = settings
-                        .project(project)
-                        .is_some_and(|p| p.disabled_skills.contains(&id));
                     // Official help's name is the build's alone (owner,
                     // 2026-10-30): another package of that name — hand-made,
                     // or arriving with a cloned project — is never offered in
                     // its place, only opened by its exact id.
                     let reserved = !official && meta.name == super::product::NAME;
-                    let shadowed = !disabled && (reserved || !names.insert(meta.name.clone()));
+                    let shadowed = reserved || !names.insert(meta.name.clone());
                     found.push(Skill {
                         id,
                         name: meta.name,
@@ -182,7 +178,6 @@ pub fn discover(
                         root: package,
                         revision,
                         instruction_revision,
-                        disabled,
                         shadowed,
                     });
                 }
@@ -264,13 +259,10 @@ pub(super) fn metadata(
 
 impl Skill {
     pub fn entry(&self) -> Value {
-        json!({"id":self.id,"kind":"skill","name":self.name,"description":self.description,"source":self.source,"scope":self.scope,"revision":self.revision,"path":self.root.join("SKILL.md"),"package_root":self.root,"disabled":self.disabled,"shadowed":self.shadowed})
+        json!({"id":self.id,"kind":"skill","name":self.name,"description":self.description,"source":self.source,"scope":self.scope,"revision":self.revision,"path":self.root.join("SKILL.md"),"package_root":self.root,"shadowed":self.shadowed})
     }
 
     pub fn instructions(&self, settings: &Settings) -> Result<String> {
-        if self.disabled {
-            return Err(Error::Denied("Skill is disabled".into()));
-        }
         // Official help is the build's own text, whatever its copy on disk
         // holds now (a changed copy is replaced at the next discovery).
         if self.id == super::product::ID {
@@ -293,6 +285,54 @@ impl Skill {
         }
         String::from_utf8(bytes).map_err(|_| Error::invalid("Skill is not UTF-8"))
     }
+}
+
+/// Byte ranges of syntactically valid `@name` tokens, delimited exactly like a
+/// slash command's verb: the `@` sits at the start of the text or after
+/// whitespace, and the name is followed by the end of the text or whitespace.
+/// Anything attached on either side (`a@name`, `@name,`) is ordinary text.
+pub fn mention_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'@' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            let start = i;
+            let mut end = i + 1;
+            if end < bytes.len() && (bytes[end].is_ascii_lowercase() || bytes[end].is_ascii_digit())
+            {
+                end += 1;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_lowercase()
+                        || bytes[end].is_ascii_digit()
+                        || bytes[end] == b'-')
+                {
+                    end += 1;
+                }
+            }
+            let closed = end == bytes.len() || bytes[end].is_ascii_whitespace();
+            if end > start + 1 && closed {
+                out.push(start..end);
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Names of skills mentioned as `@name` in a user message. Duplicate mentions
+/// resolve once, in first-seen order.
+pub fn mentions(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for range in mention_ranges(text) {
+        let name = &text[range.start + 1..range.end];
+        if !out.iter().any(|seen| seen == name) {
+            out.push(name.to_string());
+        }
+    }
+    out
 }
 
 /// Read `path`, a file of the package at `root`, at most `max` bytes.
@@ -543,4 +583,57 @@ pub fn install(
     })();
     let _ = std::fs::remove_dir_all(&staging);
     result
+}
+
+#[cfg(test)]
+mod mention_tests {
+    use super::{mention_ranges, mentions};
+
+    #[test]
+    fn mention_parser_reads_only_complete_at_names() {
+        assert_eq!(
+            mentions("@demo please @rune-sub-agents and @demo again"),
+            vec!["demo".to_string(), "rune-sub-agents".to_string()]
+        );
+        assert!(mentions("email a@demo.com").is_empty());
+        assert!(mentions("@Demo @ @-bad").is_empty());
+    }
+
+    /// A mention is delimited exactly like a slash command's verb: the `@`
+    /// starts the text or follows whitespace, and the name ends at the text's
+    /// end or whitespace. Attached characters on either side make it plain text.
+    #[test]
+    fn mention_tokens_are_whitespace_delimited_like_slash_commands() {
+        // Delimited: start, middle, end.
+        assert_eq!(mentions("@demo"), vec!["demo".to_string()]);
+        assert_eq!(mentions("@demo now"), vec!["demo".to_string()]);
+        assert_eq!(mentions("ask @demo please"), vec!["demo".to_string()]);
+        assert_eq!(mentions("ask @demo"), vec!["demo".to_string()]);
+        assert_eq!(
+            mentions("line one\n@demo\nline three"),
+            vec!["demo".to_string()]
+        );
+
+        // Attached to the front: not a mention.
+        assert!(mentions("a@demo").is_empty());
+        assert!(mentions("mail@demo").is_empty());
+        assert!(mentions("(a@demo)").is_empty());
+
+        // Attached to the back: not a mention.
+        assert!(mentions("@demo,").is_empty());
+        assert!(mentions("@demo.").is_empty());
+        assert!(mentions("@demo:x").is_empty());
+        assert!(mentions("(see @demo)").is_empty());
+        assert!(mentions("thanks @demo!").is_empty());
+
+        // Half a token is still not a mention.
+        assert!(mentions("@").is_empty());
+        assert!(mentions("@-x").is_empty());
+
+        // Exact byte ranges for the delimited cases.
+        assert_eq!(mention_ranges("@demo"), vec![0..5]);
+        assert_eq!(mention_ranges("ask @demo now"), vec![4..9]);
+        assert!(mention_ranges("@demo,").is_empty());
+        assert!(mention_ranges("a@demo").is_empty());
+    }
 }

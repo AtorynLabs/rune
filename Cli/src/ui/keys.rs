@@ -33,10 +33,10 @@ use crate::driver::Driver;
 pub const COMMANDS: [(&str, &str, &str); 29] = [
     (
         "skills",
-        "[list|show|enable|disable|reload]",
+        "[list|show|install|update|reload]",
         "manage project, personal and Rune product skills",
     ),
-    ("skill", "<id>", "activate a skill for this conversation"),
+    ("skill", "<id>", "insert an @skill mention in the composer"),
     (
         "mcp",
         "[list|add|connect|status]",
@@ -222,11 +222,7 @@ fn subcommands_of(verb: &str) -> &'static [(&'static str, &'static str, bool)] {
         "skills" => &[
             ("list", "list available skills", false),
             ("show", "inspect one skill by id", true),
-            ("enable", "enable a disabled skill", true),
-            ("disable", "disable a skill", true),
             ("reload", "reload skill catalog from disk", false),
-            ("activate", "activate a skill for this conversation", true),
-            ("deactivate", "deactivate a skill", true),
             ("install", "install a skill package", true),
             ("update", "update an installed skill", true),
         ],
@@ -2373,7 +2369,7 @@ impl App {
                 .any(|request| matches!(request, Awaiting::Sessions))
         {
             self.show_panel(Panel::None);
-            self.transition = None;
+            self.end_sessions_loading();
             self.clear_status();
             return;
         }
@@ -4023,7 +4019,39 @@ impl App {
             }
         }
         match verb {
-            "skills" | "skill" | "mcp" => {
+            "skill" => {
+                let raw = command.split_whitespace().nth(1).unwrap_or("").trim();
+                if raw.is_empty() {
+                    self.note("Usage: /skill <id> · inserts @<name> in the composer");
+                    return;
+                }
+                // Skill IDs are `name:<hash>` (or `name:builtin`); the mention
+                // shows only the readable name, never the hash suffix.
+                let display = raw.split_once(':').map(|(name, _)| name).unwrap_or(raw);
+                if display.is_empty()
+                    || !display
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                {
+                    self.note("Skill id must start with its lowercase skill name.");
+                    return;
+                }
+                // Only a real skill paints blue and injects: when the
+                // catalogue is known, refuse a name it does not hold instead
+                // of leaving ordinary text in the composer.
+                if !self.skill_names.is_empty() && !self.skill_names.contains(display) {
+                    self.note(format!(
+                        "No skill named '{display}' is available. Run /skills list to see the ones that are."
+                    ));
+                    return;
+                }
+                self.input = format!("@{display} ");
+                self.cursor = self.input.len();
+                self.input_editor.reset();
+                self.input_editor.observe(&self.input, self.cursor);
+                self.show_panel(Panel::None);
+            }
+            "skills" | "mcp" => {
                 if self.busy {
                     self.note("Wait for the active turn before managing capabilities");
                     return;
@@ -4037,26 +4065,21 @@ impl App {
                 let parsed = runeengine::perm::denylist::tokens(command);
                 let rest: Vec<_> = parsed.iter().skip(1).map(String::as_str).collect();
                 let request = runeengine::capabilities::manage::Request {
-                    group: if verb == "skill" {
-                        "skills".into()
-                    } else {
-                        verb.into()
-                    },
-                    operation: if verb == "skill" {
-                        "activate".into()
-                    } else {
-                        rest.first().copied().unwrap_or("list").into()
-                    },
-                    arguments: if verb == "skill" {
-                        rest.iter().map(|s| s.to_string()).collect()
-                    } else {
-                        rest.iter().skip(1).map(|s| s.to_string()).collect()
-                    },
+                    group: verb.into(),
+                    operation: rest.first().copied().unwrap_or("list").into(),
+                    arguments: rest.iter().skip(1).map(|s| s.to_string()).collect(),
                 };
-                self.show_panel(Panel::Capabilities);
-                // The read goes to the engine: the spinner is on from
-                // millisecond zero (Poin 4).
-                self.begin_panel_loading("Loading capabilities…");
+                // Running an MCP prompt is an action, not an inspection: issue
+                // it directly and let the resulting notice say it was added.
+                let direct = request.group == "mcp" && request.operation == "prompt";
+                if direct {
+                    self.show_panel(Panel::None);
+                } else {
+                    self.show_panel(Panel::Capabilities);
+                    // The read goes to the engine: the spinner is on from
+                    // millisecond zero (Poin 4).
+                    self.begin_panel_loading("Loading capabilities…");
+                }
                 self.request(d, Awaiting::Capabilities, |id| Command::CapabilityManage {
                     id,
                     session,
@@ -4301,7 +4324,12 @@ impl App {
             "session" => {
                 let project = self.project.clone();
                 self.show_panel(Panel::None);
-                self.begin_transition("Loading sessions…", std::time::Duration::ZERO);
+                // Never replace a running full-screen transition (an update, a
+                // reconnect) with the session list's own indicator; the list
+                // still loads and opens underneath it.
+                if !self.transition.as_ref().is_some_and(|t| !t.is_panel) {
+                    self.begin_transition(Self::SESSIONS_LOADING, std::time::Duration::ZERO);
+                }
                 self.request(d, Awaiting::Sessions, |id| Command::SessionList {
                     id,
                     project: Some(project),
@@ -9582,5 +9610,82 @@ mod tests {
         app.cursor = app.input.len();
         app.submit(&mut d);
         assert!(app.viewing_sub_agent.is_none());
+    }
+
+    #[test]
+    fn skill_command_inserts_mention_without_panel_and_deleting_it_cancels() {
+        let mut d = super::super::test_driver("skill-mention-slash");
+        let mut app = App::for_test();
+        app.input = "/skill rune-sub-agents:67298328b8c06745".into();
+        app.cursor = app.input.len();
+        app.submit(&mut d);
+        assert_eq!(app.input, "@rune-sub-agents ");
+        assert_eq!(app.cursor, app.input.len());
+        assert_eq!(app.panel, Panel::None);
+        assert_eq!(super::super::ansi::mention_ranges(&app.input).len(), 1);
+        assert_eq!(
+            runeengine::capabilities::skills::mentions(&app.input),
+            vec!["rune-sub-agents".to_string()]
+        );
+        // Backspacing the whole token cancels it; a partial suffix does not parse.
+        for _ in 0..app.input.len() {
+            app.on_key(Key::Backspace, &mut d);
+        }
+        assert!(app.input.is_empty());
+        assert!(super::super::ansi::mention_ranges(&app.input).is_empty());
+        assert_ne!(
+            runeengine::capabilities::skills::mentions("@rune-sub-agent"),
+            vec!["rune-sub-agents".to_string()],
+            "a partial name no longer resolves the original skill"
+        );
+        d.engine.shutdown();
+    }
+
+    /// When the catalogue is known, `/skill` refuses a name it does not hold:
+    /// only real skills are inserted (and painted blue).
+    #[test]
+    fn skill_command_refuses_a_name_the_catalogue_does_not_hold() {
+        let mut d = super::super::test_driver("skill-mention-unknown");
+        let mut app = App::for_test();
+        app.skill_names.insert("rune-sub-agents".into());
+        app.input = "/skill not-a-real-skill".into();
+        app.cursor = app.input.len();
+        app.submit(&mut d);
+        assert_eq!(
+            app.input, "",
+            "a refused slash command is consumed, as every other one"
+        );
+        assert!(
+            app.footer_text()
+                .is_some_and(|t| t.contains("No skill named 'not-a-real-skill'")),
+            "the refusal is said: {:?}",
+            app.footer_text()
+        );
+
+        // A real name still inserts.
+        app.input = "/skill rune-sub-agents".into();
+        app.cursor = app.input.len();
+        app.submit(&mut d);
+        assert_eq!(app.input, "@rune-sub-agents ");
+
+        // With no catalogue known the command cannot verify: it inserts and
+        // lets the engine resolve at send, as before.
+        app.skill_names.clear();
+        app.input = "/skill whatever".into();
+        app.cursor = app.input.len();
+        app.submit(&mut d);
+        assert_eq!(app.input, "@whatever ");
+
+        d.engine.shutdown();
+    }
+    #[test]
+    fn mcp_prompt_runs_directly_without_opening_the_capabilities_panel() {
+        let mut d = super::super::test_driver("mcp-prompt-direct");
+        let mut app = App::for_test();
+        app.input = "/mcp prompt docs summarize".into();
+        app.cursor = app.input.len();
+        app.submit(&mut d);
+        assert_eq!(app.panel, Panel::None);
+        d.engine.shutdown();
     }
 }

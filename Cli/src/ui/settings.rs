@@ -2,7 +2,7 @@
 //! Page ancestry is explicit. Esc cancels an editor, then returns to its parent;
 //! it never shortcuts a provider detail page directly to Overview.
 
-use super::ansi::{self, ACCENT, BOLD, MUTED, OK, REMOVED, RESET, RULE, TEXT};
+use super::ansi::{self, ACCENT, BOLD, MUTED, OK, REMOVED, RESET, RULE, TEXT, WARN};
 use super::draw::{thousands, Hit, Sink};
 use super::input::Key;
 use super::{panels, theme, App, Awaiting, Panel};
@@ -337,6 +337,9 @@ enum Tone {
     Good,
     Error,
     Busy,
+    /// Information the person can act on — a refused key, a missing selection,
+    /// a model held by a worker. Yellow, never the red of a failed operation.
+    Warning,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -1328,7 +1331,7 @@ fn model_setup_rows(app: &App, draft: &ProviderDraft) -> Vec<Row> {
         })
         .flatten();
     let url_note = if let Some(ref existing_name) = base_url_conflict {
-        format!("Warning: endpoint URL matches existing connection `{existing_name}`.")
+        format!("Endpoint URL matches existing connection `{existing_name}`.")
     } else if required {
         "This provider needs an account-specific endpoint.".to_string()
     } else {
@@ -1424,12 +1427,12 @@ fn connect_model(app: &mut App, driver: &mut Driver) {
         );
         return;
     }
-    // Saving under a name in use (case-insensitive) would create ambiguity or overwrite.
-    if let Some(existing) = provider_list(app).into_iter().find_map(|p| {
-        p["name"]
-            .as_str()
-            .filter(|n| n.eq_ignore_ascii_case(draft.name.trim()))
-    }) {
+    // Provider names are case-sensitive (Linux-like): `abc` and `Abc` are
+    // distinct connections, while the exact same name is still a duplicate.
+    if let Some(existing) = provider_list(app)
+        .into_iter()
+        .find_map(|p| p["name"].as_str().filter(|n| *n == draft.name.trim()))
+    {
         notice(
             app,
             &format!(
@@ -2539,12 +2542,13 @@ fn active_sub_agent_using<'a>(app: &'a App, provider: &str, id: &str) -> Option<
     app.sub_agents
         .iter()
         .find(|sa| {
-            matches!(sa.status.as_str(), "running" | "waiting_permission")
-                && sa.model.eq_ignore_ascii_case(&target)
+            matches!(sa.status.as_str(), "running" | "waiting_permission") && sa.model == target
         })
         .map(|sa| sa.name.as_str())
 }
 
+/// The pool as the screen currently shows it: the staged draft when one is
+/// open, else the saved pool.
 fn sub_agent_view_pool(app: &App) -> Vec<(String, String, bool)> {
     app.preferences
         .sub_agent_draft
@@ -2559,6 +2563,7 @@ fn sub_agent_draft_dirty(app: &App) -> bool {
         .is_some_and(|draft| draft != &sub_agent_pool(app))
 }
 
+/// Stage a pool edit on the page itself; it lands only when Apply is pressed.
 fn stage_sub_agent_pool(app: &mut App, entries: Vec<(String, String, bool)>) {
     if entries == sub_agent_pool(app) {
         app.preferences.sub_agent_draft = None;
@@ -2567,6 +2572,40 @@ fn stage_sub_agent_pool(app: &mut App, entries: Vec<(String, String, bool)>) {
     }
 }
 
+/// Add or remove a disabled sub-agent model immediately, across processes.
+/// Only membership of disabled entries is safe to persist now: the enabled
+/// list sent to the AI does not change. Pending enable/disable toggles already
+/// on screen are kept intact.
+fn change_sub_agent_membership(app: &mut App, d: &mut Driver, provider: &str, id: &str, add: bool) {
+    let mut saved = sub_agent_pool(app);
+    if add {
+        if !saved.iter().any(|(p, m, _)| p == provider && m == id) {
+            saved.push((provider.to_string(), id.to_string(), false));
+        }
+    } else {
+        saved.retain(|(p, m, _)| !(p == provider && m == id));
+    }
+    let mut clear = false;
+    if let Some(draft) = app.preferences.sub_agent_draft.as_mut() {
+        if add {
+            if !draft.iter().any(|(p, m, _)| p == provider && m == id) {
+                draft.push((provider.to_string(), id.to_string(), false));
+            }
+        } else {
+            draft.retain(|(p, m, _)| !(p == provider && m == id));
+        }
+        if *draft == saved {
+            clear = true;
+        }
+    }
+    if clear {
+        app.preferences.sub_agent_draft = None;
+    }
+    save_sub_agent_pool(app, &saved, d);
+    settle(app);
+}
+
+/// Apply the staged pool in one write, re-checking every active worker first.
 fn apply_sub_agent_draft(app: &mut App, d: &mut Driver) {
     let Some(draft) = app.preferences.sub_agent_draft.clone() else {
         notice(app, "No pending sub-agent model changes.", Tone::Good);
@@ -2595,7 +2634,7 @@ fn apply_sub_agent_draft(app: &mut App, d: &mut Driver) {
                     notice(
                         app,
                         &format!("Cannot {action} {p}:{id} while sub-agent `{worker}` is active."),
-                        Tone::Error,
+                        Tone::Warning,
                     );
                     return;
                 }
@@ -2614,23 +2653,13 @@ fn apply_sub_agent_draft(app: &mut App, d: &mut Driver) {
 }
 
 fn sub_agent_model_rows(app: &App) -> Vec<Row> {
-    let saved = sub_agent_pool(app);
     let pool = sub_agent_view_pool(app);
-    let dirty = pool != saved;
-    let mut out = vec![Row::new(
-        Kind::Fact,
-        if dirty {
-            "ADDED MODELS (UNSAVED)"
-        } else {
-            "ADDED MODELS"
-        },
-        String::new(),
-    )];
+    let mut out = vec![Row::new(Kind::Fact, "ADDED MODELS", String::new())];
     if pool.is_empty() {
         out.push(Row::new(
             Kind::Fact,
             "(none added yet)",
-            "Select a model below to stage (default disabled)".into(),
+            "Select a model below to add disabled immediately".into(),
         ));
     } else {
         for (idx, (p, id, on)) in pool.iter().enumerate() {
@@ -2650,28 +2679,23 @@ fn sub_agent_model_rows(app: &App) -> Vec<Row> {
                     &format!("{}. {mark} {p}:{id}", idx + 1),
                     state.into(),
                 )
-                .help("Space/Enter stages toggle · Del/Backspace stages remove · Apply saves once"),
+                .help("Space/Enter stages enable/disable · Del/Backspace removes (staged while enabled)"),
             );
         }
     }
-    if dirty {
-        out.push(
-            Row::new(
-                Kind::SubAgentApply,
-                "[ Apply changes ]",
-                "Save staged sub-agent models once".into(),
-            )
-            .help("Saves all staged add, remove, and toggle changes in one update."),
-        );
-        out.push(
-            Row::new(
-                Kind::SubAgentCancel,
-                "[ Cancel ]",
-                "Discard unsaved changes".into(),
-            )
-            .help("Reverts staged changes back to the saved sub-agent model pool."),
-        );
-    }
+    // Apply and Cancel live on the page itself, between the two sections —
+    // rendered exactly like the standard editor's Apply/Cancel/Use default
+    // buttons (minus Use default: the pool has no default), just without
+    // opening a new screen.
+    out.push(
+        Row::new(Kind::SubAgentApply, "Apply", String::new())
+            .help("Saves enable/disable and enabled-model removals in one update; disabled adds/removes are immediate."),
+    );
+    out.push(
+        Row::new(Kind::SubAgentCancel, "Cancel", String::new()).help(
+            "Reverts pending enable/disable and enabled-model removals back to the saved pool.",
+        ),
+    );
     out.push(Row::new(Kind::Fact, "ALL MODELS", String::new()));
     let q = app.preferences.location.query.trim().to_ascii_lowercase();
     for p in provider_list(app) {
@@ -2705,7 +2729,7 @@ fn sub_agent_model_rows(app: &App) -> Vec<Row> {
                     &full,
                     status.to_string(),
                 )
-                .help("Enter stages add (disabled) or remove · press Apply to save"),
+                .help("Enter adds disabled immediately or removes disabled immediately · enabled changes need Apply"),
             );
         }
     }
@@ -2778,28 +2802,25 @@ fn sub_agent_models_body(app: &App, rows: &[Row], width: usize) -> (Sink, usize)
                 );
             }
             Kind::SubAgentApply | Kind::SubAgentCancel => {
-                let is_sel = list_focused && i == selected;
-                let chev = if is_sel {
-                    format!("{ACCENT}›{RESET}")
-                } else {
-                    " ".to_string()
-                };
-                let ink = if matches!(row.kind, Kind::SubAgentApply) {
-                    if is_sel {
-                        format!("{OK}{BOLD}")
-                    } else {
-                        OK.to_string()
+                // One clear line separates the action pair from the list
+                // above it, matching the page's section rhythm.
+                if matches!(row.kind, Kind::SubAgentApply) && !body.lines.is_empty() {
+                    body.push(String::new());
+                    if i == selected {
+                        selection_line = body.lines.len();
                     }
-                } else if is_sel {
-                    format!("{REMOVED}{BOLD}")
-                } else {
-                    MUTED.to_string()
-                };
+                }
+                // The standard editor's button rendering: cursor field, one
+                // space, neutral ink — focused is TEXT and bold, otherwise
+                // MUTED. No value text, no brackets.
+                let is_sel = list_focused && i == selected;
                 body.push_at(
                     format!(
-                        "  {chev} {ink}{}{RESET}  {MUTED}{}{RESET}",
+                        "  {ACCENT}{} {}{}{}{RESET}",
+                        if is_sel { "❯" } else { " " },
+                        if is_sel { TEXT } else { MUTED },
+                        if is_sel { BOLD } else { "" },
                         safe(&row.label),
-                        safe(&row.value)
                     ),
                     Hit::Settings(Target::Row(i)),
                 );
@@ -4723,10 +4744,12 @@ fn layout(
             Tone::Good => TEXT,
             Tone::Error => REMOVED,
             Tone::Busy => ACCENT,
+            Tone::Warning => WARN,
         };
         let message = match n.tone {
             Tone::Error => format!("Error: {}", safe(&n.text)),
             Tone::Busy => format!("{} {}", super::pulse::spinner(app.frame), safe(&n.text)),
+            Tone::Warning => safe(&n.text),
             Tone::Good => safe(&n.text),
         };
         let wrapped = ansi::wrap(&message, inner);
@@ -5732,7 +5755,12 @@ pub fn hint(app: &App) -> String {
     } else if app.preferences.location.page == Page::Models {
         match app.preferences.location.focus {
             ModelFocus::Providers => "↑↓ provider · → models · Tab sections · Esc back".into(),
-            ModelFocus::Search => "←→ cursor · ↑↓ results · Enter apply · Esc back".into(),
+            ModelFocus::Search => {
+                let cfg = super::runtime_configuration().snapshot();
+                let r = super::shortcuts::active_chord("refresh_model_catalog", &cfg);
+                let m = super::shortcuts::active_chord("enter_model_id", &cfg);
+                format!("←→ cursor · ↑↓ results · Enter apply · {r} refresh · {m} ID · Esc back")
+            }
             ModelFocus::List => {
                 if model_provider(app) != "all" {
                     let cfg = super::runtime_configuration().snapshot();
@@ -5749,9 +5777,11 @@ pub fn hint(app: &App) -> String {
         }
     } else if app.preferences.location.page == Page::SubAgentModels {
         if sub_agent_draft_dirty(app) {
-            "Space/Enter stage · Del remove · Apply/Cancel unsaved changes · Esc discard".into()
+            "pending changes staged · Apply saves them · Cancel discards · Del removes · Esc ← Generation"
+                .into()
         } else {
-            "Space/Enter stage toggle · Del/Backspace stage remove · Esc ← Generation".into()
+            "Space/Enter stages toggle · Apply/Cancel below the list · Del removes · Esc ← Generation"
+                .into()
         }
     } else if app.preferences.location.page == Page::Appearance
         && rows(app)
@@ -6310,25 +6340,42 @@ fn key_inner(app: &mut App, key: &Key, keyboard: bool, d: &mut Driver) -> bool {
                         _ => None,
                     };
                     if let Some((provider, id)) = target {
-                        let mut pool = sub_agent_view_pool(app);
-                        if pool.iter().any(|(p, m, _)| p == &provider && m == &id) {
+                        let pool = sub_agent_view_pool(app);
+                        if let Some((_, _, enabled)) = pool
+                            .iter()
+                            .find(|(p, m, _)| p == &provider && m == &id)
+                            .cloned()
+                        {
                             if let Some(worker) = active_sub_agent_using(app, &provider, &id) {
-                                let msg = format!(
-                                    "Cannot remove {provider}:{id} while sub-agent `{worker}` is active."
+                                notice(
+                                    app,
+                                    &format!(
+                                        "Cannot remove {provider}:{id} while sub-agent `{worker}` is active."
+                                    ),
+                                    Tone::Warning,
                                 );
-                                notice(app, &msg, Tone::Error);
                                 return true;
                             }
-                            pool.retain(|(p, m, _)| !(p == &provider && m == &id));
-                            stage_sub_agent_pool(app, pool);
-                            settle(app);
-                            notice(
-                                app,
-                                &format!(
-                                    "Staged removal of {provider}:{id}. Select Apply to save."
-                                ),
-                                Tone::Good,
-                            );
+                            if enabled {
+                                let mut next = pool;
+                                next.retain(|(p, m, _)| !(p == &provider && m == &id));
+                                stage_sub_agent_pool(app, next);
+                                settle(app);
+                                notice(
+                                    app,
+                                    &format!(
+                                        "Pending removal of {provider}:{id}. Select Apply to save."
+                                    ),
+                                    Tone::Good,
+                                );
+                            } else {
+                                change_sub_agent_membership(app, d, &provider, &id, false);
+                                notice(
+                                    app,
+                                    &format!("Removed {provider}:{id} (updated immediately)."),
+                                    Tone::Good,
+                                );
+                            }
                         }
                         return true;
                     }
@@ -6365,36 +6412,42 @@ fn key_inner(app: &mut App, key: &Key, keyboard: bool, d: &mut Driver) -> bool {
     if app.preferences.location.page == Page::Models {
         let focus = app.preferences.location.focus;
         let cfg = super::runtime_configuration().snapshot();
-        if focus != ModelFocus::Search {
-            if let Some(action) = super::shortcuts::resolve_models(key, &cfg) {
-                let provider = model_provider(app).to_string();
-                match action {
-                    "refresh_model_catalog" => {
-                        if provider == "all" {
-                            notice(
-                                app,
-                                "Select a provider on the left to refresh its catalog.",
-                                Tone::Error,
-                            );
-                        } else {
-                            trigger_refresh_catalog(app, d, &provider);
-                        }
-                        return true;
+        if let Some(action) = super::shortcuts::resolve_models(key, &cfg) {
+            let provider = if model_provider(app) == "all" {
+                app.provider().to_string()
+            } else {
+                model_provider(app).to_string()
+            };
+            let known = !provider.is_empty()
+                && provider_list(app)
+                    .iter()
+                    .any(|p| p["name"].as_str() == Some(provider.as_str()));
+            match action {
+                "refresh_model_catalog" => {
+                    if !known {
+                        notice(
+                            app,
+                            "No selected or active provider is available to refresh.",
+                            Tone::Warning,
+                        );
+                    } else {
+                        trigger_refresh_catalog(app, d, &provider);
                     }
-                    "enter_model_id" => {
-                        if provider == "all" {
-                            notice(
-                                app,
-                                "Select a provider on the left to enter a model ID.",
-                                Tone::Error,
-                            );
-                        } else {
-                            trigger_enter_model_id(app, &provider);
-                        }
-                        return true;
-                    }
-                    _ => {}
+                    return true;
                 }
+                "enter_model_id" => {
+                    if !known {
+                        notice(
+                            app,
+                            "Select or activate a provider before entering a model ID.",
+                            Tone::Warning,
+                        );
+                    } else {
+                        trigger_enter_model_id(app, &provider);
+                    }
+                    return true;
+                }
+                _ => {}
             }
         }
         match key {
@@ -6484,13 +6537,23 @@ fn key_inner(app: &mut App, key: &Key, keyboard: bool, d: &mut Driver) -> bool {
                     return true;
                 }
             }
-            Key::Alt('c' | 'C') if focus != ModelFocus::Providers => {
-                let to_config = rows(app)
-                    .get(app.preferences.location.row)
-                    .and_then(|r| match &r.kind {
-                        Kind::Model { provider, id } => Some((provider.clone(), id.clone())),
-                        _ => None,
-                    });
+            Key::Alt('c' | 'C') => {
+                // Only a focused model row may be configured: from the search
+                // bar or the provider rail the key is refused and says why
+                // instead of silently opening whatever row happens to sit at
+                // `location.row`.
+                let to_config = (focus == ModelFocus::List)
+                    .then(|| {
+                        rows(app)
+                            .get(app.preferences.location.row)
+                            .and_then(|r| match &r.kind {
+                                Kind::Model { provider, id } => {
+                                    Some((provider.clone(), id.clone()))
+                                }
+                                _ => None,
+                            })
+                    })
+                    .flatten();
                 if let Some((provider, id)) = to_config {
                     app.preferences.navigate(Page::ModelConfig {
                         provider,
@@ -6499,6 +6562,11 @@ fn key_inner(app: &mut App, key: &Key, keyboard: bool, d: &mut Driver) -> bool {
                     settle(app);
                     return true;
                 }
+                notice(
+                    app,
+                    "Select a model row before opening model configuration.",
+                    Tone::Warning,
+                );
             }
             Key::Delete if focus == ModelFocus::List => {
                 let to_drop =
@@ -6521,7 +6589,7 @@ fn key_inner(app: &mut App, key: &Key, keyboard: bool, d: &mut Driver) -> bool {
                         },
                     );
                 } else {
-                    notice(app, "Select a model row to delete.", Tone::Error);
+                    notice(app, "Select a model row to delete.", Tone::Warning);
                 }
             }
             _ => {
@@ -7246,14 +7314,18 @@ pub fn open(app: &mut App, row: &Row, d: &mut Driver) {
             ),
         },
         Kind::SubAgentToggle { provider, id } => {
+            // Toggle stages on the page itself; Apply below the list commits.
             let mut pool = sub_agent_view_pool(app);
             if let Some(entry) = pool.iter_mut().find(|(p, m, _)| p == provider && m == id) {
                 if entry.2 {
                     if let Some(worker) = active_sub_agent_using(app, provider, id) {
-                        let msg = format!(
-                            "Cannot disable {provider}:{id} while sub-agent `{worker}` is active."
+                        notice(
+                            app,
+                            &format!(
+                                "Cannot disable {provider}:{id} while sub-agent `{worker}` is active."
+                            ),
+                            Tone::Warning,
                         );
-                        notice(app, &msg, Tone::Error);
                         return;
                     }
                 }
@@ -7264,7 +7336,7 @@ pub fn open(app: &mut App, row: &Row, d: &mut Driver) {
                 notice(
                     app,
                     &format!(
-                        "Staged {p}:{m} as {}. Select Apply to save.",
+                        "Pending {p}:{m} as {}. Select Apply to save.",
                         if now_on { "enabled" } else { "disabled" }
                     ),
                     Tone::Good,
@@ -7272,33 +7344,46 @@ pub fn open(app: &mut App, row: &Row, d: &mut Driver) {
             }
         }
         Kind::SubAgentAdd { provider, id } => {
-            let mut pool = sub_agent_view_pool(app);
-            if let Some(idx) = pool.iter().position(|(p, m, _)| p == provider && m == id) {
+            let pool = sub_agent_view_pool(app);
+            if let Some((_, _, enabled)) = pool
+                .iter()
+                .find(|(p, m, _)| p == provider && m == id)
+                .cloned()
+            {
                 if let Some(worker) = active_sub_agent_using(app, provider, id) {
-                    let msg = format!(
-                        "Cannot remove {provider}:{id} while sub-agent `{worker}` is active."
+                    notice(
+                        app,
+                        &format!(
+                            "Cannot remove {provider}:{id} while sub-agent `{worker}` is active."
+                        ),
+                        Tone::Warning,
                     );
-                    notice(app, &msg, Tone::Error);
                     return;
                 }
-                let (p, m) = (provider.clone(), id.clone());
-                pool.remove(idx);
-                stage_sub_agent_pool(app, pool);
-                settle(app);
-                notice(
-                    app,
-                    &format!("Staged removal of {p}:{m}. Select Apply to save."),
-                    Tone::Good,
-                );
+                if enabled {
+                    let mut next = pool;
+                    next.retain(|(p, m, _)| !(p == provider && m == id));
+                    stage_sub_agent_pool(app, next);
+                    settle(app);
+                    notice(
+                        app,
+                        &format!("Pending removal of {provider}:{id}. Select Apply to save."),
+                        Tone::Good,
+                    );
+                } else {
+                    change_sub_agent_membership(app, d, provider, id, false);
+                    notice(
+                        app,
+                        &format!("Removed {provider}:{id} (updated immediately)."),
+                        Tone::Good,
+                    );
+                }
             } else {
-                let (p, m) = (provider.clone(), id.clone());
-                pool.push((p.clone(), m.clone(), false));
-                stage_sub_agent_pool(app, pool);
-                settle(app);
+                change_sub_agent_membership(app, d, provider, id, true);
                 notice(
                     app,
                     &format!(
-                        "Staged {p}:{m} (disabled). Enable in ADDED MODELS and select Apply to save."
+                        "Added {provider}:{id} (disabled, available immediately). Enable it in ADDED MODELS and select Apply to save."
                     ),
                     Tone::Good,
                 );
@@ -7306,13 +7391,17 @@ pub fn open(app: &mut App, row: &Row, d: &mut Driver) {
         }
         Kind::SubAgentApply => apply_sub_agent_draft(app, d),
         Kind::SubAgentCancel => {
-            app.preferences.sub_agent_draft = None;
-            settle(app);
-            notice(
-                app,
-                "Discarded pending sub-agent model changes.",
-                Tone::Good,
-            );
+            if app.preferences.sub_agent_draft.is_none() {
+                notice(app, "No pending sub-agent model changes.", Tone::Good);
+            } else {
+                app.preferences.sub_agent_draft = None;
+                settle(app);
+                notice(
+                    app,
+                    "Discarded pending sub-agent model changes.",
+                    Tone::Good,
+                );
+            }
         }
     }
 }
@@ -9124,6 +9213,23 @@ fn notice(app: &mut App, text: &str, tone: Tone) {
     });
 }
 
+/// A status from the footer, carried into this page: Settings renders a full
+/// frame with no footer, so a footer notice there would be invisible and
+/// expire unseen. The settings module puts its own notice on the page before
+/// fanning the same text out to the footer — carrying that again would cost
+/// it its tone.
+pub(super) fn carry(app: &mut App, text: &str) {
+    if app
+        .preferences
+        .notice
+        .as_ref()
+        .is_some_and(|n| n.text == text)
+    {
+        return;
+    }
+    notice(app, text, Tone::Good);
+}
+
 /// Re-read the active provider's model list from the registry into the session's
 /// settings snapshot.
 ///
@@ -10832,6 +10938,11 @@ mod tests {
             }
         }
         for case in super::super::editing::cases() {
+            // On Settings › Models, Alt+R is the refresh-catalog shortcut even
+            // while search has focus; redo is covered on other text fields.
+            if case.keys.contains(&Key::Alt('r')) {
+                continue;
+            }
             let mut app = app();
             app.preferences.navigate(Page::Models);
             app.preferences.tabs = false;
@@ -11948,6 +12059,86 @@ mod tests {
         d.engine.shutdown();
     }
 
+    /// Settings renders a full frame with no footer: a footer status fired
+    /// while it is open is carried into the page's own notice area instead
+    /// of expiring unseen (owner, 2026-12-20).
+    #[test]
+    fn a_footer_status_is_carried_into_the_settings_page() {
+        let mut app = App::for_test();
+        app.panel = Panel::Settings;
+        app.preferences.navigate(Page::Overview);
+        app.note("Updated Rune engine is active; session reconnected.");
+        let (sink, _) = render_interactive(&mut app, 100, 30);
+        let text = sink
+            .lines
+            .iter()
+            .map(|l| ansi::plain(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("Updated Rune engine is active; session reconnected."),
+            "the carried status is visible on the page: {text}"
+        );
+    }
+    #[test]
+    fn alt_c_requires_a_focused_model_row_and_says_so_otherwise() {
+        // A model row must be focused: from the search bar or the provider
+        // rail, Alt+C is refused with an explicit notice and never opens the
+        // first model in the list.
+        let mut app = app();
+        let mut d = super::super::test_driver("alt-c-focus-guard");
+        app.preferences.navigate(Page::Models);
+        app.preferences.location.provider = "alpha".into();
+        settle(&mut app);
+        let model_idx = rows(&app)
+            .iter()
+            .position(|row| matches!(row.kind, Kind::Model { .. }))
+            .unwrap();
+
+        // Search focus: refused, page unchanged, notice names the fix.
+        app.preferences.location.row = model_idx;
+        app.preferences.location.focus = ModelFocus::Search;
+        app.on_key(Key::Alt('c'), &mut d);
+        assert_eq!(
+            app.preferences.location.page,
+            Page::Models,
+            "Alt+C from the search bar must not open the top model"
+        );
+        assert!(app
+            .preferences
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.text.contains("Select a model row")));
+        assert!(
+            app.preferences
+                .notice
+                .as_ref()
+                .is_some_and(|n| n.tone == Tone::Warning),
+            "a selection hint is a yellow warning, never a red Error"
+        );
+
+        // Provider focus: refused too.
+        app.preferences.location.focus = ModelFocus::Providers;
+        app.on_key(Key::Alt('c'), &mut d);
+        assert_eq!(app.preferences.location.page, Page::Models);
+
+        // Focus back on a real model row: it opens.
+        app.preferences.location.focus = ModelFocus::List;
+        app.preferences.location.row = model_idx;
+        let Kind::Model { provider, id } = rows(&app)[model_idx].kind.clone() else {
+            unreachable!()
+        };
+        app.on_key(Key::Alt('c'), &mut d);
+        assert_eq!(
+            app.preferences.location.page,
+            Page::ModelConfig {
+                provider,
+                model: id
+            }
+        );
+
+        d.engine.shutdown();
+    }
     #[test]
     fn saving_model_context_updates_app_context_immediately_and_is_not_blocked_by_pending() {
         let mut app = app();
@@ -13589,29 +13780,45 @@ mod tests {
             !rs.iter().any(|r| matches!(r.kind, Kind::Model { .. })),
             "SubAgentModels must never emit Kind::Model which switches the main AI"
         );
-        assert_eq!(
-            hint(&app),
-            "Space/Enter stage toggle · Del/Backspace stage remove · Esc ← Generation"
+        // Apply and Cancel are on the page itself, between the two sections,
+        // and present even with nothing staged: no new screen ever opens.
+        let labels: Vec<&str> = rs.iter().map(|r| r.label.as_str()).collect();
+        let apply_at = labels
+            .iter()
+            .position(|l| *l == "Apply")
+            .expect("Apply on page");
+        let cancel_at = labels
+            .iter()
+            .position(|l| *l == "Cancel")
+            .expect("Cancel on page");
+        let all_at = labels.iter().position(|l| *l == "ALL MODELS").unwrap();
+        assert!(
+            apply_at < cancel_at && cancel_at < all_at,
+            "layout: added, Apply, Cancel, all"
+        );
+        // The buttons render like the standard editor's: label only, no value
+        // text, no brackets.
+        assert!(
+            rs.iter()
+                .any(|r| r.kind == Kind::SubAgentApply && r.label == "Apply" && r.value.is_empty()),
+            "Apply is a plain standard button"
         );
 
+        let before_model = app.model().to_string();
         let (sink, _) = render_interactive(&mut app, 100, 30);
         let plain: Vec<String> = sink.lines.iter().map(|l| ansi::plain(l)).collect();
-        let all_line = plain.join("\n");
-        assert!(!all_line.contains("horizontal columns"));
-        assert!(!all_line.contains("Enter adds disabled"));
-
-        // First click focuses the 2nd model (`9router:bzl/gpt-5.4`) without adding yet;
-        // second click (while focused) adds it to ADDED MODELS (disabled by default).
-        let before_model = app.model().to_string();
-        let target_idx = rs
-            .iter()
-            .position(|r| r.label == "9router:bzl/gpt-5.4")
-            .unwrap();
         let line_idx = plain
             .iter()
             .position(|l| l.contains("9router:bzl/gpt-5.4"))
             .unwrap();
+        let all_rs = rows(&app);
+        let target_idx = all_rs
+            .iter()
+            .position(|r| r.label == "9router:bzl/gpt-5.4")
+            .unwrap();
         assert_eq!(sink.owner[line_idx], Hit::Settings(Target::Row(target_idx)));
+
+        // First click moves focus only; second click adds disabled immediately.
         click(&mut app, Target::Row(target_idx), 10, &mut d);
         assert_eq!(app.preferences.location.row, target_idx);
         assert_eq!(app.model(), before_model);
@@ -13622,43 +13829,89 @@ mod tests {
         );
         click(&mut app, Target::Row(target_idx), 10, &mut d);
         assert_eq!(app.model(), before_model);
-        // Staged only: saved pool is untouched until Apply is activated.
         assert_eq!(
             app.settings["configuration"]["sub_agent"]["models"],
-            json!([])
+            json!([{"provider": "9router", "id": "bzl/gpt-5.4", "enabled": false}]),
+            "a disabled add is realtime"
         );
 
-        // Now ADDED MODELS contains `1. [ ] 9router:bzl/gpt-5.4` inline plus Apply/Cancel.
+        // Enter on the added row stages the toggle on the page: the row shows
+        // the staged value, nothing is written yet, Apply is what writes.
         let toggle_idx = rows(&app)
             .iter()
             .position(|r| matches!(r.kind, Kind::SubAgentToggle { .. }))
             .unwrap();
-        // Because Apply/Cancel shifted ALL MODELS onto the old row index,
-        // settle() lands focus on the newly staged row (toggle_idx).
-        assert_eq!(app.preferences.location.row, toggle_idx);
-        click(&mut app, Target::Row(toggle_idx), 10, &mut d);
+        app.preferences.location.row = toggle_idx;
+        app.preferences.location.focus = ModelFocus::List;
+        key(&mut app, &Key::Enter, &mut d);
         assert_eq!(
             app.settings["configuration"]["sub_agent"]["models"],
-            json!([])
+            json!([{"provider": "9router", "id": "bzl/gpt-5.4", "enabled": false}]),
+            "toggling must not save before Apply"
         );
-        assert!(rows(&app)
-            .get(toggle_idx)
-            .is_some_and(|r| r.value == "enabled"));
+        assert!(
+            rows(&app)
+                .get(toggle_idx)
+                .is_some_and(|r| r.value == "enabled"),
+            "the staged state shows on the row itself"
+        );
+        assert!(app
+            .preferences
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.text.contains("Pending 9router:bzl/gpt-5.4 as enabled")));
+        assert!(
+            app.preferences.sub_agent_draft.is_some(),
+            "staged on the page"
+        );
+
+        // Apply (always on the page) commits the staged pool in one write.
         let apply_idx = rows(&app)
             .iter()
             .position(|r| r.kind == Kind::SubAgentApply)
-            .expect("Apply row should appear while draft is dirty");
-        assert!(rows(&app).iter().any(|r| r.kind == Kind::SubAgentCancel));
-        click(&mut app, Target::Row(apply_idx), 10, &mut d);
-        click(&mut app, Target::Row(apply_idx), 10, &mut d);
+            .unwrap();
+        app.preferences.location.row = apply_idx;
+        key(&mut app, &Key::Enter, &mut d);
         assert_eq!(
             app.settings["configuration"]["sub_agent"]["models"],
             json!([{"provider": "9router", "id": "bzl/gpt-5.4", "enabled": true}])
         );
-        assert!(rows(&app).iter().all(|r| r.kind != Kind::SubAgentApply));
+        assert!(app.preferences.sub_agent_draft.is_none());
 
-        // Active sub-agent guard: while a worker is running on `9router:bzl/gpt-5.4`,
-        // neither disabling in ADDED MODELS nor Enter-to-remove in ALL MODELS is allowed.
+        // Cancel with nothing staged says so instead of claiming a discard.
+        let cancel_idx = rows(&app)
+            .iter()
+            .position(|r| r.kind == Kind::SubAgentCancel)
+            .unwrap();
+        app.preferences.location.row = cancel_idx;
+        key(&mut app, &Key::Enter, &mut d);
+        assert!(app
+            .preferences
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.text.contains("No pending sub-agent model changes")));
+
+        // Stage a disable, then Cancel discards it.
+        let toggle_idx = rows(&app)
+            .iter()
+            .position(|r| matches!(r.kind, Kind::SubAgentToggle { .. }))
+            .unwrap();
+        app.preferences.location.row = toggle_idx;
+        app.preferences.location.focus = ModelFocus::List;
+        key(&mut app, &Key::Enter, &mut d);
+        assert!(app.preferences.sub_agent_draft.is_some());
+        app.preferences.location.row = cancel_idx;
+        key(&mut app, &Key::Enter, &mut d);
+        assert!(app.preferences.sub_agent_draft.is_none());
+        assert_eq!(
+            app.settings["configuration"]["sub_agent"]["models"],
+            json!([{"provider": "9router", "id": "bzl/gpt-5.4", "enabled": true}]),
+            "Cancel discards the staged change"
+        );
+
+        // Active sub-agent guard: while a worker runs on bzl/gpt-5.4, neither
+        // disabling nor removing is allowed — and it is a warning, not a red
+        // error: the state blocks the action, nothing failed.
         app.sub_agents.push(runeengine::proto::SubAgentSummary {
             id: "sa_1".into(),
             name: "auditor".into(),
@@ -13682,11 +13935,29 @@ mod tests {
             pending_permission: None,
             log_path: String::new(),
         });
-        click(&mut app, Target::Row(toggle_idx), 10, &mut d);
+        let toggle_idx = rows(&app)
+            .iter()
+            .position(|r| matches!(r.kind, Kind::SubAgentToggle { .. }))
+            .unwrap();
+        app.preferences.location.row = toggle_idx;
+        app.preferences.location.focus = ModelFocus::List;
+        key(&mut app, &Key::Enter, &mut d);
         assert_eq!(
             app.settings["configuration"]["sub_agent"]["models"],
             json!([{"provider": "9router", "id": "bzl/gpt-5.4", "enabled": true}]),
-            "active sub-agent model must not be disabled"
+            "an active sub-agent's model must not be disabled"
+        );
+        assert!(app
+            .preferences
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.text.contains("Cannot disable")));
+        assert!(
+            app.preferences
+                .notice
+                .as_ref()
+                .is_some_and(|n| n.tone == Tone::Warning),
+            "a blocked-by-state notice is a warning, not a red error"
         );
         let all_target_idx = rows(&app)
             .iter()
@@ -13698,34 +13969,76 @@ mod tests {
         assert_eq!(
             app.settings["configuration"]["sub_agent"]["models"],
             json!([{"provider": "9router", "id": "bzl/gpt-5.4", "enabled": true}]),
-            "active sub-agent model must not be removed"
+            "an active sub-agent's model must not be removed"
         );
 
-        // Once worker finishes, pressing Enter stages removal; Cancel restores saved state.
+        // Stage the disable while idle; then a worker starts: Apply refuses
+        // the write but keeps the staged change for later.
         app.sub_agents[0].status = "done".into();
-        key(&mut app, &Key::Enter, &mut d);
-        assert_eq!(
-            app.settings["configuration"]["sub_agent"]["models"],
-            json!([{"provider": "9router", "id": "bzl/gpt-5.4", "enabled": true}])
-        );
-        let cancel_idx = rows(&app)
+        let toggle_idx = rows(&app)
             .iter()
-            .position(|r| r.kind == Kind::SubAgentCancel)
-            .expect("Cancel row should appear while removal is staged");
-        app.preferences.location.row = cancel_idx;
+            .position(|r| matches!(r.kind, Kind::SubAgentToggle { .. }))
+            .unwrap();
+        app.preferences.location.row = toggle_idx;
+        app.preferences.location.focus = ModelFocus::List;
+        key(&mut app, &Key::Enter, &mut d);
+        assert!(
+            app.preferences.sub_agent_draft.is_some(),
+            "staged while no worker runs"
+        );
+        app.sub_agents[0].status = "running".into();
+        let apply_idx = rows(&app)
+            .iter()
+            .position(|r| r.kind == Kind::SubAgentApply)
+            .unwrap();
+        app.preferences.location.row = apply_idx;
         key(&mut app, &Key::Enter, &mut d);
         assert_eq!(
             app.settings["configuration"]["sub_agent"]["models"],
-            json!([{"provider": "9router", "id": "bzl/gpt-5.4", "enabled": true}])
+            json!([{"provider": "9router", "id": "bzl/gpt-5.4", "enabled": true}]),
+            "Apply must not disable a model an active worker uses"
         );
-        assert!(rows(&app).iter().all(|r| r.kind != Kind::SubAgentApply));
+        assert!(
+            app.preferences.sub_agent_draft.is_some(),
+            "the refused stage survives for later"
+        );
+        // The worker finishes; Apply now commits the staged disable.
+        app.sub_agents[0].status = "done".into();
+        app.preferences.location.row = apply_idx;
+        key(&mut app, &Key::Enter, &mut d);
+        assert_eq!(
+            app.settings["configuration"]["sub_agent"]["models"],
+            json!([{"provider": "9router", "id": "bzl/gpt-5.4", "enabled": false}])
+        );
+        app.preferences.pending = None;
 
-        // Staging removal again and pressing Apply removes it from the saved pool.
-        let all_target_idx = rows(&app)
+        // Del on a disabled entry removes immediately; on an enabled one it
+        // stages a removal for Apply.
+        let all_idx = rows(&app)
             .iter()
             .position(|r| matches!(r.kind, Kind::SubAgentAdd { ref id, .. } if id == "bzl/gpt-5.4"))
             .unwrap();
-        app.preferences.location.row = all_target_idx;
+        app.preferences.location.row = all_idx;
+        app.preferences.location.focus = ModelFocus::List;
+        key(&mut app, &Key::Delete, &mut d);
+        assert_eq!(
+            app.settings["configuration"]["sub_agent"]["models"],
+            json!([]),
+            "removing a disabled entry is immediate"
+        );
+        // Add again, enable it, then Del stages the removal.
+        let all_idx = rows(&app)
+            .iter()
+            .position(|r| matches!(r.kind, Kind::SubAgentAdd { ref id, .. } if id == "bzl/gpt-5.4"))
+            .unwrap();
+        app.preferences.location.row = all_idx;
+        key(&mut app, &Key::Enter, &mut d);
+        app.preferences.pending = None;
+        let toggle_idx = rows(&app)
+            .iter()
+            .position(|r| matches!(r.kind, Kind::SubAgentToggle { .. }))
+            .unwrap();
+        app.preferences.location.row = toggle_idx;
         key(&mut app, &Key::Enter, &mut d);
         let apply_idx = rows(&app)
             .iter()
@@ -13735,21 +14048,27 @@ mod tests {
         key(&mut app, &Key::Enter, &mut d);
         assert_eq!(
             app.settings["configuration"]["sub_agent"]["models"],
-            json!([]),
-            "Apply after staging removal must remove an inactive model"
+            json!([{"provider": "9router", "id": "bzl/gpt-5.4", "enabled": true}])
         );
-
-        // Leaving the page discards unsaved draft changes and keeps the saved pool.
-        app.preferences.navigate(Page::SubAgentModels);
-        let add_idx = rows(&app)
+        app.preferences.pending = None;
+        let toggle_idx = rows(&app)
             .iter()
-            .position(|r| matches!(r.kind, Kind::SubAgentAdd { .. }))
+            .position(|r| matches!(r.kind, Kind::SubAgentToggle { .. }))
             .unwrap();
-        app.preferences.location.row = add_idx;
-        key(&mut app, &Key::Enter, &mut d);
+        app.preferences.location.row = toggle_idx;
+        key(&mut app, &Key::Delete, &mut d);
+        assert_eq!(
+            app.settings["configuration"]["sub_agent"]["models"],
+            json!([{"provider": "9router", "id": "bzl/gpt-5.4", "enabled": true}]),
+            "Del stages an enabled removal"
+        );
         assert!(app.preferences.sub_agent_draft.is_some());
-        assert!(app.preferences.back());
-        assert!(app.preferences.sub_agent_draft.is_none());
+        let apply_idx = rows(&app)
+            .iter()
+            .position(|r| r.kind == Kind::SubAgentApply)
+            .unwrap();
+        app.preferences.location.row = apply_idx;
+        key(&mut app, &Key::Enter, &mut d);
         assert_eq!(
             app.settings["configuration"]["sub_agent"]["models"],
             json!([])
@@ -13811,6 +14130,87 @@ mod tests {
             .unwrap();
         assert!(fallback_row.help.contains("no valid last-used model"));
 
+        d.engine.shutdown();
+    }
+
+    #[test]
+    fn model_shortcuts_work_in_search_and_all_provider_views_but_not_in_editor() {
+        let mut app = app();
+        let mut d = super::super::test_driver("model-shortcut-flex");
+        app.preferences.navigate(Page::Models);
+        app.preferences.location.provider = "all".into();
+        app.preferences.location.focus = ModelFocus::Search;
+        app.preferences.location.query = "z-model".into();
+        app.preferences.location.cursor = 7;
+
+        // Alt+I works even from search focus and `All models`, targeting the
+        // active session provider instead of demanding a chevron selection.
+        assert!(key(&mut app, &Key::Alt('i'), &mut d));
+        assert!(matches!(
+            app.preferences.editor.as_ref().unwrap().field,
+            Field::Model
+        ));
+        assert_eq!(app.preferences.location.query, "z-model");
+        let editor_id = app.preferences.editor.as_ref().unwrap().id;
+
+        // While the modal editor is open, Alt+I/Alt+R do not trigger Models actions.
+        assert!(key(&mut app, &Key::Alt('i'), &mut d));
+        assert_eq!(app.preferences.editor.as_ref().unwrap().id, editor_id);
+        assert!(key(&mut app, &Key::Alt('r'), &mut d));
+        assert!(app.preferences.catalogue_pending.is_none());
+        app.preferences.editor = None;
+
+        // Alt+R from search with `All models` refreshes the active provider.
+        assert!(key(&mut app, &Key::Alt('r'), &mut d));
+        let (_, who) = app.preferences.catalogue_pending.clone().unwrap();
+        assert_eq!(who, "alpha");
+        assert_eq!(app.preferences.location.query, "z-model");
+        d.engine.shutdown();
+    }
+
+    #[test]
+    fn connection_add_allows_case_distinct_names_and_rejects_exact_duplicate() {
+        let mut app = app();
+        let mut d = super::super::test_driver("provider-case-ui");
+        app.preferences.navigate(Page::Setup("compatible".into()));
+        app.preferences.setup = Some(ProviderDraft {
+            preset: "compatible".into(),
+            name: "ALPHA".into(),
+            url: "https://example.com/v1".into(),
+            key_name: "Primary".into(),
+            key: "sk-test".into(),
+            model: String::new(),
+            service: false,
+            format: "openai".into(),
+        });
+        connect_model(&mut app, &mut d);
+        assert!(
+            app.preferences
+                .notice
+                .as_ref()
+                .is_none_or(|n| !n.text.contains("already exists")),
+            "ALPHA must be distinct from alpha"
+        );
+        // Drain the driver's pending add result.
+        while let Ok(event) = d.events.try_recv() {
+            app.on_event(event);
+        }
+        app.preferences.setup = Some(ProviderDraft {
+            preset: "compatible".into(),
+            name: "alpha".into(),
+            url: "https://example.com/v1".into(),
+            key_name: "Primary".into(),
+            key: "sk-test".into(),
+            model: String::new(),
+            service: false,
+            format: "openai".into(),
+        });
+        connect_model(&mut app, &mut d);
+        assert!(app
+            .preferences
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.text.contains("already exists")));
         d.engine.shutdown();
     }
 

@@ -5,7 +5,7 @@ Use Settings → Connections for endpoint and API-key access. Add connection ask
 ## Main account choices
 | Property | Purpose and risk |
 | --- | --- |
-| `name` | Local account name. Keep it distinct so the intended provider is selected. |
+| `name` | Local account name, case-sensitive like Linux paths: `abc`, `Abc` and `ABC` are distinct connections. Model references `<provider>:<modelId>` must use the exact same capitalization; a mismatch is not configured. |
 | `api` | Provider type/preset. Choose the correct type rather than renaming an account to pretend it is another service. |
 | `base_url` | API address. Changing it can send prompts and credentials to another destination; verify ownership before changing. |
 | `timeout` | Optional request timeout in whole seconds 5–3600. Edit under Runtime; empty/default removes the override. |

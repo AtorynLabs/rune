@@ -27,17 +27,7 @@ impl std::fmt::Debug for Request {
     }
 }
 
-pub const SKILLS_OPS: &[&str] = &[
-    "list",
-    "show",
-    "enable",
-    "disable",
-    "install",
-    "update",
-    "activate",
-    "deactivate",
-    "reload",
-];
+pub const SKILLS_OPS: &[&str] = &["list", "show", "install", "update", "reload"];
 
 pub const MCP_OPS: &[&str] = &[
     "list",
@@ -172,19 +162,6 @@ pub fn execute(
                     json!({"skill":skill.entry(),"content":String::from_utf8(read_bounded(&skill.root.join("SKILL.md"),cap.settings.max_skill_bytes as u64)?).map_err(|_|Error::invalid("Skill must be UTF-8"))?}),
                 );
             }
-            "activate" => {
-                let skill = cap.select_skill(id)?;
-                let content = cap
-                    .read_skill(&skill.root.join("SKILL.md").to_string_lossy(), true)?
-                    .ok_or_else(|| Error::NotFound("skill".into()))?;
-                let content = String::from_utf8(content)
-                    .map_err(|_| Error::invalid("Skill must be UTF-8"))?;
-                return Ok(json!({"skill":skill.id,"content":content}));
-            }
-            "deactivate" => {
-                cap.deactivate(id)?;
-                return Ok(json!({"deactivated":id}));
-            }
             _ => {}
         }
     } else if group == "mcp" {
@@ -284,27 +261,7 @@ pub fn execute(
         cap.refresh()?;
         return Ok(result);
     }
-    if group == "skills" {
-        let skill = cap.select_skill(id)?;
-        let project = settings.projects.entry(key).or_insert_with(|| Project {
-            root: cap.project.clone(),
-            ..Project::default()
-        });
-        match op {
-            "disable" => {
-                if !project.disabled_skills.contains(&skill.id) {
-                    project.disabled_skills.push(skill.id.clone());
-                }
-            }
-            "enable" => project.disabled_skills.retain(|s| s != &skill.id),
-            _ => {
-                return Err(Error::invalid(format!(
-                    "Unknown skills operation `{op}`. Valid: {}",
-                    SKILLS_OPS.join(", ")
-                )))
-            }
-        }
-    } else {
+    if group == "mcp" {
         if op == "import" {
             let imported = import_servers(id, settings.max_message_bytes)?;
             if scope == "project" {
@@ -408,9 +365,10 @@ pub fn execute(
         // reload, and the skill catalog has nothing to do with it.
         return Ok(json!({"updated":id,"scope":scope}));
     }
-    // Whether a skill is offered is the person's choice for this project,
-    // kept in their own configuration whatever scope holds its package.
-    Ok(json!({"updated":id,"scope":"private-project","reload_required":true}))
+    Err(Error::invalid(format!(
+        "Unknown skills operation `{op}`. Valid: {}",
+        SKILLS_OPS.join(", ")
+    )))
 }
 
 /// The `capabilities` table to write: the owner's, as written, with only what

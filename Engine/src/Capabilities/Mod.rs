@@ -99,7 +99,7 @@ impl Capabilities {
         loaded.retain(|id, revision| {
             skills
                 .iter()
-                .any(|s| s.id == *id && !s.disabled && s.revision == *revision)
+                .any(|s| s.id == *id && s.revision == *revision)
         });
         let catalog_bytes = settings
             .catalog_bytes
@@ -138,7 +138,7 @@ impl Capabilities {
         inner.loaded.retain(|id, revision| {
             skills
                 .iter()
-                .any(|s| s.id == *id && !s.disabled && s.revision == *revision)
+                .any(|s| s.id == *id && s.revision == *revision)
         });
         inner.skills = skills;
         inner.catalog_bytes = settings
@@ -457,8 +457,19 @@ impl Capabilities {
         panic::lock(&self.inner)
             .skills
             .iter()
-            .filter(|s| !s.disabled && (exact || !s.shadowed))
+            .filter(|s| exact || !s.shadowed)
             .map(skills::Skill::entry)
+            .collect()
+    }
+
+    /// The skill names an `@mention` can resolve to: every non-shadowed skill,
+    /// the same set `mentioned_skill` matches against.
+    pub fn mentionable_skill_names(&self) -> Vec<String> {
+        panic::lock(&self.inner)
+            .skills
+            .iter()
+            .filter(|s| !s.shadowed)
+            .map(|s| s.name.clone())
             .collect()
     }
 
@@ -466,11 +477,7 @@ impl Capabilities {
     pub fn catalogue(&self) -> Catalogue {
         let inner = panic::lock(&self.inner);
         let budget = inner.catalog_bytes;
-        let offered: Vec<&skills::Skill> = inner
-            .skills
-            .iter()
-            .filter(|s| !s.disabled && !s.shadowed)
-            .collect();
+        let offered: Vec<&skills::Skill> = inner.skills.iter().filter(|s| !s.shadowed).collect();
         let mut entries = Vec::new();
         let mut used = 0;
         for skill in &offered {
@@ -510,7 +517,6 @@ impl Capabilities {
         panic::lock(&self.inner)
             .skills
             .iter()
-            .filter(|s| !s.disabled)
             .find(|s| path.starts_with(&s.root))
             .map(|s| s.root.clone())
     }
@@ -553,7 +559,6 @@ impl Capabilities {
         let mut roots: Vec<_> = panic::lock(&self.inner)
             .skills
             .iter()
-            .filter(|s| !s.disabled)
             .map(|s| s.root.clone())
             .collect();
         let media = self.state_path.with_extension("").join("Media");
@@ -660,23 +665,27 @@ impl Capabilities {
         let inner = panic::lock(&self.inner);
         let exact = inner.skills.iter().find(|s| s.id == id);
         exact
-            .or_else(|| {
-                inner
-                    .skills
-                    .iter()
-                    .find(|s| s.name == id && !s.shadowed && !s.disabled)
-            })
+            .or_else(|| inner.skills.iter().find(|s| s.name == id && !s.shadowed))
             .cloned()
             .ok_or_else(|| Error::NotFound("skill".into()))
     }
 
-    pub fn deactivate(&self, id: &str) -> Result<()> {
-        let mut inner = panic::lock(&self.inner);
-        if id == "all" {
-            inner.loaded.clear();
-        } else {
-            inner.loaded.remove(id);
-        }
-        self.save_loaded(&inner.loaded)
+    /// Resolve an `@name` skill mention to its ID and full instructions, and
+    /// record that the model was given this revision.
+    pub fn mentioned_skill(&self, name: &str) -> Result<Option<(String, String)>> {
+        let skill = {
+            let inner = panic::lock(&self.inner);
+            inner
+                .skills
+                .iter()
+                .find(|s| s.name == name && !s.shadowed)
+                .cloned()
+        };
+        let Some(skill) = skill else {
+            return Ok(None);
+        };
+        let content = skill.instructions(&self.settings)?;
+        self.record_loaded(&skill)?;
+        Ok(Some((skill.id, content)))
     }
 }

@@ -11,7 +11,7 @@ Each sub-agent inherits generation parameters (`thinking`, `temperature`, `top_p
 
 ## Change or reset
 
-Open `Settings -> Generation`, select `sub_agent.models` to search across all providers, add models (added as disabled), and toggle active entries before pressing Apply. Use `rune -config reset sub_agent.models` or `rune -config reset sub_agent.max_concurrent` to restore factory defaults.
+Open `Settings -> Generation` and select `sub_agent.models` to search across all providers. Adding a model or removing a disabled model updates the saved pool immediately across terminal processes (the entry starts disabled, so the enabled list sent to the AI does not change). Enabling or disabling a model, and removing an enabled one, stages the change on the page itself: `Apply` and `Cancel` sit right below the added list — no new screen opens. Apply writes the whole pool in one update after re-checking active workers; Cancel discards the staged changes (the pool has no default, so there is no Use default). A model used by a running sub-agent cannot be disabled or removed. Use `rune -config reset sub_agent.models` or `rune -config reset sub_agent.max_concurrent` to restore factory defaults.
 
 ## Default and input reference
 

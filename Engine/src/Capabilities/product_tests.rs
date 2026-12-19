@@ -389,7 +389,7 @@ fn product_help_is_discoverable_with_stable_identity_and_user_controls() {
     let f = Fixture::new();
     let project = f.0.join("project");
     std::fs::create_dir(&project).unwrap();
-    let mut settings = config::Settings {
+    let settings = config::Settings {
         portable_user_skills: Some(false),
         ..Default::default()
     };
@@ -397,21 +397,11 @@ fn product_help_is_discoverable_with_stable_identity_and_user_controls() {
     let builtin = entries.iter().find(|e| e.id == ID).unwrap();
     assert_eq!(builtin.source, "rune-product");
     assert_eq!(builtin.scope, "product");
-    assert!(!builtin.disabled && !builtin.shadowed);
+    assert!(!builtin.shadowed);
     assert!(builtin
         .instructions(&settings)
         .unwrap()
         .contains("Rune user settings guide"));
-    let mut project_settings = config::Project {
-        root: project.clone(),
-        ..Default::default()
-    };
-    project_settings.disabled_skills.push(ID.into());
-    settings
-        .projects
-        .insert(config::project_key(&project), project_settings);
-    let (entries, _) = skills::discover(&settings, &f.home(), &project).unwrap();
-    assert!(entries.iter().find(|e| e.id == ID).unwrap().disabled);
 }
 
 fn custom_copy(root: &Path, text: &str) {
@@ -428,7 +418,7 @@ fn custom_copy(root: &Path, text: &str) {
 fn no_other_package_takes_the_official_help_name() {
     let f = Fixture::new();
     let project = f.0.join("project");
-    let mut settings = config::Settings {
+    let settings = config::Settings {
         portable_user_skills: Some(false),
         ..Default::default()
     };
@@ -438,28 +428,13 @@ fn no_other_package_takes_the_official_help_name() {
     custom_copy(&f.home().join("skills"), "Personal instructions");
     let (entries, _) = skills::discover(&settings, &f.home(), &project).unwrap();
     let builtin = entries.iter().find(|e| e.id == ID).unwrap();
-    assert!(!builtin.shadowed && !builtin.disabled);
+    assert!(!builtin.shadowed);
     let copies: Vec<_> = entries
         .iter()
         .filter(|e| e.name == NAME && e.id != ID)
         .collect();
     assert_eq!(copies.len(), 2);
     assert!(copies.iter().all(|e| e.shadowed));
-
-    // Official help switched off does not hand its name to a copy.
-    let mut choices = config::Project {
-        root: project.clone(),
-        ..Default::default()
-    };
-    choices.disabled_skills.push(ID.into());
-    settings
-        .projects
-        .insert(config::project_key(&project), choices);
-    let (entries, _) = skills::discover(&settings, &f.home(), &project).unwrap();
-    assert!(entries
-        .iter()
-        .filter(|e| e.name == NAME)
-        .all(|e| e.disabled || e.shadowed));
 
     // Nor can one be installed, or replace a copy already there (the Studio
     // source), in any scope.

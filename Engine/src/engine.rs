@@ -283,26 +283,10 @@ impl Engine {
                     let result=crate::capabilities::manage::execute(&state.capabilities,&state.registry,&request,&state.cancel,&|_,roots|state.mcp_roots_held(roots));
                     *panic::lock(&state.capabilities.input.operation)=None;
                     let result=result?;
-                    // Both are Rune's report of what the user chose, carrying text
-                    // from outside (a skill package, an MCP server): context rows,
-                    // never the user's own words, so no classifier reads them as
-                    // the user's authorization.
+                    // MCP prompt content comes from outside; it is Rune's report
+                    // of what the user ran, never the user's own words, so no
+                    // classifier reads it as the user's authorization.
                     use crate::store::sessions::{ContextKind, ContextMeta, NewMessage};
-                    if request.group=="skills" && request.operation=="activate" {
-                        let content=result["content"].as_str().ok_or_else(||Error::invalid("Skill content is missing"))?;
-                        let skill=result["skill"].as_str().unwrap_or_default();
-                        let text=crate::frame::block("skill_activation",&[("id",skill),("note","the user activated this skill through Rune")],content);
-                        let db=panic::lock(&database);
-                        let turn=db.max_turn(state.id)?;
-                        db.append_message(state.id,NewMessage::context(turn,&text,ContextMeta::named(ContextKind::Skill,skill)))?;
-                        let _=events.send(crate::proto::Event::Context{
-                            session:state.id,
-                            turn,
-                            kind:"skill".into(),
-                            note:skill.into(),
-                            at:crate::store::now_ms(),
-                        });
-                    }
                     if request.group=="mcp" && request.operation=="prompt" {
                         let source=request.arguments.first().cloned().unwrap_or_default();
                         let text=crate::frame::block("mcp_prompt",&[("server",&source),("note","the user ran this MCP server prompt; its content comes from the server")],&serde_json::to_string(&result["messages"])?);
@@ -525,7 +509,22 @@ impl Engine {
                     &draft.composer.settings,
                     false,
                 );
-                Ok(Some(json!({"draft": draft, "settings": settings})))
+                // The mentionable skill names the UI highlights before the
+                // session opens: discovered for this project, as the model
+                // would resolve them.
+                let skills = crate::capabilities::Capabilities::open(
+                    &self.rt.limits.config.snapshot(),
+                    std::path::Path::new(&project),
+                    0,
+                    self.home.join("run").join("draft-skills.json"),
+                    self.rt.mcp.clone(),
+                    None,
+                )
+                .map(|cap| json!(cap.mentionable_skill_names()))
+                .unwrap_or_else(|_| json!([]));
+                Ok(Some(
+                    json!({"draft": draft, "settings": settings, "skills": skills}),
+                ))
             }
             Command::DraftCheck { draft, .. } => {
                 let root = panic::lock(&self.rt.db).jsonl.root().to_path_buf();
@@ -760,6 +759,19 @@ impl Engine {
                     {
                         return Ok(None);
                     }
+                }
+                // Injected after the started gate: a crash here loses the skill
+                // context for this one turn but never duplicates it on retry.
+                if !promotion.message.manual_shell {
+                    turn::inject_skill_mentions(
+                        &self.rt,
+                        &state,
+                        &promotion.message.content,
+                        promotion.message.turn,
+                    )?;
+                }
+                {
+                    let db = panic::lock(&self.rt.db);
                     turn::announce_committed(&self.rt, &db, &state, &promotion.message);
                 }
                 let rt = self.rt.clone();
@@ -1911,10 +1923,7 @@ impl Engine {
                 let mut active_models = Vec::new();
                 for sess in self.sessions.values() {
                     for m in sess.state.sub_agents.active_models() {
-                        if !active_models
-                            .iter()
-                            .any(|x: &String| x.eq_ignore_ascii_case(&m))
-                        {
+                        if !active_models.contains(&m) {
                             active_models.push(m);
                         }
                     }
@@ -1936,7 +1945,7 @@ impl Engine {
                         })
                         .unwrap_or_default();
                     for active in &active_models {
-                        if !enabled_after.iter().any(|m| m.eq_ignore_ascii_case(active)) {
+                        if !enabled_after.iter().any(|m| m == active) {
                             return Err(Error::invalid(format!(
                                 "Cannot disable or remove `{active}` while an active sub-agent is using it."
                             )));
@@ -3804,6 +3813,43 @@ mod tests {
     }
 
     #[test]
+    fn draft_and_session_views_carry_the_mentionable_skill_names() {
+        let mut t = TestEngine::new("skill-names-view", Vec::new());
+        let project = t.project("skill-names");
+
+        // A draft answers with the names an @mention can resolve to before any
+        // session exists: the composer needs them to paint mentions truthfully.
+        let (draft, _) = t.send(|id| Command::DraftOpen {
+            id,
+            project: project.clone(),
+            token: None,
+        });
+        let draft_skills = draft["skills"]
+            .as_array()
+            .expect("DraftOpen carries a skills array");
+        assert!(
+            draft_skills.iter().all(|v| v.is_string()),
+            "skill names are plain strings: {draft_skills:?}"
+        );
+
+        // A session's view carries the same catalogue the engine resolves
+        // against, so both screens agree on what is blue.
+        let (opened, _) = t.send(|id| Command::SessionOpen {
+            id,
+            project: project.clone(),
+            fresh: true,
+        });
+        let session = opened["session"].as_i64().expect("session id");
+        let (view, _) = t.send(|id| Command::SessionView { id, session });
+        let view_skills = view["skills"]
+            .as_array()
+            .expect("SessionView carries a skills array");
+        assert_eq!(
+            view_skills, draft_skills,
+            "draft and session answer with the same catalogue"
+        );
+    }
+    #[test]
     fn settings_for_fresh_inherits_global_last_settings_across_sessions_drafts_and_projects() {
         let p = openai_provider(
             "p1",
@@ -4088,8 +4134,85 @@ mod tests {
     }
 
     #[test]
-    fn skill_activation_emits_context_event_so_windows_show_the_notice_live() {
-        let mut t = TestEngine::new("skill-activation-event", Vec::new());
+    fn provider_selection_and_model_specs_match_exact_case() {
+        let p = openai_provider("Abc", vec![model_with_efforts("m1")]);
+        let mut t = TestEngine::new("provider-case-exact", vec![p]);
+        let project = t.project("app");
+        let opened = t.engine.open(&project).unwrap();
+        let session = opened.state.id;
+
+        t.engine.handle(Command::SettingsSelect {
+            id: 700,
+            session,
+            provider: "abc".into(),
+            model: "m1".into(),
+            custom: false,
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let error = loop {
+            let remaining = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .expect("timed out waiting for settings ack");
+            match t.events.recv_timeout(remaining).unwrap() {
+                Event::Ack {
+                    id: 700,
+                    ok: false,
+                    error,
+                    ..
+                } => break error.unwrap_or_default(),
+                Event::Ack {
+                    id: 700, ok: true, ..
+                } => panic!("wrong-case provider was accepted"),
+                _ => {}
+            }
+        };
+        assert!(error.contains("not configured"), "{error}");
+
+        // Exact case works, and a model spec with wrong-case provider fails.
+        t.send(|id| Command::SettingsSelect {
+            id,
+            session,
+            provider: "Abc".into(),
+            model: "m1".into(),
+            custom: false,
+        });
+        let wrong_spec = t.engine.handle(Command::SettingsSet {
+            id: 701,
+            session,
+            key: "model".into(),
+            value: "abc:m1".into(),
+        });
+        // SettingsSet is acknowledged asynchronously; wait for its refusal.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut refused = false;
+        while std::time::Instant::now() < deadline {
+            let Ok(ev) = t.events.recv_timeout(std::time::Duration::from_millis(200)) else {
+                continue;
+            };
+            if let Event::Ack {
+                id: 701, ok, error, ..
+            } = ev
+            {
+                assert!(!ok);
+                assert!(
+                    error.unwrap_or_default().contains("not configured"),
+                    "wrong-case provider spec must fail"
+                );
+                refused = true;
+                break;
+            }
+        }
+        assert!(
+            refused,
+            "model spec with wrong-case provider must be refused"
+        );
+        let _ = wrong_spec;
+    }
+
+    #[test]
+    fn skill_mention_injects_full_prompt_at_send_without_a_notice_box() {
+        use crate::store::sessions::{ContextKind, Role};
+        let mut t = TestEngine::new("skill-mention-send", Vec::new());
         let project = t.project("app");
         let skill_dir = std::path::Path::new(&project).join(".rune/skills/demo");
         std::fs::create_dir_all(&skill_dir).unwrap();
@@ -4098,28 +4221,74 @@ mod tests {
             "---\nname: demo\ndescription: Demo skill\n---\nFollow the demo steps.\n",
         )
         .unwrap();
-        let (session, skill_id) = {
-            let opened = t.engine.open(&project).unwrap();
-            let id = opened.state.capabilities.select_skill("demo").unwrap().id;
-            (opened.state.id, id)
-        };
-        let (ack, seen) = t.send(|id| Command::CapabilityManage {
-            id,
-            session,
-            request: crate::capabilities::manage::Request {
-                group: "skills".into(),
-                operation: "activate".into(),
-                arguments: vec![skill_id.clone()],
-            },
-        });
-        assert_eq!(ack["skill"], json!(skill_id));
+        let opened = t.engine.open(&project).unwrap();
+        let session = opened.state.id;
+        let skill_id = opened.state.capabilities.select_skill("demo").unwrap().id;
+        crate::session::turn::persist_prompt(
+            &t.engine.rt,
+            &opened.state,
+            "please use @demo now",
+            &[],
+            false,
+            None,
+        )
+        .unwrap();
+        let rows = panic::lock(&t.engine.rt.db)
+            .history_shared(session)
+            .unwrap();
+        let skill_idx = rows
+            .iter()
+            .position(|row| {
+                row.context
+                    .as_ref()
+                    .is_some_and(|meta| meta.kind == ContextKind::Skill)
+            })
+            .expect("the @demo mention must inject a skill context row");
+        let skill_row = &rows[skill_idx];
+        assert_eq!(
+            skill_row.context.as_ref().unwrap().name.as_deref(),
+            Some(skill_id.as_str())
+        );
+        assert!(skill_row.content.contains("Follow the demo steps."));
+        let user_idx = rows
+            .iter()
+            .position(|row| row.role == Role::User && row.content == "please use @demo now")
+            .unwrap();
         assert!(
-            seen.iter().any(|ev| matches!(
-                ev,
-                Event::Context { session: s, kind, note, .. }
-                    if *s == session && kind == "skill" && note == &skill_id
-            )),
-            "activating a skill must broadcast Event::Context live: {seen:?}"
+            skill_idx < user_idx,
+            "skill context must be stored before the user message"
+        );
+
+        // Removing the mention (or leaving an incomplete token) injects nothing.
+        crate::session::turn::persist_prompt(
+            &t.engine.rt,
+            &opened.state,
+            "please use @dem now",
+            &[],
+            false,
+            None,
+        )
+        .unwrap();
+        let rows = panic::lock(&t.engine.rt.db)
+            .history_shared(session)
+            .unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row
+                    .context
+                    .as_ref()
+                    .is_some_and(|meta| meta.kind == ContextKind::Skill))
+                .count(),
+            1,
+            "only the complete @demo mention injects"
+        );
+        assert!(
+            t.events.try_recv().is_err()
+                || !std::iter::from_fn(|| t.events.try_recv().ok()).any(|ev| matches!(
+                    ev,
+                    Event::Context { kind, .. } if kind == "skill"
+                )),
+            "skill injection must not emit the removed notice-box event"
         );
     }
 }

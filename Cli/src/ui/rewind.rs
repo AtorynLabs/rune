@@ -201,7 +201,7 @@ pub fn document(app: &App, width: usize) -> Document {
             }
             if !sel.terminal_calls_after.is_empty() {
                 impact.push(format!(
-                    "  {WARN}• Warning: {} terminal_use call(s) ran after Turn {} and will NOT be rolled back: {}{RESET}",
+                    "  {WARN}• {} terminal_use call(s) ran after Turn {} and will NOT be rolled back: {}{RESET}",
                     sel.terminal_calls_after.len(),
                     sel.turn,
                     super::ansi::truncate(

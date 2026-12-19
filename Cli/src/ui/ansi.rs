@@ -281,6 +281,7 @@ pub enum Role {
     Text,
     Response,
     User,
+    Mention,
     Muted,
     Faint,
     Rule,
@@ -303,11 +304,12 @@ pub enum Role {
 }
 
 impl Role {
-    pub const ALL: [Role; 20] = [
+    pub const ALL: [Role; 21] = [
         Role::Accent,
         Role::Text,
         Role::Response,
         Role::User,
+        Role::Mention,
         Role::Muted,
         Role::Faint,
         Role::Rule,
@@ -377,6 +379,9 @@ pub const RESPONSE: Ink = Ink(Role::Response);
 /// What the user themselves typed — the strongest ink on the screen, because
 /// telling one's own words from the model's is the first thing a reader does.
 pub const USER: Ink = Ink(Role::User);
+/// Skill mentions (`@name`) in the composer and user messages: blue, so they
+/// stand apart from the rest of the user's text.
+pub const MENTION: Ink = Ink(Role::Mention);
 pub const MUTED: Ink = Ink(Role::Muted);
 pub const FAINT: Ink = Ink(Role::Faint);
 /// Rules, frames, and table borders.
@@ -404,6 +409,13 @@ pub const CODE_COMMENT: Ink = Ink(Role::CodeComment);
 /// Maths, which is neither prose nor code and must not be mistaken for either.
 pub const MATH: Ink = Ink(Role::Math);
 pub const QUOTE: Ink = Ink(Role::Quote);
+
+/// Byte ranges of `@skill-name` mention tokens in plain text. Delegates to
+/// the engine's own parser so the blue paint matches exactly what will be
+/// resolved and injected when the message is sent.
+pub fn mention_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    runeengine::capabilities::skills::mention_ranges(text)
+}
 
 /// Columns this string occupies once printed.
 ///

@@ -52,11 +52,17 @@ with tempfile.TemporaryDirectory(prefix="ProductHelp-", dir=BASE) as temp:
     assert all(word in troubleshooting for word in ("waiting to be sent", "provider received", "Compacting", "continues that resume"))
     assert all("Source authorities" not in p.read_text() for p in docs)
     assert not (user / ".rune").exists(), "explicit RUNE_HOME stays isolated"
-    run("-skills", "disable", help_skill["id"])
+    for retired in ("disable", "enable"):
+        result = subprocess.run(
+            [str(BIN), "-skills", retired, help_skill["id"]],
+            cwd=project, env=env, text=True, capture_output=True, timeout=60,
+        )
+        assert result.returncode != 0 and "unknown operation" in (result.stdout + result.stderr), (
+            retired, result.stdout, result.stderr
+        )
     listed = json.loads(run("-skills", "list"))
-    assert next(s for s in listed["skills"] if s["id"] == help_skill["id"])["disabled"]
-    run("-skills", "enable", help_skill["id"])
-    print("PASS fresh home, standalone binary, official discovery/show and disable/enable")
+    assert not next(s for s in listed["skills"] if s["id"] == help_skill["id"]).get("disabled", False)
+    print("PASS fresh home, standalone binary, official discovery/show and retired disable/enable")
 
     # Owner, 2026-10-30: an install without a scope stays with its project,
     # never mixed into every other one; an update keeps nothing beside it; and

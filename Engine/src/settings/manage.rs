@@ -331,13 +331,8 @@ pub fn add_with_format(settings: &Shared, provider: NewProvider<'_>) -> Result<V
     if name.is_empty() {
         return Err(Error::invalid("a provider needs a name"));
     }
-    if let Some(collision) = panic::lock(settings).providers.list.iter().find_map(|p| {
-        (p.name.eq_ignore_ascii_case(name) && p.name.as_str() != name).then(|| p.name.clone())
-    }) {
-        return Err(Error::invalid(format!(
-            "A connection named `{collision}` already exists (connection names are case-insensitive)."
-        )));
-    }
+    // Connection names are case-sensitive (Linux-like): `abc` and `Abc` are
+    // distinct providers; only the exact same name updates an existing one.
     let chosen = preset_name.unwrap_or(name);
     let key = key.map(str::trim).unwrap_or("");
 
@@ -2499,6 +2494,39 @@ mod tests {
             !text.contains("sk-listing-must-hide-me"),
             "a key must never be listed"
         );
+    }
+
+    #[test]
+    fn adding_case_distinct_connection_names_keeps_both() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut seen = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !seen.ends_with(b"\r\n\r\n") {
+                        match stream.read(&mut byte) {
+                            Ok(1) => seen.push(byte[0]),
+                            _ => break,
+                        }
+                    }
+                    let response =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(response.as_bytes());
+                }
+            }
+        });
+        let s = on_disk("provider-case-add");
+        let base = format!("http://127.0.0.1:{port}/v1");
+        add(&s, "Abc", None, Some(&base), None, None, None).unwrap();
+        add(&s, "abc", None, Some(&base), None, None, None).unwrap();
+        let lock = panic::lock(&s);
+        assert_eq!(lock.providers.list.len(), 2);
+        assert!(lock.providers.get("Abc").is_some());
+        assert!(lock.providers.get("abc").is_some());
+        assert!(lock.providers.get("ABC").is_none());
     }
 
     #[test]
