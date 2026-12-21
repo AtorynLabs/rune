@@ -678,10 +678,22 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
             let pad_left = cols.saturating_sub(msg_w) / 2;
             let centered = format!("{}{msg}", " ".repeat(pad_left));
             let mid_row = rows / 2;
+            let confirmation = app.confirmation_status(std::time::Instant::now());
             let mut lines = Vec::with_capacity(rows);
             for i in 0..rows {
                 if i == mid_row {
                     lines.push(ansi::truncate(&centered, cols));
+                } else if i + 1 == rows {
+                    if let Some(msg) = confirmation {
+                        let warn_line = format!("{WARN}{msg}{RESET}");
+                        let warn_pad = cols.saturating_sub(ansi::width(&warn_line)) / 2;
+                        lines.push(ansi::truncate(
+                            &format!("{}{warn_line}", " ".repeat(warn_pad)),
+                            cols,
+                        ));
+                    } else {
+                        lines.push(String::new());
+                    }
                 } else {
                     lines.push(String::new());
                 }
@@ -692,8 +704,12 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
             return finish_frame(app, lines, vec![Vec::new(); rows]);
         }
     }
+    let picker_confirmation = app
+        .confirmation_status(std::time::Instant::now())
+        .map(str::to_string);
     if let Some(picker) = app.session_picker.as_mut() {
         app.preferences.height = rows as usize;
+        picker.confirmation = picker_confirmation;
         let lines = picker.compose(rows, cols);
         app.cursor_terminal = picker.caret;
         app.hits.clear();
@@ -3852,7 +3868,16 @@ fn draw_step(app: &App, at: usize, tool: &Tool, is_last: bool, inner: usize, sin
                         body = body.split_once('\n').map(|(_, data)| data).unwrap_or("");
                     }
                     if !body.trim().is_empty() || !after.is_empty() {
-                        draw_folded_preview(body, after, open, &spine, inner, sink, at);
+                        draw_folded_preview(
+                            body,
+                            after,
+                            open,
+                            &spine,
+                            inner,
+                            tool.name == "web_search",
+                            sink,
+                            at,
+                        );
                     }
                 }
             }
@@ -6183,12 +6208,14 @@ fn state_line(app: &App, cols: usize) -> String {
             .as_ref()
             .map(|m| m.status.as_str())
             .unwrap_or("active");
-        if let Some(alert) = app.parent_needs_input.as_deref() {
+        if let Some(status) = confirmation {
+            (format!("{WARN}{status}{RESET}"), true)
+        } else if let Some(alert) = app.parent_needs_input.as_deref() {
             (
                 format!("{WARN}[SUB-AGENT · READ-ONLY] {alert}{RESET}"),
                 true,
             )
-        } else if let Some(status) = confirmation.or(app.footer_text()) {
+        } else if let Some(status) = app.footer_text() {
             (format!("{WARN}{status}{RESET}"), true)
         } else {
             let perm_suffix = app
@@ -6390,18 +6417,20 @@ fn draw_borderless_preview(
     sink: &mut Sink,
     at: usize,
 ) {
-    draw_folded_preview(content, &[], open, spine, inner, sink, at);
+    draw_folded_preview(content, &[], open, spine, inner, false, sink, at);
 }
 
 /// [`draw_borderless_preview`] with Rune's notice rows (already laid out,
 /// [`notice_rows`]) as the content's last rows: one budget, one fold, and the
 /// fold marker after all of it.
+#[allow(clippy::too_many_arguments)]
 fn draw_folded_preview(
     content: &str,
     notices: &[String],
     open: bool,
     spine: &str,
     inner: usize,
+    style_answer: bool,
     sink: &mut Sink,
     at: usize,
 ) {
@@ -6439,7 +6468,7 @@ fn draw_folded_preview(
         // The notice rows in the one neutral ink of the harness's own words,
         // as `draw_notice_rows` draws them elsewhere.
         let styled = if n < content_rows {
-            style_preview_row(line)
+            style_preview_row(line, style_answer)
         } else {
             format!("{MUTED}{line}{RESET}")
         };
@@ -6456,11 +6485,13 @@ fn draw_folded_preview(
     }
 }
 
-fn style_preview_row(line: &str) -> String {
+fn style_preview_row(line: &str, style_answer: bool) -> String {
     let trimmed = line.trim_start();
-    if let Some(rest) = trimmed.strip_prefix("ANSWER:") {
-        let leading = &line[..line.len().saturating_sub(trimmed.len())];
-        return format!("{leading}{MUTED}ANSWER:{RESET}{TEXT}{rest}{RESET}");
+    if style_answer {
+        if let Some(rest) = trimmed.strip_prefix("ANSWER:") {
+            let leading = &line[..line.len().saturating_sub(trimmed.len())];
+            return format!("{leading}{MUTED}ANSWER:{RESET}{TEXT}{rest}{RESET}");
+        }
     }
     if trimmed.starts_with("### ") || trimmed.starts_with("- ") {
         format!("{TEXT}{BOLD}{line}{RESET}")
@@ -6893,6 +6924,7 @@ fn draw_computer_use_preview(
                             open,
                             spine,
                             inner,
+                            false,
                             sink,
                             at,
                         );
@@ -7000,7 +7032,16 @@ fn draw_computer_use_preview(
     if (!parsed.rest.trim().is_empty() || !notice_lines.is_empty())
         && (open || structured.is_none())
     {
-        draw_folded_preview(parsed.rest, &notice_lines, open, spine, inner, sink, at);
+        draw_folded_preview(
+            parsed.rest,
+            &notice_lines,
+            open,
+            spine,
+            inner,
+            false,
+            sink,
+            at,
+        );
     }
 }
 
@@ -17377,9 +17418,9 @@ mod tests {
             "the gap row must be blank: {:?}",
             lines[lookup + 1]
         );
-        // The ANSWER label shares the muted system ink of `Look up`; the rest
-        // of the answer stays normal text.
-        let styled = style_preview_row("ANSWER: Memasuki akhir tahun 2026.");
+        // The ANSWER label shares the muted system ink of `Look up` only for
+        // web_search; other tool previews leave literal `ANSWER:` untouched.
+        let styled = style_preview_row("ANSWER: Memasuki akhir tahun 2026.", true);
         assert!(
             styled.contains(&format!("{MUTED}ANSWER:{RESET}")),
             "ANSWER label must use Look up ink: {styled:?}"
@@ -17387,6 +17428,88 @@ mod tests {
         assert!(
             styled.contains("Memasuki akhir tahun 2026."),
             "answer content must stay intact: {styled}"
+        );
+        let other = style_preview_row("ANSWER: literal file content", false);
+        assert!(
+            !other.contains(&format!("{MUTED}ANSWER:{RESET}")),
+            "non-web_search previews must not restyle ANSWER:: {other:?}"
+        );
+    }
+
+    #[test]
+    fn ctrl_c_confirmation_is_visible_on_settings_picker_overlay_and_sub_agent_alert() {
+        let arm = |app: &mut App| {
+            app.quit_armed = true;
+            app.quit_armed_at = Some(std::time::Instant::now());
+        };
+
+        // 1. Settings screen
+        let mut app = test_app();
+        app.panel = Panel::Settings;
+        arm(&mut app);
+        let settings_frame = frame_text(&mut app, 26, 90);
+        assert!(
+            settings_frame.contains("press ctrl+c again to leave"),
+            "Settings must display Ctrl+C confirmation: {settings_frame}"
+        );
+
+        // 2. Session picker (main list and branch view without false Ctrl+C cancel)
+        let mut app = test_app();
+        let mut item = super::super::picker::SessionItem {
+            id: 1,
+            title: "Session 1".into(),
+            project: "/project".into(),
+            created_at: 1,
+            updated_at: 1,
+            active_seconds: 1,
+            model: None,
+            size_bytes: 1,
+            branches: vec![super::super::picker::BranchItem {
+                branch_id: "main".into(),
+                label: "current".into(),
+                turns: 1,
+                created_at: 1,
+                active: true,
+            }],
+        };
+        let mut picker = super::super::picker::SessionPicker::new(vec![item.clone()], None);
+        picker.branch_view = Some(1);
+        app.session_picker = Some(picker);
+        let branch_idle = frame_text(&mut app, 24, 120);
+        assert!(
+            !branch_idle.contains("Ctrl+C cancel"),
+            "branch view must not advertise Ctrl+C as cancel: {branch_idle}"
+        );
+        arm(&mut app);
+        let picker_armed = frame_text(&mut app, 24, 120);
+        assert!(
+            picker_armed.contains("press ctrl+c again to leave"),
+            "Session picker must display Ctrl+C confirmation: {picker_armed}"
+        );
+        item.id = 2;
+        let _ = item;
+
+        // 3. Full-screen loading overlay
+        let mut app = test_app();
+        app.begin_transition("Updating Rune", std::time::Duration::ZERO);
+        arm(&mut app);
+        let overlay = frame_text(&mut app, 24, 80);
+        assert!(
+            overlay.contains("Updating Rune") && overlay.contains("press ctrl+c again to leave"),
+            "Full-screen loading overlay must display Ctrl+C confirmation: {overlay}"
+        );
+
+        // 4. Sub-agent view with parent_needs_input alert and working turn
+        let mut app = test_app();
+        app.viewing_sub_agent = Some("sa_1".into());
+        app.parent_needs_input =
+            Some("Orchestrator needs permission approval — press Esc to return".into());
+        app.busy = true;
+        arm(&mut app);
+        let sa_line = ansi::plain(&state_line(&app, 120));
+        assert!(
+            sa_line.contains("press ctrl+c again to leave Rune · esc to return"),
+            "Sub-agent view must show Ctrl+C confirmation over parent alert and say esc to return: {sa_line}"
         );
     }
 }

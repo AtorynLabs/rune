@@ -768,7 +768,7 @@ impl Engine {
                         &state,
                         &promotion.message.content,
                         promotion.message.turn,
-                    )?;
+                    );
                 }
                 {
                     let db = panic::lock(&self.rt.db);
@@ -4289,6 +4289,45 @@ mod tests {
                     Event::Context { kind, .. } if kind == "skill"
                 )),
             "skill injection must not emit the removed notice-box event"
+        );
+    }
+
+    #[test]
+    fn inject_skill_mentions_warns_and_continues_when_a_skill_file_cannot_be_read() {
+        let mut t = TestEngine::new("skill-mention-broken", Vec::new());
+        let project = t.project("app");
+        let broken_dir = std::path::Path::new(&project).join(".rune/skills/broken");
+        let ok_dir = std::path::Path::new(&project).join(".rune/skills/good");
+        std::fs::create_dir_all(&broken_dir).unwrap();
+        std::fs::create_dir_all(&ok_dir).unwrap();
+        std::fs::write(
+            broken_dir.join("SKILL.md"),
+            "---\nname: broken\ndescription: Broken skill\n---\nOld body.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ok_dir.join("SKILL.md"),
+            "---\nname: good\ndescription: Good skill\n---\nGood body.\n",
+        )
+        .unwrap();
+        let opened = t.engine.open(&project).unwrap();
+        let session = opened.state.id;
+        // Remove the discovered skill's SKILL.md so mentioned_skill fails at send time.
+        std::fs::remove_file(broken_dir.join("SKILL.md")).unwrap();
+
+        // Must not panic or return Err; @good after @broken still injects.
+        crate::session::turn::inject_skill_mentions(
+            &t.engine.rt,
+            &opened.state,
+            "use @broken and @good",
+            1,
+        );
+        let rows = panic::lock(&t.engine.rt.db)
+            .history_shared(session)
+            .unwrap();
+        assert!(
+            rows.iter().any(|r| r.content.contains("Good body.")),
+            "subsequent valid skill must still inject when an earlier mention fails"
         );
     }
 }

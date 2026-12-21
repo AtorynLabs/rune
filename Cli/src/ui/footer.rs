@@ -61,7 +61,11 @@ impl super::App {
             })
         {
             return Some(if self.working() {
-                "press ctrl+c again to leave Rune · esc twice to stop AI"
+                if self.viewing_sub_agent.is_some() {
+                    "press ctrl+c again to leave Rune · esc to return"
+                } else {
+                    "press ctrl+c again to leave Rune · esc twice to stop AI"
+                }
             } else {
                 "press ctrl+c again to leave"
             });

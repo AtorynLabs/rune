@@ -3064,11 +3064,17 @@ impl App {
         // The draft is untouched on the first press. A reader may need to
         // leave from a form or a half-written message; requiring an empty
         // composer made Ctrl+C twice silently do nothing in that case.
-        if self.quit_armed {
+        let now = Instant::now();
+        let armed = self.quit_armed
+            && self.quit_armed_at.is_some_and(|at| {
+                now.duration_since(at) < super::runtime_configuration().duration("ui.quit_lifetime")
+            });
+        if armed {
             self.quit = true;
+            self.quit_armed = false;
+            self.quit_armed_at = None;
         } else {
             self.quit_armed = true;
-            let now = Instant::now();
             self.quit_armed_at = Some(now);
             self.tick_footer(now);
         }
@@ -9686,6 +9692,116 @@ mod tests {
         app.cursor = app.input.len();
         app.submit(&mut d);
         assert_eq!(app.panel, Panel::None);
+        d.engine.shutdown();
+    }
+
+    #[test]
+    fn sub_agent_view_preserves_orchestrator_draft_attachments_and_blocks_overwrite() {
+        let mut d = super::super::test_driver("sub-agent-draft-keep");
+        let mut app = App::for_test();
+        app.session = Some(7);
+        app.composition.ready = true;
+        app.composition.authoritative.text = "keep this orchestrator draft".into();
+        app.input = "keep this orchestrator draft".into();
+        app.cursor = 9;
+        app.history_draft = "older history draft".into();
+        app.attached.push(runeengine::media::Attachment {
+            name: "spec.md".into(),
+            path: "/tmp/spec.md".into(),
+            ..Default::default()
+        });
+
+        app.open_sub_agent_view("sa_1".into(), &mut d);
+        assert!(
+            app.input.is_empty(),
+            "sub-agent view opens with empty input"
+        );
+        assert!(
+            app.attached.is_empty(),
+            "orchestrator attachments stay hidden in sub-agent view"
+        );
+        // Switching to another sub-agent must not overwrite the stashed draft.
+        app.open_sub_agent_view("sa_2".into(), &mut d);
+        // Typing a refused message or command inside sub-agent view must never
+        // sync empty text onto the orchestrator host draft.
+        app.input = "hello worker".into();
+        app.cursor = app.input.len();
+        app.submit(&mut d);
+        assert!(app.input.is_empty());
+        assert!(app.sync_composer(&mut d, false));
+        assert!(
+            app.awaiting
+                .values()
+                .all(|what| !matches!(what, Awaiting::ComposerEdit)),
+            "sub-agent view must never send ComposerEdit overwriting orchestrator draft"
+        );
+
+        app.exit_sub_agent_view(true, &mut d);
+        assert_eq!(app.input, "keep this orchestrator draft");
+        assert_eq!(app.cursor, 9);
+        assert_eq!(app.history_draft, "older history draft");
+        assert_eq!(app.attached.len(), 1);
+        assert_eq!(app.attached[0].name, "spec.md");
+        d.engine.shutdown();
+    }
+
+    #[test]
+    fn remote_branch_change_restores_target_branch_composer_on_view() {
+        let mut app = App::for_test();
+        app.session = Some(7);
+        app.active_branch = "main".into();
+        app.input = "draft on main".into();
+        app.cursor = app.input.len();
+
+        app.on_event(runeengine::proto::Event::SessionBranchChanged {
+            session: 7,
+            branch: "alt".into(),
+            label: None,
+            active_branch: Some("alt".into()),
+        });
+        assert_eq!(app.active_branch, "alt");
+        assert!(app.restore_composer_on_view);
+
+        let view = serde_json::json!({
+            "session": 7,
+            "branch": "alt",
+            "mode": "ask",
+            "composer": {
+                "text": "draft on alt",
+                "cursor": 5,
+                "attachments": [],
+                "settings": {},
+                "mode": "ask",
+                "revision": 3
+            },
+            "history": [],
+            "toolcalls": [],
+            "tasks": [],
+            "turn_usage": [],
+            "compactions": [],
+            "live": {"events": []}
+        });
+        app.apply_view(&view);
+        assert_eq!(app.input, "draft on alt");
+        assert_eq!(app.cursor, 5);
+        assert!(!app.restore_composer_on_view);
+    }
+
+    #[test]
+    fn idle_ctrl_c_rearms_instead_of_quitting_when_quit_armed_expired() {
+        let mut d = test_driver("ctrl-c-idle-ttl");
+        let mut app = App::for_test();
+        app.busy = false;
+        app.quit_armed = true;
+        app.quit_armed_at = Some(Instant::now() - std::time::Duration::from_secs(10));
+        app.on_key(Key::Ctrl('c'), &mut d);
+        assert!(
+            !app.quit,
+            "expired quit_armed must re-arm rather than quit on one Ctrl+C"
+        );
+        assert!(app.quit_armed);
+        app.on_key(Key::Ctrl('c'), &mut d);
+        assert!(app.quit);
         d.engine.shutdown();
     }
 }

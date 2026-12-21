@@ -50,13 +50,27 @@ pub fn persist_prompt(
 
 /// Inject any `@skill` mentions in a user message as full skill context rows.
 /// Used for first messages promoted from a draft, whose row was stored before
-/// a session's capabilities were open.
-pub fn inject_skill_mentions(rt: &Runtime, st: &SessionState, text: &str, turn: i64) -> Result<()> {
+/// a session's capabilities were open. Errors warn and continue (matching
+/// `persist_prompt_as`) so a broken skill never leaves a promoted draft stuck
+/// after `started=1`.
+pub fn inject_skill_mentions(rt: &Runtime, st: &SessionState, text: &str, turn: i64) {
     use crate::store::sessions::{ContextKind, ContextMeta};
     for name in crate::capabilities::skills::mentions(text) {
-        let Some((skill_id, content)) = st.capabilities.mentioned_skill(&name)? else {
-            continue;
+        let found = match st.capabilities.mentioned_skill(&name) {
+            Ok(Some(found)) => found,
+            Ok(None) => continue,
+            Err(error) => {
+                super::log::warn(
+                    rt,
+                    st.id,
+                    "capability",
+                    "skill_mention",
+                    format!("Could not inject skill mention @{name}: {error}"),
+                );
+                continue;
+            }
         };
+        let (skill_id, content) = found;
         let body = crate::frame::block(
             "skill_activation",
             &[
@@ -65,16 +79,23 @@ pub fn inject_skill_mentions(rt: &Runtime, st: &SessionState, text: &str, turn: 
             ],
             &content,
         );
-        panic::lock(&rt.db).append_message(
+        if let Err(error) = panic::lock(&rt.db).append_message(
             st.id,
             NewMessage::context(
                 turn,
                 &body,
                 ContextMeta::named(ContextKind::Skill, skill_id),
             ),
-        )?;
+        ) {
+            super::log::warn(
+                rt,
+                st.id,
+                "capability",
+                "skill_mention",
+                format!("Could not record skill mention @{name}: {error}"),
+            );
+        }
     }
-    Ok(())
 }
 
 pub fn persist_manual_shell(

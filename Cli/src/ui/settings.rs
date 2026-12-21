@@ -1415,7 +1415,7 @@ fn connect_model(app: &mut App, driver: &mut Driver) {
         notice(
             app,
             "Enter a connection name and the required API base URL.",
-            Tone::Error,
+            Tone::Warning,
         );
         return;
     }
@@ -1423,7 +1423,7 @@ fn connect_model(app: &mut App, driver: &mut Driver) {
         notice(
             app,
             "API key cannot be empty for this provider.",
-            Tone::Error,
+            Tone::Warning,
         );
         return;
     }
@@ -1438,7 +1438,7 @@ fn connect_model(app: &mut App, driver: &mut Driver) {
             &format!(
                 "A connection named `{existing}` already exists. Choose another connection name."
             ),
-            Tone::Error,
+            Tone::Warning,
         );
         return;
     }
@@ -4733,13 +4733,16 @@ fn layout(
     let selected = state.location.row.min(rs.len().saturating_sub(1));
     let mut foot = Sink::default();
     foot.chrome(format!("  {RULE}{}{RESET}", "─".repeat(inner)), Hit::None);
+    let confirmation = app.confirmation_status(Instant::now());
     let active_notice = state.notice.as_ref().filter(|n| {
         n.page == *page
             && (n.tone == Tone::Busy
                 || n.created.elapsed()
                     < super::runtime_configuration().duration("ui.status_lifetime"))
     });
-    if let Some(n) = active_notice {
+    if let Some(msg) = confirmation {
+        foot.push(format!("  {WARN}{}{RESET}", safe(msg)));
+    } else if let Some(n) = active_notice {
         let ink = match n.tone {
             Tone::Good => TEXT,
             Tone::Error => REMOVED,
@@ -4792,7 +4795,8 @@ fn layout(
     };
     let esc_text = format!("{ACCENT}Esc{RESET} {MUTED}← {}{RESET}", safe(&parent));
 
-    let help_raw = if active_notice.is_none()
+    let help_raw = if confirmation.is_none()
+        && active_notice.is_none()
         && state.pending.is_none()
         && state.editor.is_none()
         && page != &Page::Overview
@@ -4806,7 +4810,7 @@ fn layout(
     };
 
     let status_rows = if height >= 26 { 2 } else { 1 };
-    if active_notice.is_none() && state.pending.is_none() {
+    if confirmation.is_none() && active_notice.is_none() && state.pending.is_none() {
         let wrapped = ansi::wrap(help_raw, inner);
         for (i, line) in wrapped.iter().take(status_rows).enumerate() {
             let more = i + 1 == status_rows && wrapped.len() > status_rows;
@@ -7153,11 +7157,11 @@ pub fn open(app: &mut App, row: &Row, d: &mut Driver) {
                 .into_iter()
                 .filter_map(|p| p["name"].as_str().map(String::from))
                 .collect();
-            if existing.iter().any(|n| n.eq_ignore_ascii_case(&draft.name)) {
+            if existing.iter().any(|n| n == &draft.name) {
                 let mut n = 2usize;
                 loop {
                     let candidate = format!("{name}-{n}");
-                    if !existing.iter().any(|e| e.eq_ignore_ascii_case(&candidate)) {
+                    if !existing.iter().any(|e| e == &candidate) {
                         draft.name = candidate;
                         break;
                     }
@@ -7210,7 +7214,7 @@ pub fn open(app: &mut App, row: &Row, d: &mut Driver) {
                         runeengine::settings::services::MAX_ROUTES,
                         service_name(*svc)
                     ),
-                    Tone::Error,
+                    Tone::Warning,
                 );
                 return;
             }
@@ -7759,7 +7763,7 @@ fn open_editor(app: &mut App, field: Field, row: &Row) {
         Field::ServiceZone(name) => {
             choices = offered(app, &field);
             if choices.is_empty() {
-                notice(app, "This account lists no SERP zone. Create one in the vendor's dashboard, then try again.", Tone::Error);
+                notice(app, "This account lists no SERP zone. Create one in the vendor's dashboard, then try again.", Tone::Warning);
                 return;
             }
             service_of(app, name)
@@ -7863,7 +7867,7 @@ fn open_editor(app: &mut App, field: Field, row: &Row) {
         Field::ModelReasoning { provider, model } => {
             clearable = false;
             let Some(m) = app.lookup_model_info(provider, model) else {
-                notice(app, "Model metadata unavailable.", Tone::Error);
+                notice(app, "Model metadata unavailable.", Tone::Warning);
                 return;
             };
             if m.has_custom_reasoning() {
@@ -7889,7 +7893,7 @@ fn open_editor(app: &mut App, field: Field, row: &Row) {
         Field::ModelCustomReasoning { provider, model } => {
             clearable = true;
             let Some(m) = app.lookup_model_info(provider, model) else {
-                notice(app, "Model metadata unavailable.", Tone::Error);
+                notice(app, "Model metadata unavailable.", Tone::Warning);
                 return;
             };
             choices = runeengine::settings::providers::CUSTOM_REASONING_PRESETS
@@ -7915,7 +7919,7 @@ fn open_editor(app: &mut App, field: Field, row: &Row) {
         Field::ModelModalities { provider, model } => {
             clearable = false;
             let Some(m) = app.lookup_model_info(provider, model) else {
-                notice(app, "Model metadata unavailable.", Tone::Error);
+                notice(app, "Model metadata unavailable.", Tone::Warning);
                 return;
             };
             choices = runeengine::settings::providers::INPUT_MODALITIES
@@ -8122,7 +8126,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                                     notice(
                                         app,
                                         &format!("{key} cannot exceed {m_id} max output of {ceiling} tokens (from API catalog)."),
-                                        Tone::Error,
+                                        Tone::Warning,
                                     );
                                     return;
                                 }
@@ -8132,7 +8136,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                             notice(
                                 app,
                                 &format!("{key} must be an integer >= 1 or 'auto'."),
-                                Tone::Error,
+                                Tone::Warning,
                             );
                             return;
                         }
@@ -8153,7 +8157,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                                     notice(
                                         app,
                                         &format!("{key} cannot exceed {m_id} context window of {} tokens (from API catalog).", thousands(window)),
-                                        Tone::Error,
+                                        Tone::Warning,
                                     );
                                     return;
                                 }
@@ -8163,7 +8167,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                             notice(
                                 app,
                                 &format!("{key} must be an integer >= 100 or 'auto'."),
-                                Tone::Error,
+                                Tone::Warning,
                             );
                             return;
                         }
@@ -8188,7 +8192,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                                     notice(
                                         app,
                                         &format!("{key} must be an integer between {lo} and {hi} or 'auto'."),
-                                        Tone::Error,
+                                        Tone::Warning,
                                     );
                                     return;
                                 }
@@ -8207,7 +8211,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                                     key, trimmed,
                                 )
                             {
-                                notice(app, &error.to_string(), Tone::Error);
+                                notice(app, &error.to_string(), Tone::Warning);
                                 return;
                             }
                         }
@@ -8232,7 +8236,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                                     notice(
                                         app,
                                         &format!("{key} cannot exceed {}MiB.", max / (1024 * 1024)),
-                                        Tone::Error,
+                                        Tone::Warning,
                                     );
                                     return;
                                 }
@@ -8242,7 +8246,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                                         &format!(
                                             "{key} must be a valid size (e.g. 128KiB, 16MiB)."
                                         ),
-                                        Tone::Error,
+                                        Tone::Warning,
                                     );
                                     return;
                                 }
@@ -8266,7 +8270,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                                     notice(
                                         app,
                                         "Model must specify both provider and model ID (e.g. openai:gpt-4o).",
-                                        Tone::Error,
+                                        Tone::Warning,
                                     );
                                     return;
                                 }
@@ -8274,7 +8278,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                                 notice(
                                     app,
                                     "Model must be in '{provider}:{modelID}' format.",
-                                    Tone::Error,
+                                    Tone::Warning,
                                 );
                                 return;
                             }
@@ -8311,7 +8315,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                                 notice(
                                     app,
                                     &format!("max_output cannot exceed {} max output of {c} tokens (from API catalog).", app.model()),
-                                    Tone::Error,
+                                    Tone::Warning,
                                 );
                                 return;
                             }
@@ -8322,7 +8326,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                         notice(
                             app,
                             "max_output must be an integer >= 1 or 'auto'.",
-                            Tone::Error,
+                            Tone::Warning,
                         );
                     }
                 }
@@ -8369,7 +8373,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                 } else if trimmed == "off" {
                     "false".to_string()
                 } else {
-                    notice(app, &format!("{key} must be true or false."), Tone::Error);
+                    notice(app, &format!("{key} must be true or false."), Tone::Warning);
                     return;
                 }
             } else if key.ends_with(".excluded_tools") || key.ends_with(".context_tools") {
@@ -8395,7 +8399,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                 {
                     Ok(value) => value.to_string(),
                     Err(error) => {
-                        notice(app, &error.to_string(), Tone::Error);
+                        notice(app, &error.to_string(), Tone::Warning);
                         return;
                     }
                 }
@@ -8408,7 +8412,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                         notice(
                             app,
                             &format!("{key} must be an integer between {min} and {max}."),
-                            Tone::Error,
+                            Tone::Warning,
                         );
                         return;
                     }
@@ -8445,7 +8449,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
         Field::Key(name) => {
             let key_name = text.trim().to_string();
             if key_name.is_empty() {
-                notice(app, "Key name cannot be empty.", Tone::Error);
+                notice(app, "Key name cannot be empty.", Tone::Warning);
                 return;
             }
             let key_id = next_editor_id();
@@ -8469,7 +8473,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
         Field::KeyValue { name, key_name } => {
             let key = text.trim().to_string();
             if key.is_empty() {
-                notice(app, "API key secret cannot be empty.", Tone::Error);
+                notice(app, "API key secret cannot be empty.", Tone::Warning);
                 return;
             }
             send(
@@ -8495,7 +8499,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                     notice(
                         app,
                         "Request timeout must be from 5 to 3600 seconds.",
-                        Tone::Error,
+                        Tone::Warning,
                     );
                     return;
                 }
@@ -8504,7 +8508,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                 notice(
                     app,
                     "Request timeout must be a valid duration (e.g. 30s, 3m).",
-                    Tone::Error,
+                    Tone::Warning,
                 );
                 return;
             };
@@ -8529,7 +8533,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
         Field::RenameKey(name, position) => {
             let key_name = text.trim().to_string();
             if key_name.is_empty() {
-                notice(app, "A key name cannot be empty.", Tone::Error);
+                notice(app, "A key name cannot be empty.", Tone::Warning);
                 return;
             }
             app.preferences.editor = None;
@@ -8599,7 +8603,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
             let Some(route) =
                 runeengine::web::adapter(&state.api).and_then(|a| a.route(svc, &text))
             else {
-                notice(app, "A route cannot be empty.", Tone::Error);
+                notice(app, "A route cannot be empty.", Tone::Warning);
                 return;
             };
             if state.kept(svc).contains(&route) {
@@ -8675,7 +8679,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                 notice(
                     app,
                     "Give this key a name — it is how you tell the keys apart.",
-                    Tone::Error,
+                    Tone::Warning,
                 );
                 return;
             }
@@ -8782,7 +8786,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                                 notice(
                                     app,
                                     "Context window limit must be a positive integer or empty.",
-                                    Tone::Error,
+                                    Tone::Warning,
                                 );
                                 return;
                             }
@@ -8800,7 +8804,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                                 notice(
                                     app,
                                     "Max output tokens must be a positive integer or empty.",
-                                    Tone::Error,
+                                    Tone::Warning,
                                 );
                                 return;
                             }
@@ -8819,7 +8823,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                             notice(
                                 app,
                                 "Input price must be a non-negative number in USD.",
-                                Tone::Error,
+                                Tone::Warning,
                             );
                             return;
                         }
@@ -8837,7 +8841,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                             notice(
                                 app,
                                 "Output price must be a non-negative number in USD.",
-                                Tone::Error,
+                                Tone::Warning,
                             );
                             return;
                         }
@@ -8853,7 +8857,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                                 notice(
                                     app,
                                     "Price must be finite and nonnegative, or empty when unknown.",
-                                    Tone::Error,
+                                    Tone::Warning,
                                 );
                                 return;
                             }
@@ -8867,7 +8871,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                             notice(
                                 app,
                                 "UTC hour must be a whole number from 0 to 23.",
-                                Tone::Error,
+                                Tone::Warning,
                             );
                             return;
                         }
@@ -8894,7 +8898,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                                 notice(
                                     app,
                                     "Cached price must be a non-negative number in USD or empty.",
-                                    Tone::Error,
+                                    Tone::Warning,
                                 );
                                 return;
                             }
@@ -8922,7 +8926,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                                 notice(
                                     app,
                                     "Tier threshold must be a number of tokens or empty.",
-                                    Tone::Error,
+                                    Tone::Warning,
                                 );
                                 return;
                             }
@@ -8943,7 +8947,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                                 info.price = Some(price);
                             }
                             _ => {
-                                notice(app, "Tier input price must be a non-negative number in USD or empty.", Tone::Error);
+                                notice(app, "Tier input price must be a non-negative number in USD or empty.", Tone::Warning);
                                 return;
                             }
                         }
@@ -8963,7 +8967,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                                 info.price = Some(price);
                             }
                             _ => {
-                                notice(app, "Tier output price must be a non-negative number in USD or empty.", Tone::Error);
+                                notice(app, "Tier output price must be a non-negative number in USD or empty.", Tone::Warning);
                                 return;
                             }
                         }
@@ -8986,7 +8990,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                                 info.price = Some(price);
                             }
                             _ => {
-                                notice(app, "Peak hours input price must be a non-negative number in USD or empty.", Tone::Error);
+                                notice(app, "Peak hours input price must be a non-negative number in USD or empty.", Tone::Warning);
                                 return;
                             }
                         }
@@ -9008,7 +9012,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                                 info.price = Some(price);
                             }
                             _ => {
-                                notice(app, "Peak hours output price must be a non-negative number in USD or empty.", Tone::Error);
+                                notice(app, "Peak hours output price must be a non-negative number in USD or empty.", Tone::Warning);
                                 return;
                             }
                         }
@@ -9027,7 +9031,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                         notice(
                             app,
                             "Choose at least one advertised reasoning option.",
-                            Tone::Error,
+                            Tone::Warning,
                         );
                         return;
                     }
@@ -9114,7 +9118,7 @@ fn save_editor(app: &mut App, d: &mut Driver) {
                                 "Choose at least one input kind: {}.",
                                 runeengine::settings::providers::INPUT_MODALITIES.join(", ")
                             ),
-                            Tone::Error,
+                            Tone::Warning,
                         );
                         return;
                     }
@@ -14210,7 +14214,39 @@ mod tests {
             .preferences
             .notice
             .as_ref()
-            .is_some_and(|n| n.text.contains("already exists")));
+            .is_some_and(|n| n.text.contains("already exists") && n.tone == Tone::Warning));
+        let rendered = render(&app, 100, 30)
+            .0
+            .lines
+            .iter()
+            .map(|l| ansi::plain(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !rendered.contains("Error: A connection named"),
+            "duplicate-name validation must render as plain yellow warning without Error: prefix: {rendered}"
+        );
+        d.engine.shutdown();
+    }
+
+    #[test]
+    fn add_preset_uses_exact_case_when_suggesting_connection_name() {
+        let mut app = app();
+        let mut d = super::super::test_driver("preset-case-exact");
+        let row = Row::new(Kind::AddPreset("ALPHA".into()), "ALPHA", String::new());
+        open(&mut app, &row, &mut d);
+        assert_eq!(
+            app.preferences.setup.as_ref().unwrap().name,
+            "ALPHA",
+            "existing lowercase `alpha` must not rename preset `ALPHA` to `ALPHA-2`"
+        );
+        let row_exact = Row::new(Kind::AddPreset("alpha".into()), "alpha", String::new());
+        open(&mut app, &row_exact, &mut d);
+        assert_eq!(
+            app.preferences.setup.as_ref().unwrap().name,
+            "alpha-2",
+            "an exact-case match still appends -2"
+        );
         d.engine.shutdown();
     }
 

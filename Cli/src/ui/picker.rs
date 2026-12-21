@@ -12,6 +12,7 @@ use runeengine::Command;
 use crate::driver::Driver;
 use crate::ui::ansi::{
     at, pad, truncate, ACCENT, BOLD, CLEAR_LINE, CLEAR_SCREEN, FAINT, MUTED, RESET, RULE, TEXT,
+    WARN,
 };
 use crate::ui::draw::format_duration;
 #[cfg(test)]
@@ -148,6 +149,9 @@ pub struct SessionPicker {
     /// summaries without reading transcripts, so the full view loads the one
     /// selected session's live turn counts.
     pub branches_load: Option<i64>,
+    /// Global confirmation status (for example `press ctrl+c again to leave`)
+    /// shown on the picker footer while armed.
+    pub confirmation: Option<String>,
     prev_frame: Vec<String>,
     /// Last drawn row → filtered item; never guess layout in the input path.
     hit_rows: Vec<Option<usize>>,
@@ -216,6 +220,7 @@ impl SessionPicker {
             pending_branch_rename: None,
             rename_branch_target: None,
             branches_load: None,
+            confirmation: None,
             prev_frame: Vec::new(),
             hit_rows: Vec::new(),
             selection: None,
@@ -961,7 +966,9 @@ impl SessionPicker {
             lines.push(String::new());
         }
 
-        if self.renaming.is_some() {
+        if let Some(msg) = self.confirmation.as_deref() {
+            lines.push(format!("{indent}{WARN}{msg}{RESET}"));
+        } else if self.renaming.is_some() {
             let save_what = if self.rename_branch_target.is_some() {
                 "Save label"
             } else {
@@ -972,7 +979,7 @@ impl SessionPicker {
             ));
         } else if self.branch_view.is_some() {
             lines.push(format!(
-                "{indent}{MUTED}↑/↓{RESET} {FAINT}to navigate{RESET} · {MUTED}Enter{RESET} {FAINT}to resume branch{RESET} · {MUTED}Alt+R{RESET} {FAINT}rename branch{RESET} · {MUTED}Alt+S/Esc{RESET} {FAINT}back to sessions{RESET} · {MUTED}Ctrl+C{RESET} {FAINT}cancel{RESET}"
+                "{indent}{MUTED}↑/↓{RESET} {FAINT}to navigate{RESET} · {MUTED}Enter{RESET} {FAINT}to resume branch{RESET} · {MUTED}Alt+R{RESET} {FAINT}rename branch{RESET} · {MUTED}Alt+S/Esc{RESET} {FAINT}back to sessions{RESET}"
             ));
         } else {
             lines.push(format!(

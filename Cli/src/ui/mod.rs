@@ -187,6 +187,7 @@ pub enum Awaiting {
     Promoted,
     Providers,
     Capabilities,
+    SkillCatalog,
     Catalogue(String),
     Prompt {
         text: String,
@@ -337,6 +338,19 @@ pub const FAST_WHEEL: usize = 3;
 #[derive(Debug, Clone, Copy)]
 pub struct Glide {
     pub owed: isize,
+}
+
+/// Orchestrator composer state stashed while inspecting a read-only sub-agent view.
+#[derive(Clone)]
+pub(super) struct SavedComposer {
+    pub input: String,
+    pub cursor: usize,
+    pub attached: Vec<runeengine::media::Attachment>,
+    pub history_draft: String,
+    pub history_index: Option<usize>,
+    pub history_saved: Option<runeengine::store::composer::Composer>,
+    pub palette_dismissed: Option<(String, usize)>,
+    pub dirty_since: Option<Instant>,
 }
 
 pub struct App {
@@ -620,6 +634,12 @@ pub struct App {
     pub parent_needs_input: Option<String>,
     /// When returning from sub-agent view via Esc, reopen `/sub-agent` after parent view loads.
     pub reopen_sub_agents_after_view: bool,
+    /// Orchestrator draft stashed while viewing a read-only sub-agent session.
+    pub(super) saved_orchestrator_composer: Option<SavedComposer>,
+    /// Set by `Event::SessionBranchChanged` so the subsequent `SessionView`
+    /// restores the target branch's composer even though `active_branch` was
+    /// already updated before the view arrived.
+    pub(super) restore_composer_on_view: bool,
     /// Set by `tick()` or `Event::BackgroundTasks` while `/shells` is open.
     pub shells_refresh_due: bool,
     /// Set by `tick()` while `/draft` is open to refresh cross-process drafts.
@@ -1512,13 +1532,11 @@ pub fn run_with_term(
         // runs) so mentions keep matching what actually resolves.
         if app.skill_catalog_refresh_due && !app.busy {
             if let Some(session) = app.session {
-                if !app
-                    .awaiting
-                    .values()
-                    .any(|pending| matches!(pending, Awaiting::Capabilities))
-                {
+                if !app.awaiting.values().any(|pending| {
+                    matches!(pending, Awaiting::Capabilities | Awaiting::SkillCatalog)
+                }) {
                     app.skill_catalog_refresh_due = false;
-                    app.request(&mut d, Awaiting::Capabilities, |id| {
+                    app.request(&mut d, Awaiting::SkillCatalog, |id| {
                         Command::CapabilityManage {
                             id,
                             session,
@@ -2306,6 +2324,8 @@ impl App {
             viewing_sub_agent_meta: None,
             parent_needs_input: None,
             reopen_sub_agents_after_view: false,
+            saved_orchestrator_composer: None,
+            restore_composer_on_view: false,
             shells_refresh_due: false,
             drafts_refresh_due: false,
             awaiting_view: false,
@@ -3165,6 +3185,7 @@ impl App {
         self.shell_open.clear();
         self.sub_agents = serde_json::from_value(view["sub_agents"].clone()).unwrap_or_default();
         self.sub_agent_open = None;
+        let was_sub_agent = self.viewing_sub_agent.is_some();
         if let Some(sa_val) = view.get("sub_agent").filter(|v| !v.is_null()) {
             if let Ok(meta) =
                 serde_json::from_value::<runeengine::proto::SubAgentSummary>(sa_val.clone())
@@ -3176,6 +3197,11 @@ impl App {
             self.viewing_sub_agent = None;
             self.viewing_sub_agent_meta = None;
             self.parent_needs_input = None;
+            if was_sub_agent && !branch_switched && !self.restore_composer_on_view {
+                self.restore_orchestrator_composer();
+            } else if branch_switched || self.restore_composer_on_view {
+                self.saved_orchestrator_composer = None;
+            }
             if self.reopen_sub_agents_after_view {
                 self.reopen_sub_agents_after_view = false;
                 self.show_panel(Panel::SubAgents);
@@ -3245,10 +3271,12 @@ impl App {
         // events above, the composer not yet told — is a message on screen
         // already, and is not drawn a second time.
         self.shown_pending.clear();
+        let must_restore_composer =
+            branch_switched || std::mem::take(&mut self.restore_composer_on_view);
         if let Ok(composer) = serde_json::from_value::<runeengine::store::composer::Composer>(
             view["composer"].clone(),
         ) {
-            if branch_switched {
+            if must_restore_composer {
                 self.restore_composer(composer.clone(), true);
             }
             let mut taken: Vec<String> = view["live"]["events"]
@@ -4027,10 +4055,51 @@ impl App {
         Some("chat input".to_string())
     }
 
+    fn stash_orchestrator_composer(&mut self) {
+        if self.saved_orchestrator_composer.is_some() {
+            return;
+        }
+        self.saved_orchestrator_composer = Some(SavedComposer {
+            input: std::mem::take(&mut self.input),
+            cursor: std::mem::take(&mut self.cursor),
+            attached: std::mem::take(&mut self.attached),
+            history_draft: std::mem::take(&mut self.history_draft),
+            history_index: self.history_index.take(),
+            history_saved: self.composition.history_saved.take(),
+            palette_dismissed: self.palette_dismissed.take(),
+            dirty_since: self.composition.dirty_since.take(),
+        });
+    }
+
+    pub(super) fn restore_orchestrator_composer(&mut self) {
+        let Some(saved) = self.saved_orchestrator_composer.take() else {
+            return;
+        };
+        self.input = saved.input;
+        self.cursor = saved.cursor.min(self.input.len());
+        while !self.input.is_char_boundary(self.cursor) {
+            self.cursor = self.cursor.saturating_sub(1);
+        }
+        self.attached = saved.attached;
+        self.history_draft = saved.history_draft;
+        self.history_index = saved.history_index;
+        self.composition.history_saved = saved.history_saved;
+        self.palette_dismissed = saved.palette_dismissed;
+        self.composition.dirty_since = saved.dirty_since;
+        self.input_editor.reset();
+        self.input_editor.observe(&self.input, self.cursor);
+        if let Ok(mut guard) = self.palette_cache.lock() {
+            *guard = None;
+        }
+    }
+
     pub fn open_sub_agent_view(&mut self, sa_id: String, d: &mut Driver) {
         let Some(session) = self.session else {
             return;
         };
+        if self.viewing_sub_agent.is_none() {
+            self.stash_orchestrator_composer();
+        }
         let meta = self.sub_agents.iter().find(|a| a.id == sa_id).cloned();
         let label = meta
             .as_ref()
@@ -4043,6 +4112,10 @@ impl App {
         self.sub_agent_open = None;
         self.show_panel(Panel::None);
         self.input.clear();
+        self.attached.clear();
+        self.history_draft.clear();
+        self.history_index = None;
+        self.palette_dismissed = None;
         self.input_editor.reset();
         self.cursor = 0;
         if let Ok(mut guard) = self.palette_cache.lock() {
@@ -4065,6 +4138,7 @@ impl App {
             self.viewing_sub_agent = None;
             self.viewing_sub_agent_meta = None;
             self.parent_needs_input = None;
+            self.restore_orchestrator_composer();
             return;
         };
         self.viewing_sub_agent = None;
@@ -4072,11 +4146,15 @@ impl App {
         self.parent_needs_input = None;
         self.reopen_sub_agents_after_view = open_list;
         self.show_panel(Panel::None);
-        self.input.clear();
-        self.input_editor.reset();
-        self.cursor = 0;
-        if let Ok(mut guard) = self.palette_cache.lock() {
-            *guard = None;
+        if self.saved_orchestrator_composer.is_some() {
+            self.restore_orchestrator_composer();
+        } else {
+            self.input.clear();
+            self.input_editor.reset();
+            self.cursor = 0;
+            if let Ok(mut guard) = self.palette_cache.lock() {
+                *guard = None;
+            }
         }
         self.awaiting_view = true;
         self.begin_transition(
@@ -4142,6 +4220,12 @@ impl App {
         self.shell_open.clear();
         self.sub_agents.clear();
         self.sub_agent_open = None;
+        self.viewing_sub_agent = None;
+        self.viewing_sub_agent_meta = None;
+        self.parent_needs_input = None;
+        self.reopen_sub_agents_after_view = false;
+        self.saved_orchestrator_composer = None;
+        self.restore_composer_on_view = false;
         self.logs.clear();
         self.log_open.clear();
         self.undo_diff = None;
@@ -6010,6 +6094,8 @@ impl App {
                     self.queued_prompt = None;
                     self.queued_notifications.clear();
                     self.composition = composer::State::default();
+                    self.saved_orchestrator_composer = None;
+                    self.restore_composer_on_view = true;
                     self.input_editor.reset();
                     self.input.clear();
                     self.attached.clear();
@@ -6214,6 +6300,17 @@ impl App {
                         .collect();
                 }
                 self.note("Capabilities updated");
+            }
+            Awaiting::SkillCatalog => {
+                // Silent background refresh of mentionable skill names: do not
+                // disturb the capabilities panel or flash "Capabilities updated".
+                if let Some(skills) = data["skills"].as_array() {
+                    self.skill_names = skills
+                        .iter()
+                        .filter(|v| v["kind"] == "skill" && v["shadowed"] != true)
+                        .filter_map(|v| v["name"].as_str().map(String::from))
+                        .collect();
+                }
             }
             Awaiting::Prompt { .. } => {
                 if let Some(saved) = data.get("composer").and_then(|value| {
@@ -6990,6 +7087,27 @@ mod animation_tests {
             at: 3,
         });
         assert!(!app.skill_catalog_refresh_due);
+
+        // Background skill refresh updates mention names silently: no footer
+        // flash and no overwrite of capability_view.
+        app.capability_view = serde_json::json!({"existing": true});
+        app.clear_status();
+        app.awaiting.insert(77, Awaiting::SkillCatalog);
+        app.on_event(Event::Ack {
+            id: 77,
+            ok: true,
+            error: None,
+            data: Some(serde_json::json!({
+                "skills": [
+                    {"kind": "skill", "name": "real", "shadowed": false},
+                    {"kind": "skill", "name": "hidden", "shadowed": true}
+                ]
+            })),
+        });
+        assert!(app.skill_names.contains("real"));
+        assert!(!app.skill_names.contains("hidden"));
+        assert_eq!(app.capability_view, serde_json::json!({"existing": true}));
+        assert_eq!(app.footer_text(), None);
     }
     #[test]
     fn a_late_panel_answer_never_reopens_a_closed_overlay() {

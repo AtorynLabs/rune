@@ -133,6 +133,30 @@ impl App {
     /// Called after a local key action. A maximum-age disk debounce is not
     /// extended by continuous typing; session edits dispatch without debounce.
     pub fn sync_composer(&mut self, d: &mut Driver, flush: bool) -> bool {
+        if self.viewing_sub_agent.is_some() {
+            // Never persist the read-only sub-agent screen's cleared/command
+            // input onto the orchestrator's draft; on flush (quit/handover),
+            // flush the stashed orchestrator draft instead.
+            if !flush {
+                return true;
+            }
+            let Some(mut saved) = self.saved_orchestrator_composer.take() else {
+                return true;
+            };
+            let sa_id = self.viewing_sub_agent.take();
+            let cur_input = std::mem::replace(&mut self.input, saved.input);
+            let cur_cursor = std::mem::replace(&mut self.cursor, saved.cursor);
+            let cur_attached = std::mem::replace(&mut self.attached, saved.attached);
+            let cur_dirty = std::mem::replace(&mut self.composition.dirty_since, saved.dirty_since);
+            let ok = self.sync_composer(d, true);
+            saved.input = std::mem::replace(&mut self.input, cur_input);
+            saved.cursor = std::mem::replace(&mut self.cursor, cur_cursor);
+            saved.attached = std::mem::replace(&mut self.attached, cur_attached);
+            saved.dirty_since = std::mem::replace(&mut self.composition.dirty_since, cur_dirty);
+            self.viewing_sub_agent = sa_id;
+            self.saved_orchestrator_composer = Some(saved);
+            return ok;
+        }
         // Enter already made these separate messages. A boundary may not save
         // their text back as an unsent draft and discard the submit queue.
         // Keep the event loop alive until the ordinary asynchronous send lands.
