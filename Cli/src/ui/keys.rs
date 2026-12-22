@@ -1671,9 +1671,7 @@ fn evaluate_slash_slice(
     }
     // Once a space follows the verb, only an exact command verb matches;
     // partial prefixes like `/sk akw` or `/mo 1d3` must not keep the palette open.
-    let Some(exact) = COMMANDS.iter().find(|c| c.0 == verb_lower) else {
-        return None;
-    };
+    let exact = COMMANDS.iter().find(|c| c.0 == verb_lower)?;
     let matched: Vec<SlashEntry> = vec![exact];
 
     let after_trimmed = raw_after.trim();

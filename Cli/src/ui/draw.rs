@@ -2173,6 +2173,7 @@ impl BlockMeasure {
                 steps,
                 status,
                 completed_at_ms,
+                ..
             } => BlockMeasure {
                 kind: 7,
                 text: status.len() + (*tok_in as usize) + (*tok_out as usize),
@@ -2870,6 +2871,7 @@ fn draw_block(
             steps,
             status,
             completed_at_ms,
+            ..
         } => {
             sink.blank();
             let line = render_turn_metrics(
@@ -3233,6 +3235,7 @@ fn draw_one_step(app: &App, i: usize, is_last: bool, inner: usize, sink: &mut Si
             steps,
             status,
             completed_at_ms,
+            ..
         } => {
             let running_shells = if app
                 .blocks
@@ -15781,6 +15784,7 @@ mod tests {
     fn running_shells_shows_only_on_last_turn_metrics_and_clears_when_zero() {
         let mut app = test_app();
         app.blocks.push(Block::TurnMetrics {
+            turn: 1,
             duration_ms: 2_000,
             tok_in: 100,
             tok_out: 20,
@@ -15789,6 +15793,7 @@ mod tests {
             completed_at_ms: 1_700_000_000_000,
         });
         app.blocks.push(Block::TurnMetrics {
+            turn: 2,
             duration_ms: 3_000,
             tok_in: 200,
             tok_out: 40,
@@ -16361,6 +16366,7 @@ mod tests {
             text: "Kedua izin selesai.".into(),
         });
         app.blocks.push(Block::TurnMetrics {
+            turn: 0,
             duration_ms: 5_000,
             tok_in: 153_000,
             tok_out: 233,
@@ -16417,6 +16423,7 @@ mod tests {
             text: "jawaban final".into(),
         });
         normal.blocks.push(Block::TurnMetrics {
+            turn: 0,
             duration_ms: 2_000,
             tok_in: 10,
             tok_out: 20,
@@ -16461,6 +16468,7 @@ mod tests {
             text: "Sub-agent sudah dijalankan; menunggu notifikasi.".into(),
         });
         app.blocks.push(Block::TurnMetrics {
+            turn: 0,
             duration_ms: 23_000,
             tok_in: 27_300,
             tok_out: 911,
@@ -16477,6 +16485,7 @@ mod tests {
             text: "Sub-agent selesai; laporan lengkap sudah diterima.".into(),
         });
         app.blocks.push(Block::TurnMetrics {
+            turn: 0,
             duration_ms: 10_000,
             tok_in: 15_800,
             tok_out: 284,
@@ -16791,6 +16800,7 @@ mod tests {
                 text: "final answer before metrics".into(),
             },
             Block::TurnMetrics {
+                turn: 0,
                 duration_ms: 1000,
                 tok_in: 10,
                 tok_out: 5,

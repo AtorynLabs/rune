@@ -499,6 +499,7 @@ pub enum Block {
     },
     /// The completion metrics for a finished inference turn.
     TurnMetrics {
+        turn: i64,
         duration_ms: u64,
         tok_in: u64,
         tok_out: u64,
@@ -943,6 +944,7 @@ impl Block {
                 bad.hash(&mut h);
             }
             Block::TurnMetrics {
+                turn,
                 duration_ms,
                 tok_in,
                 tok_out,
@@ -951,6 +953,7 @@ impl Block {
                 completed_at_ms,
             } => {
                 7u8.hash(&mut h);
+                turn.hash(&mut h);
                 duration_ms.hash(&mut h);
                 tok_in.hash(&mut h);
                 tok_out.hash(&mut h);

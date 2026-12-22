@@ -135,11 +135,19 @@ def main():
         visible = [line for line in window.screen.text().splitlines() if "input-" in line]
         assert len(visible) == 11, window.screen.text()
         resize(window, 12, 60)
-        live.until(lambda: window.shows("input-19"), "short-terminal input reflow", window)
+        live.until(
+            lambda: window.shows("input-19") and not window.shows("input-09"),
+            "short-terminal input reflow",
+            window,
+        )
         visible = [line for line in window.screen.text().splitlines() if "input-" in line]
         assert 1 <= len(visible) <= 7, window.screen.text()
         resize(window, 46, 160)
-        live.until(lambda: window.shows("input-19"), "large-terminal input reflow", window)
+        live.until(
+            lambda: window.shows("input-19") and window.shows("input-09"),
+            "large-terminal input reflow",
+            window,
+        )
         provider.queue(live.text("Answer to folded prompt."))
         window.send(b"\r")
         live.until(lambda: window.shows("Answer to folded prompt.") and window.shows("16 lines cut"),

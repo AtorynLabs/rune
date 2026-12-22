@@ -252,27 +252,45 @@ def main():
         assert "QUEUED_BANG_PAYLOAD" in last_msgs and 'origin="user"' in last_msgs, last_msgs
         print("PASS 6: queued `!` FIFO ordering + Command from user + origin=user", flush=True)
 
-        # 7. Compaction ID survives resume
+        # 7. Compaction ID survives resume and sits before the kept newer turns
         provider.queue(
             live.text("## User requests\n- Audit fixes.\n## Next step\n- Done.")
         )
         paste(window, "/compact")
         window.send(b"\r")
+        live.settled(window)
+        # The divider is anchored at the summarised cut (before the 5 kept
+        # recent turns), which sits above the bottom viewport: scroll up to it.
+        for _ in range(40):
+            if window.shows("history summarised through turn") and window.shows("(cmp_1)"):
+                break
+            live.wheel(window, True, 8, 12)
+            window.drain()
+            time.sleep(0.03)
         live.until(
             lambda: window.shows("history summarised through turn") and window.shows("(cmp_1)"),
             "compaction divider with cmp_1 live",
             window,
         )
-        live.settled(window)
+        live_screen = window.screen.text()
+        assert live_screen.index("history summarised through turn") < live_screen.index("seed-9"), live_screen
         window.close()
         resumed = live.Window(["-project", str(live.PROJECT), "-resume", "1"], rows=34, cols=130)
         windows.append(resumed)
+        for _ in range(40):
+            if resumed.shows("history summarised through turn") and resumed.shows("(cmp_1)"):
+                break
+            live.wheel(resumed, True, 8, 12)
+            resumed.drain()
+            time.sleep(0.03)
         live.until(
             lambda: resumed.shows("history summarised through turn") and resumed.shows("(cmp_1)"),
             "compaction divider survives resume",
             resumed,
         )
-        print("PASS 7: compaction_id divider persists across resume", flush=True)
+        resumed_screen = resumed.screen.text()
+        assert resumed_screen.index("history summarised through turn") < resumed_screen.index("seed-9"), resumed_screen
+        print("PASS 7: compaction_id divider persists across resume before kept turns", flush=True)
 
         # 8. Sub-agent bullet `•`, click toggle with 1-col jitter, and hidden sub-agent notification
         def sub_agent_route(handler, stream):

@@ -3858,6 +3858,7 @@ impl App {
                         "done".to_string()
                     };
                     self.blocks.push(Block::TurnMetrics {
+                        turn,
                         duration_ms,
                         tok_in: acc_tok_in,
                         tok_out: acc_tok_out,
@@ -5881,6 +5882,12 @@ impl App {
                         at -= 1;
                     }
                     at
+                } else if let Some(after) = self.blocks.iter().rposition(
+                    |b| matches!(b, Block::TurnMetrics { turn, .. } if *turn == through_turn),
+                ) {
+                    // Idle /compact (or a cut within a finished turn): land right
+                    // after that summarised turn's metrics, before every kept turn.
+                    after + 1
                 } else if self.busy {
                     self.live_tail_limit()
                 } else {
@@ -5952,6 +5959,7 @@ impl App {
                 let has_agentic_work = self.turn_tok_in > 0 || self.turn_tok_out > 0;
                 if has_agentic_work {
                     let metrics = Block::TurnMetrics {
+                        turn: self.active_turn,
                         duration_ms,
                         tok_in: self.turn_tok_in,
                         tok_out: self.turn_tok_out,
