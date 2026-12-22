@@ -603,6 +603,7 @@ pub struct App {
     warned_spend: bool,
     pub turn_started: Option<Instant>,
     pub turn_start_block: usize,
+    pub active_turn: i64,
     pub turn_tok_in: u64,
     pub turn_tok_out: u64,
     pub turn_steps: usize,
@@ -1260,6 +1261,7 @@ pub fn run_with_term(
             &msg,
             Msg::Key(Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Home | Key::End)
         );
+        let mut tick_handover_due = false;
         let mut repaint = match msg {
             Msg::Key(Key::Terminal(report)) => {
                 screen.heard(report);
@@ -1280,16 +1282,8 @@ pub fn run_with_term(
             Msg::Tick => {
                 let mut changed = app.tick();
                 changed |= settings::flush_deferred(&mut app, &mut d, false);
-                if !app.quit
-                    && !app.quit_armed
-                    && !app.working()
-                    && app.queued_prompt.is_none()
-                    && !d.reconnecting
-                    && app.transition.is_none()
-                    && app.frame.is_multiple_of(60)
-                    && perform_cli_handover(&mut app, &mut d, &mut terminal)
-                {
-                    return Ok(());
+                if app.frame.is_multiple_of(60) {
+                    tick_handover_due = true;
                 }
                 changed
             }
@@ -1376,6 +1370,9 @@ pub fn run_with_term(
                 Msg::Tick => {
                     repaint |= app.tick();
                     repaint |= settings::flush_deferred(&mut app, &mut d, false);
+                    if app.frame.is_multiple_of(60) {
+                        tick_handover_due = true;
+                    }
                 }
                 Msg::RemoteCommand(cmd) => {
                     d.engine.handle(cmd);
@@ -1416,7 +1413,13 @@ pub fn run_with_term(
             }
         }
         if app.transition.is_none()
-            && std::mem::take(&mut app.handover_due)
+            && (std::mem::take(&mut app.handover_due)
+                || (tick_handover_due
+                    && !app.quit
+                    && !app.quit_armed
+                    && !app.working()
+                    && app.queued_prompt.is_none()
+                    && !d.reconnecting))
             && perform_cli_handover(&mut app, &mut d, &mut terminal)
         {
             return Ok(());
@@ -1682,7 +1685,31 @@ pub(crate) fn perform_cli_handover(
             return false;
         };
 
-        if !crate::build::ready(&exe, Some(&d.db_path)) {
+        let readiness = crate::build::readiness(&exe, Some(&d.db_path));
+        if !readiness.ok {
+            static LAST_REFUSED: std::sync::Mutex<Option<runeengine::platform::FileIdentity>> =
+                std::sync::Mutex::new(None);
+            let identity = runeengine::platform::FileIdentity::of_path(&exe).ok();
+            let mut last = LAST_REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+            if identity.is_none() || *last != identity {
+                *last = identity;
+                let reason = readiness
+                    .reason
+                    .as_deref()
+                    .unwrap_or("readiness probe failed");
+                app.log(runeengine::proto::LogEntry {
+                    at: runeengine::store::now_ms(),
+                    level: runeengine::proto::LogLevel::Warn,
+                    source: "update".into(),
+                    code: "handover_not_ready".into(),
+                    message: format!(
+                        "Installed build at {} is not ready for live handover: {reason}",
+                        exe.display()
+                    ),
+                    turn: None,
+                    detail: None,
+                });
+            }
             return false;
         }
 
@@ -2306,6 +2333,7 @@ impl App {
             warned_spend: false,
             turn_started: None,
             turn_start_block: 0,
+            active_turn: 0,
             turn_tok_in: 0,
             turn_tok_out: 0,
             turn_steps: 0,
@@ -3413,14 +3441,25 @@ impl App {
             .map(|m| m["turn"].as_i64().unwrap_or(0))
             .collect();
 
-        // Map each stored compaction to the message/turn boundary where it was
-        // created so both resume and rewind reconstruct the exact divider rows.
+        // Anchor each stored compaction at its actual cut (`through_id` /
+        // `through_turn`) so replay matches the engine's wire order: the summary
+        // divider precedes the newer kept turns instead of appearing after them.
         let mut compactions_after_msg: std::collections::HashMap<i64, Vec<(String, i64)>> =
             std::collections::HashMap::new();
         let mut compactions_after_turn: std::collections::HashMap<i64, Vec<(String, i64)>> =
             std::collections::HashMap::new();
         let known_msg_ids: std::collections::HashSet<i64> =
             messages.iter().filter_map(|m| m["id"].as_i64()).collect();
+        let mut last_msg_id_by_turn: std::collections::HashMap<i64, i64> =
+            std::collections::HashMap::new();
+        for m in messages {
+            if let (Some(t), Some(id)) = (m["turn"].as_i64(), m["id"].as_i64()) {
+                last_msg_id_by_turn
+                    .entry(t)
+                    .and_modify(|max_id| *max_id = (*max_id).max(id))
+                    .or_insert(id);
+            }
+        }
         let mut ordered_comp: Vec<&Value> = compactions.iter().collect();
         ordered_comp.sort_by_key(|c| {
             (
@@ -3445,19 +3484,17 @@ impl App {
             if through_turn <= 0 {
                 continue;
             }
-            let after_id = c["after_message_id"].as_i64().unwrap_or(0);
-            if after_id > 0 && known_msg_ids.contains(&after_id) {
-                compactions_after_msg
-                    .entry(after_id)
+            let is_whole_turn_cut = through_id <= 0
+                || !known_msg_ids.contains(&through_id)
+                || last_msg_id_by_turn.get(&through_turn) == Some(&through_id);
+            if is_whole_turn_cut {
+                compactions_after_turn
+                    .entry(through_turn)
                     .or_default()
                     .push((cid, through_turn));
             } else {
-                let anchor_turn = c["created_turn"]
-                    .as_i64()
-                    .filter(|&t| t > 0)
-                    .unwrap_or(through_turn);
-                compactions_after_turn
-                    .entry(anchor_turn)
+                compactions_after_msg
+                    .entry(through_id)
                     .or_default()
                     .push((cid, through_turn));
             }
@@ -3758,13 +3795,6 @@ impl App {
             let next_msg = messages.get(idx + 1);
             let next_turn = next_msg.and_then(|next| next["turn"].as_i64());
             if turn > 0 && next_turn != Some(turn) {
-                if let Some(items) = compactions_after_turn.remove(&turn) {
-                    for (cid, through_turn) in items {
-                        self.blocks.push(Block::Divider {
-                            text: Self::compaction_divider_text(&cid, through_turn),
-                        });
-                    }
-                }
                 if let Some((ti, to, ua)) = usage_by_turn.get(&turn).copied() {
                     acc_has_usage = true;
                     acc_tok_in = acc_tok_in.saturating_add(ti);
@@ -3782,6 +3812,13 @@ impl App {
                             && next["work"]["source"].as_i64() == turn_work_source
                     });
                 if run_continues {
+                    if let Some(items) = compactions_after_turn.remove(&turn) {
+                        for (cid, through_turn) in items {
+                            self.blocks.push(Block::Divider {
+                                text: Self::compaction_divider_text(&cid, through_turn),
+                            });
+                        }
+                    }
                     carry_from_unfinished_run = true;
                     continue;
                 }
@@ -3828,6 +3865,13 @@ impl App {
                         status,
                         completed_at_ms,
                     });
+                }
+                if let Some(items) = compactions_after_turn.remove(&turn) {
+                    for (cid, through_turn) in items {
+                        self.blocks.push(Block::Divider {
+                            text: Self::compaction_divider_text(&cid, through_turn),
+                        });
+                    }
                 }
             }
         }
@@ -4210,6 +4254,7 @@ impl App {
         self.plan_max = 0;
         self.blocks.clear();
         self.stored_turn = 0;
+        self.active_turn = 0;
         self.round = 0;
         self.shown_pending.clear();
         self.notified.clear();
@@ -5391,6 +5436,7 @@ impl App {
             } => {
                 self.set_retry_status(None);
                 self.busy = true;
+                self.active_turn = turn;
                 let now = runeengine::store::now_ms();
                 let was_idle = self.turn_started.is_none();
                 if was_idle {
@@ -5814,14 +5860,51 @@ impl App {
                     self.retry_status = None;
                 }
             }
-            // One thin line where the summary took over; what it summarised and
-            // what it cost are in the log.
+            // One thin line where the summary took over; placed at the
+            // summarised turn cut so live view matches the engine's wire order
+            // (summary before the active turn's prompt and parallel tool calls).
             Event::Compacted {
                 id, through_turn, ..
             } => {
-                self.push_block(Block::Divider {
+                let divider = Block::Divider {
                     text: Self::compaction_divider_text(&id, through_turn),
-                });
+                };
+                let insert_at = if self.busy && through_turn > 0 && through_turn < self.active_turn
+                {
+                    let mut at = self.turn_start_block.min(self.blocks.len());
+                    while at > 0
+                        && matches!(
+                            self.blocks[at - 1],
+                            Block::User { .. } | Block::Notification { .. }
+                        )
+                    {
+                        at -= 1;
+                    }
+                    at
+                } else if self.busy {
+                    self.live_tail_limit()
+                } else {
+                    self.blocks.len()
+                };
+                if insert_at >= self.blocks.len() {
+                    self.push_block(divider);
+                } else {
+                    self.blocks.insert(insert_at, divider);
+                    if insert_at <= self.turn_start_block {
+                        self.turn_start_block += 1;
+                    }
+                    if let Some(queued) = &mut self.queued_prompt {
+                        if queued.first_user_block >= insert_at {
+                            queued.first_user_block += 1;
+                        }
+                    }
+                    for qn in &mut self.queued_notifications {
+                        if qn.block_idx >= insert_at {
+                            qn.block_idx += 1;
+                        }
+                    }
+                    self.transcript_dirty = true;
+                }
             }
             Event::Done { stop, .. } => {
                 // Every notification shown during the run was handed over (or
@@ -7176,7 +7259,8 @@ mod animation_tests {
     }
 
     /// A turn the engine opens on Rune's own notification is drawn as one, by
-    /// the flag the engine sets — and a compaction is a thin line, not a box.
+    /// the flag the engine sets — and a compaction divider sits BEFORE the
+    /// active turn it did not summarise, matching the engine's wire order.
     #[test]
     fn a_notification_turn_and_a_compaction_are_drawn_as_what_they_are() {
         let mut app = App::for_test();
@@ -7186,7 +7270,7 @@ mod animation_tests {
             turn: 3,
             text: Some("<system_notification>Background task bg_1 finished: Completed.</system_notification>".into()),
             notification: true, media: Vec::new(), at: 0,
-});
+        });
         assert!(matches!(
             app.blocks.last(),
             Some(Block::Notification { .. })
@@ -7199,9 +7283,66 @@ mod animation_tests {
             summary: "s".into(),
         });
         assert!(matches!(
-            app.blocks.last(),
-            Some(Block::Divider { text }) if text.contains("turn 2")
+            app.blocks.first(),
+            Some(Block::Divider { text }) if text.contains("turn 2") && text.contains("cmp_1")
         ));
+        assert!(matches!(
+            app.blocks.last(),
+            Some(Block::Notification { .. })
+        ));
+        assert_eq!(app.turn_start_block, 2);
+
+        // Replay must also place the divider between turn 19 and turn 20 even
+        // when `after_message_id` points at turn 20's tool result.
+        let mut replay = App::for_test();
+        let history = vec![
+            serde_json::json!({"id": 10, "turn": 19, "role": "user", "content": "old req", "created_at": 1000}),
+            serde_json::json!({"id": 11, "turn": 19, "role": "assistant", "content": "old ans", "created_at": 2000}),
+            serde_json::json!({"id": 20, "turn": 20, "role": "user", "content": "new req", "created_at": 3000}),
+            serde_json::json!({
+                "id": 21,
+                "turn": 20,
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "name": "inspect_file", "args": "{\"path\":\"a.rs\"}"}],
+                "created_at": 4000
+            }),
+            serde_json::json!({"id": 22, "turn": 20, "role": "tool", "tool_call_id": "c1", "content": "ok", "created_at": 5000}),
+        ];
+        let compactions = vec![serde_json::json!({
+            "id": "cmp_1",
+            "through_id": 11,
+            "through_turn": 19,
+            "created_turn": 20,
+            "after_message_id": 22,
+            "created_at": 6000
+        })];
+        replay.load_history_with_compactions(
+            &history,
+            &[],
+            &serde_json::json!([]),
+            &[],
+            &compactions,
+        );
+        let div_pos = replay
+            .blocks
+            .iter()
+            .position(|b| matches!(b, Block::Divider { text } if text.contains("turn 19") && text.contains("cmp_1")))
+            .expect("compaction divider");
+        let new_user_pos = replay
+            .blocks
+            .iter()
+            .position(|b| matches!(b, Block::User { text, .. } if text == "new req"))
+            .expect("new req user block");
+        let tool_pos = replay
+            .blocks
+            .iter()
+            .position(|b| matches!(b, Block::Tool(_)))
+            .expect("turn 20 tool block");
+        assert!(
+            div_pos < new_user_pos && new_user_pos < tool_pos,
+            "replay order must be cmp_1 divider ({div_pos}) -> new req ({new_user_pos}) -> tool ({tool_pos})"
+        );
     }
 
     /// A new session's first message is stored by the window that wrote it and

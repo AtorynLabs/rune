@@ -168,7 +168,8 @@ impl PaletteItem {
             return lbl.clone();
         }
         match self.subcommand {
-            Some(sub) => format!("/{} {sub}", self.verb),
+            Some(sub) if self.args_hint.is_empty() => format!("/{} {sub}", self.verb),
+            Some(sub) => format!("/{} {sub} {}", self.verb, self.args_hint),
             None if self.args_hint.is_empty() => format!("/{}", self.verb),
             None => format!("/{} {}", self.verb, self.args_hint),
         }
@@ -179,81 +180,122 @@ impl PaletteItem {
     }
 }
 
-fn subcommands_of(verb: &str) -> &'static [(&'static str, &'static str, bool)] {
-    // (name, description, takes_more_args)
+struct SubcommandSpec {
+    name: &'static str,
+    args_hint: &'static str,
+    description: &'static str,
+    max_args: usize,
+}
+
+const fn sub_spec(
+    name: &'static str,
+    args_hint: &'static str,
+    description: &'static str,
+    max_args: usize,
+) -> SubcommandSpec {
+    SubcommandSpec {
+        name,
+        args_hint,
+        description,
+        max_args,
+    }
+}
+
+fn subcommands_of(verb: &str) -> &'static [SubcommandSpec] {
+    const MODE: &[SubcommandSpec] = &[
+        sub_spec("ask", "", "ask before anything runs", 0),
+        sub_spec("auto", "", "work inside workspace with classifier", 0),
+        sub_spec("full", "", "unconfined system access", 0),
+    ];
+    const THEME: &[SubcommandSpec] = &[
+        sub_spec("violet", "", "Cyber Violet theme", 0),
+        sub_spec("cyan", "", "Arcane Cyan theme", 0),
+        sub_spec("amber", "", "Solar Amber theme", 0),
+        sub_spec("prev", "", "previous theme", 0),
+    ];
+    const LOGS: &[SubcommandSpec] = &[
+        sub_spec("all", "", "show info, warnings and errors", 0),
+        sub_spec("warn", "", "show warnings and errors", 0),
+        sub_spec("error", "", "show errors only", 0),
+    ];
+    const THINKING: &[SubcommandSpec] = &[
+        sub_spec("off", "", "disable reasoning override", 0),
+        sub_spec("on", "", "enable reasoning", 0),
+        sub_spec("minimal", "", "minimal reasoning effort", 0),
+        sub_spec("low", "", "low reasoning effort", 0),
+        sub_spec("medium", "", "medium reasoning effort", 0),
+        sub_spec("high", "", "high reasoning effort", 0),
+        sub_spec("max", "", "maximum reasoning effort", 0),
+        sub_spec("xhigh", "", "extra-high reasoning effort", 0),
+    ];
+    const CLASSIFIER: &[SubcommandSpec] = &[
+        sub_spec("status", "", "show active classifier status", 0),
+        sub_spec("on", "", "enable security classifier", 0),
+        sub_spec("off", "", "disable security classifier", 0),
+        sub_spec(
+            "model",
+            "<id|inherit>",
+            "set classifier model (or inherit active model)",
+            1,
+        ),
+        sub_spec("reload", "", "reload CLASSIFIER.md policy", 0),
+    ];
+    const SKILLS: &[SubcommandSpec] = &[
+        sub_spec("list", "", "list available skills", 0),
+        sub_spec("show", "<id>", "inspect one skill by id", 1),
+        sub_spec("reload", "", "reload skill catalog from disk", 0),
+        sub_spec("install", "<path>", "install a skill package", 3),
+        sub_spec("update", "<path>", "update an installed skill", 3),
+    ];
+    const MCP: &[SubcommandSpec] = &[
+        sub_spec("list", "", "list configured MCP servers", 0),
+        sub_spec("status", "", "show connection status of MCP servers", 0),
+        sub_spec("connect", "<id>", "connect an MCP server by id", 1),
+        sub_spec("disconnect", "<id>", "disconnect an MCP server by id", 1),
+        sub_spec(
+            "add",
+            "<id> <url|command|json>",
+            "add an MCP server configuration",
+            130,
+        ),
+        sub_spec("reload", "", "reload and connect enabled MCP servers", 0),
+        sub_spec("validate", "", "validate MCP server configuration", 0),
+        sub_spec("test", "<id>", "test an MCP server connection", 1),
+        sub_spec("login", "<id>", "authenticate an MCP server", 1),
+        sub_spec(
+            "login-status",
+            "<id>",
+            "check MCP server authentication status",
+            1,
+        ),
+        sub_spec("prompts", "<id>", "list prompts on an MCP server", 1),
+        sub_spec(
+            "prompt",
+            "<id> <name> [json]",
+            "invoke an MCP server prompt",
+            3,
+        ),
+        sub_spec(
+            "import",
+            "<path>",
+            "import MCP servers from a configuration file",
+            3,
+        ),
+        sub_spec("approve", "<id>", "approve a shared project MCP server", 1),
+        sub_spec("remove", "<id>", "remove an MCP server configuration", 3),
+        sub_spec("enable", "<id>", "enable an MCP server", 3),
+        sub_spec("disable", "<id>", "disable an MCP server", 3),
+    ];
+    const DETACH: &[SubcommandSpec] = &[sub_spec("all", "", "remove all attached files", 0)];
     match verb {
-        "mode" => &[
-            ("ask", "ask before anything runs", false),
-            ("auto", "work inside workspace with classifier", false),
-            ("full", "unconfined system access", false),
-        ],
-        "theme" => &[
-            ("violet", "Cyber Violet theme", false),
-            ("cyan", "Arcane Cyan theme", false),
-            ("amber", "Solar Amber theme", false),
-            ("prev", "previous theme", false),
-        ],
-        "logs" => &[
-            ("all", "show info, warnings and errors", false),
-            ("warn", "show warnings and errors", false),
-            ("error", "show errors only", false),
-        ],
-        "thinking" => &[
-            ("off", "disable reasoning override", false),
-            ("on", "enable reasoning", false),
-            ("minimal", "minimal reasoning effort", false),
-            ("low", "low reasoning effort", false),
-            ("medium", "medium reasoning effort", false),
-            ("high", "high reasoning effort", false),
-            ("max", "maximum reasoning effort", false),
-            ("xhigh", "extra-high reasoning effort", false),
-        ],
-        "classifier" => &[
-            ("status", "show active classifier status", false),
-            ("on", "enable security classifier", false),
-            ("off", "disable security classifier", false),
-            (
-                "model",
-                "set classifier model (e.g. model provider/id)",
-                true,
-            ),
-            ("reload", "reload CLASSIFIER.md policy", false),
-        ],
-        "skills" => &[
-            ("list", "list available skills", false),
-            ("show", "inspect one skill by id", true),
-            ("reload", "reload skill catalog from disk", false),
-            ("install", "install a skill package", true),
-            ("update", "update an installed skill", true),
-        ],
-        "mcp" => &[
-            ("list", "list configured MCP servers", false),
-            ("status", "show connection status of MCP servers", false),
-            ("connect", "connect an MCP server by id", true),
-            ("disconnect", "disconnect an MCP server by id", true),
-            ("add", "add an MCP server configuration", true),
-            ("reload", "reload and connect enabled MCP servers", false),
-            ("validate", "validate MCP server configuration", false),
-            ("test", "test an MCP server connection", true),
-            ("login", "authenticate an MCP server", true),
-            (
-                "login-status",
-                "check MCP server authentication status",
-                true,
-            ),
-            ("prompts", "list prompts on an MCP server", true),
-            ("prompt", "invoke an MCP server prompt", true),
-            (
-                "import",
-                "import MCP servers from a configuration file",
-                true,
-            ),
-            ("approve", "approve a shared project MCP server", true),
-            ("remove", "remove an MCP server configuration", true),
-            ("enable", "enable an MCP server", true),
-            ("disable", "disable an MCP server", true),
-        ],
-        "detach" => &[("all", "remove all attached files", false)],
+        "mode" => MODE,
+        "theme" => THEME,
+        "logs" => LOGS,
+        "thinking" => THINKING,
+        "classifier" => CLASSIFIER,
+        "skills" => SKILLS,
+        "mcp" => MCP,
+        "detach" => DETACH,
         _ => &[],
     }
 }
@@ -1627,20 +1669,12 @@ fn evaluate_slash_slice(
     if verb_lower.is_empty() || verb_lower.contains('/') {
         return None;
     }
-    let matched: Vec<SlashEntry> = if let Some(exact) = COMMANDS.iter().find(|c| c.0 == verb_lower)
-    {
-        vec![exact]
-    } else if verb_lower.len() >= 2 {
-        COMMANDS
-            .iter()
-            .filter(|c| c.0.starts_with(&verb_lower))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    if matched.is_empty() {
+    // Once a space follows the verb, only an exact command verb matches;
+    // partial prefixes like `/sk akw` or `/mo 1d3` must not keep the palette open.
+    let Some(exact) = COMMANDS.iter().find(|c| c.0 == verb_lower) else {
         return None;
-    }
+    };
+    let matched: Vec<SlashEntry> = vec![exact];
 
     let after_trimmed = raw_after.trim();
     if matched.len() == 1 && matched[0].0 == "attach" && !slice.contains('\n') {
@@ -1678,12 +1712,12 @@ fn evaluate_slash_slice(
             let cmd = matched[0];
             let subs = subcommands_of(cmd.0);
             let mut items = vec![PaletteItem::from_entry(cmd, true)];
-            for &(sub, desc, _) in subs {
+            for spec in subs {
                 items.push(PaletteItem {
                     verb: cmd.0,
-                    args_hint: "",
-                    description: desc,
-                    subcommand: Some(sub),
+                    args_hint: spec.args_hint,
+                    description: spec.description,
+                    subcommand: Some(spec.name),
                     strong: true,
                     custom_label: None,
                     custom_desc: None,
@@ -1715,9 +1749,20 @@ fn evaluate_slash_slice(
             let first = words.next().unwrap_or("");
             let first_lower = first.to_ascii_lowercase();
             let has_more = words.next().is_some();
+            let args_after_sub = {
+                let parsed = runeengine::perm::denylist::tokens(after_trimmed);
+                if parsed.is_empty() {
+                    after_trimmed.split_whitespace().count().saturating_sub(1)
+                } else {
+                    parsed.len().saturating_sub(1)
+                }
+            };
 
             if cmd.0 == "detach" {
-                let is_num = !has_more && first.parse::<usize>().is_ok_and(|n| n > 0);
+                let is_num = !has_more
+                    && !first.is_empty()
+                    && first.chars().all(|c| c.is_ascii_digit())
+                    && first.parse::<usize>().is_ok_and(|n| n > 0);
                 if is_num {
                     items.push(PaletteItem::from_entry(cmd, true));
                     continue;
@@ -1730,10 +1775,7 @@ fn evaluate_slash_slice(
                 && matches!(first_lower.as_str(), "install" | "update"))
                 || (cmd.0 == "mcp" && matches!(first_lower.as_str(), "import" | "add"));
             if is_path_sub {
-                let sub_static = subs
-                    .iter()
-                    .find(|&&(s, _, _)| s == first_lower)
-                    .map(|&(s, _, _)| s);
+                let sub_static = subs.iter().find(|s| s.name == first_lower).map(|s| s.name);
                 if let Some(sub_name) = sub_static {
                     let after_verb_offset = 1 + raw_verb.len();
                     let ws1: usize = slice[after_verb_offset..]
@@ -1862,15 +1904,15 @@ fn evaluate_slash_slice(
                 }
             }
 
-            for &(sub, desc, takes_more) in subs {
-                let exact_sub = sub == first_lower;
-                let prefix_sub = !has_more && sub.starts_with(&first_lower);
-                if (exact_sub && (!has_more || takes_more)) || prefix_sub {
+            for spec in subs {
+                let exact_sub = spec.name == first_lower;
+                let prefix_sub = !has_more && spec.name.starts_with(&first_lower);
+                if (exact_sub && args_after_sub <= spec.max_args) || prefix_sub {
                     items.push(PaletteItem {
                         verb: cmd.0,
-                        args_hint: "",
-                        description: desc,
-                        subcommand: Some(sub),
+                        args_hint: spec.args_hint,
+                        description: spec.description,
+                        subcommand: Some(spec.name),
                         strong: true,
                         custom_label: None,
                         custom_desc: None,
@@ -1900,21 +1942,55 @@ fn freeform_args_valid(verb: &str, after: &str) -> bool {
                     .all(|c| c.is_ascii_digit())
                 && !after.trim_start_matches('#').is_empty()
         }
-        "skill" | "provider" => !after.contains(char::is_whitespace),
+        "skill" => {
+            !after.contains(char::is_whitespace)
+                && after
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | ':'))
+        }
+        "provider" => !after.contains(char::is_whitespace),
         "set" => {
-            // `key=value` or typing key before `=`
-            !after.contains('\n') && (after.contains('=') || !after.contains(char::is_whitespace))
+            if after.contains('\n') {
+                return false;
+            }
+            let (key, has_eq) = match after.split_once('=') {
+                Some((k, _)) => (k, true),
+                None => (after, false),
+            };
+            if key.is_empty()
+                || (!has_eq && after.contains(char::is_whitespace))
+                || !key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            {
+                return false;
+            }
+            let key_lower = key.to_ascii_lowercase();
+            runeengine::settings::configuration::FIELDS.iter().any(|f| {
+                if has_eq {
+                    key_lower == f.key || key_lower.starts_with(&format!("{}.", f.key))
+                } else {
+                    f.key.starts_with(&key_lower) || key_lower.starts_with(&format!("{}.", f.key))
+                }
+            })
         }
         "model" => {
             let mut words = after.split_whitespace();
             let first = words.next().unwrap_or("");
             let second = words.next();
-            match second {
-                None => true,
-                Some(_) => matches!(
+            let third = words.next();
+            match (second, third) {
+                (None, _) => {
+                    !first.is_empty()
+                        && first.chars().all(|c| {
+                            c.is_ascii_alphanumeric() || matches!(c, ':' | '/' | '-' | '_' | '.')
+                        })
+                }
+                (Some(_), None) => matches!(
                     first.to_ascii_lowercase().as_str(),
                     "config" | "configure" | "setup"
                 ),
+                (Some(_), Some(_)) => false,
             }
         }
         "attach" => {
@@ -1925,7 +2001,7 @@ fn freeform_args_valid(verb: &str, after: &str) -> bool {
                     || after.contains("\\ ")
                     || std::path::Path::new(&shellexpand(after)).exists())
         }
-        _ => true,
+        _ => false,
     }
 }
 
@@ -3378,16 +3454,20 @@ impl App {
                                 .split_once(char::is_whitespace)
                                 .map(|(_, r)| r.trim())
                                 .unwrap_or("");
-                            let takes_more = subcommands_of(item.verb)
-                                .iter()
-                                .find(|&&(name, _, _)| name == sub)
-                                .is_some_and(|&(_, _, more)| more);
+                            let sub_spec = subcommands_of(item.verb).iter().find(|s| s.name == sub);
+                            let takes_more = sub_spec.is_some_and(|s| s.max_args > 0);
                             if takes_more && rest_after_sub.is_empty() {
                                 let completed = format!("/{} {sub} ", item.verb);
                                 self.replace_slash_span(start, end, &completed);
-                                let tip = self.usage_tip(item.verb);
-                                if !tip.is_empty() {
-                                    self.note(tip);
+                                if let Some(hint) =
+                                    sub_spec.map(|s| s.args_hint).filter(|h| !h.is_empty())
+                                {
+                                    self.note(format!("Usage: /{} {sub} {hint}", item.verb));
+                                } else {
+                                    let tip = self.usage_tip(item.verb);
+                                    if !tip.is_empty() {
+                                        self.note(tip);
+                                    }
                                 }
                                 return;
                             }
@@ -3640,8 +3720,8 @@ impl App {
         let replacement = if let Some(sub) = item.subcommand {
             let takes_more = subcommands_of(item.verb)
                 .iter()
-                .find(|&&(name, _, _)| name == sub)
-                .is_some_and(|&(_, _, more)| more);
+                .find(|s| s.name == sub)
+                .is_some_and(|s| s.max_args > 0);
             if trailing_space || takes_more {
                 format!("/{} {sub} ", item.verb)
             } else {
@@ -3991,6 +4071,9 @@ impl App {
     fn usage_tip(&self, verb: &str) -> &'static str {
         match verb {
             "attach" => "Usage: /attach <path> · specify a file path or drop files",
+            "skills" => "Usage: /skills [list|show <id>|install <path>|update <path>|reload]",
+            "skill" => "Usage: /skill <id> · inserts @<name> in the composer",
+            "mcp" => "Usage: /mcp [list|status|connect <id>|disconnect <id>|add <id> <url|command|json>|import <path>|prompt <id> <name> [json]|…]",
             "detach" if self.attached.is_empty() => "No files currently attached",
             "detach" => "Usage: /detach <number> or /detach all",
             "set" => "Usage: /set key=value (e.g. /set sampling.temperature=0.7)",
@@ -9802,6 +9885,92 @@ mod tests {
         assert!(app.quit_armed);
         app.on_key(Key::Ctrl('c'), &mut d);
         assert!(app.quit);
+        d.engine.shutdown();
+    }
+
+    #[test]
+    fn subcommand_arg_hints_and_strict_slash_matching() {
+        let mut app = App::for_test();
+        let mut d = test_driver("slash-strict-and-hints");
+
+        // Report 1: `/skills ` shows `<id>` / `<path>` inline in display_name().
+        let skills_items = palette_items("/skills ", 8);
+        let labels: Vec<String> = skills_items.iter().map(PaletteItem::display_name).collect();
+        assert!(
+            labels.iter().any(|l| l == "/skills show <id>"),
+            "expected /skills show <id>, got {labels:?}"
+        );
+        assert!(labels.iter().any(|l| l == "/skills install <path>"));
+        assert!(labels.iter().any(|l| l == "/skills update <path>"));
+
+        let mcp_labels: Vec<String> = palette_items("/mcp ", 5)
+            .iter()
+            .map(PaletteItem::display_name)
+            .collect();
+        assert!(mcp_labels.iter().any(|l| l == "/mcp connect <id>"));
+        assert!(mcp_labels
+            .iter()
+            .any(|l| l == "/mcp add <id> <url|command|json>"));
+        assert!(mcp_labels
+            .iter()
+            .any(|l| l == "/mcp prompt <id> <name> [json]"));
+
+        let cls_labels: Vec<String> = palette_items("/classifier ", 12)
+            .iter()
+            .map(PaletteItem::display_name)
+            .collect();
+        assert!(cls_labels
+            .iter()
+            .any(|l| l == "/classifier model <id|inherit>"));
+
+        assert!(app.usage_tip("skills").contains("show <id>"));
+        assert!(app.usage_tip("mcp").contains("connect <id>"));
+
+        // Selecting `/skills show` inserts space and displays per-subcommand Usage.
+        app.input = "/skills show".into();
+        app.cursor = app.input.len();
+        press(&mut app, &mut d, &[Key::Enter]);
+        assert_eq!(app.input, "/skills show ");
+        assert_eq!(app.status.as_deref(), Some("Usage: /skills show <id>"));
+
+        // Report 2: partial verbs with whitespace must NOT keep palette open.
+        for bogus in [
+            "/sk akw",
+            "/sk list",
+            "/mo 1d3",
+            "/skills show a b",
+            "/mcp connect a b",
+            "/skills show 1 2 3",
+            "/model config a b",
+            "/model a b",
+            "/set akw",
+            "/set foo=bar extra",
+            "/detach +1",
+            "/skill akw!",
+        ] {
+            assert!(
+                palette_items(bogus, bogus.len()).is_empty(),
+                "palette must stay closed for invalid command shape `{bogus}`"
+            );
+        }
+
+        // Valid shapes remain open.
+        for valid in [
+            "/skills show my-skill",
+            "/skills install --scope user ./my-skill",
+            "/mcp connect docs",
+            "/mcp prompt docs greet {}",
+            "/model config anthropic:claude-sonnet-4.5",
+            "/set ui.sidebar=true",
+            "/detach 1",
+            "/detach all",
+        ] {
+            assert!(
+                !palette_items(valid, valid.len()).is_empty(),
+                "palette must remain open for valid command shape `{valid}`"
+            );
+        }
+
         d.engine.shutdown();
     }
 }

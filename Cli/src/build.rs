@@ -206,6 +206,8 @@ pub(crate) struct Readiness {
     pub adopts_owners: bool,
     /// The installed build's own version, when it said so.
     pub version: Option<String>,
+    /// Why the probe failed, when `ok` is `false`.
+    pub reason: Option<String>,
 }
 
 /// Parse the stdout of `rune -upgrade-check`.
@@ -221,6 +223,7 @@ pub(crate) fn parse_upgrade_check(ok: bool, said: &str) -> Readiness {
         ok,
         adopts_owners: ok && said.lines().any(|line| line.trim() == ADOPTS_OWNERS),
         version: if ok { version } else { None },
+        reason: (!ok).then(|| "probe exited unsuccessfully".to_string()),
     }
 }
 
@@ -286,6 +289,7 @@ pub(crate) fn version_of(path: &Path) -> Option<BuildInfo> {
 /// One probe per installed build while it says yes, and one a minute
 /// ([`ASK_AGAIN`]) while it says no: the window asks about every second while
 /// an update is pending.
+#[cfg_attr(test, allow(dead_code))]
 pub(crate) fn ready(path: &Path, db: Option<&Path>) -> bool {
     readiness(path, db).ok
 }
@@ -322,8 +326,14 @@ pub(crate) fn readiness(path: &Path, db: Option<&Path>) -> Readiness {
         if let Some(db) = db {
             probe.arg("-db").arg(db);
         }
-        let Ok(mut child) = probe.stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else {
-            return Readiness::default();
+        let mut child = match probe.stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                return Readiness {
+                    reason: Some(format!("could not start -upgrade-check: {error}")),
+                    ..Readiness::default()
+                };
+            }
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
@@ -334,15 +344,33 @@ pub(crate) fn readiness(path: &Path, db: Option<&Path>) -> Readiness {
                     if let Some(mut out) = child.stdout.take() {
                         let _ = out.read_to_string(&mut said);
                     }
-                    return parse_upgrade_check(status.success(), &said);
+                    let mut readiness = parse_upgrade_check(status.success(), &said);
+                    if !readiness.ok {
+                        readiness.reason = Some(match status.code() {
+                            Some(code) => format!("-upgrade-check exited with code {code}"),
+                            None => "-upgrade-check terminated by signal".to_string(),
+                        });
+                    }
+                    return readiness;
                 }
                 Ok(None) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                _ => {
+                Ok(None) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Readiness::default();
+                    return Readiness {
+                        reason: Some("-upgrade-check timed out after 10s".to_string()),
+                        ..Readiness::default()
+                    };
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Readiness {
+                        reason: Some(format!("could not wait for -upgrade-check: {error}")),
+                        ..Readiness::default()
+                    };
                 }
             }
         }

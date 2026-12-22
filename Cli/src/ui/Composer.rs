@@ -76,7 +76,8 @@ impl App {
                 || self.composition.draft.is_some()
                     && self.input.is_empty()
                     && self.attached.is_empty()
-                    && self.composition.authoritative.has_user_state(),
+                    && (!self.composition.authoritative.text.is_empty()
+                        || !self.composition.authoritative.attachments.is_empty()),
         }
     }
 
@@ -1599,5 +1600,47 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(rebase(&Composer::default(), &a, &b).text, "ba");
+    }
+
+    #[test]
+    fn preference_only_draft_does_not_mark_itself_cleared() {
+        let mut app = App::for_test();
+        app.session = None;
+        app.composition.draft = Some(Draft {
+            token: "tok".into(),
+            project: "/home/user".into(),
+            generation: 0,
+            updated_at: 1,
+            promoted_session: None,
+            composer: Composer {
+                mode: "full".into(),
+                preference_changed: true,
+                ..Default::default()
+            },
+            history: Vec::new(),
+        });
+        app.composition.authoritative = Composer {
+            mode: "full".into(),
+            preference_changed: true,
+            revision: 5,
+            cleared: false,
+            ..Default::default()
+        };
+        app.mode = "full".into();
+        app.input.clear();
+        app.attached.clear();
+
+        let snap = app.composer_snapshot();
+        assert!(
+            !snap.cleared,
+            "an empty draft carrying only mode/preferences must not flip cleared=true and trigger an infinite DraftSave loop"
+        );
+
+        app.composition.authoritative.text = "unsent".into();
+        let cleared_snap = app.composer_snapshot();
+        assert!(
+            cleared_snap.cleared,
+            "clearing text from an authoritative draft must still mark cleared=true"
+        );
     }
 }

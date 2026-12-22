@@ -556,6 +556,8 @@ struct Installed {
     database: Option<std::path::PathBuf>,
     /// After a hand-over could not start, the next try waits until then.
     held_back_until: Option<std::time::Instant>,
+    /// Avoid repeating the same readiness failure notice every 500ms.
+    last_refused: std::cell::Cell<Option<runeengine::platform::FileIdentity>>,
 }
 
 impl Installed {
@@ -574,6 +576,7 @@ impl Installed {
             running,
             database,
             held_back_until: None,
+            last_refused: std::cell::Cell::new(None),
         })
     }
 
@@ -588,11 +591,36 @@ impl Installed {
         let Some(running) = self.running else {
             return false;
         };
-        self.held_back_until
+        if !self
+            .held_back_until
             .is_none_or(|until| std::time::Instant::now() >= until)
-            && runeengine::platform::FileIdentity::of_path(&self.executable)
-                .is_ok_and(|installed| installed != running)
-            && crate::build::ready(&self.executable, self.database.as_deref())
+        {
+            return false;
+        }
+        let Ok(installed) = runeengine::platform::FileIdentity::of_path(&self.executable) else {
+            return false;
+        };
+        if installed == running {
+            self.last_refused.set(None);
+            return false;
+        }
+        let readiness = crate::build::readiness(&self.executable, self.database.as_deref());
+        if readiness.ok {
+            self.last_refused.set(None);
+            return true;
+        }
+        if self.last_refused.get() != Some(installed) {
+            self.last_refused.set(Some(installed));
+            let reason = readiness
+                .reason
+                .as_deref()
+                .unwrap_or("readiness probe failed");
+            eprintln!(
+                "rune: installed build at {} is not ready for live handover: {reason}",
+                self.executable.display()
+            );
+        }
+        false
     }
 
     /// A hand-over could not start: try again in a while, serving meanwhile.

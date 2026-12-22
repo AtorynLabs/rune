@@ -296,7 +296,7 @@ fn persist_prompt_as(
 
 pub fn run(
     rt: &Runtime,
-    st: &SessionState,
+    st: &std::sync::Arc<SessionState>,
     text: &str,
     media: Vec<crate::media::Attachment>,
     committed_turn: Option<i64>,
@@ -311,7 +311,7 @@ pub fn run(
 
 pub fn run_manual_shell(
     rt: &Runtime,
-    st: &SessionState,
+    st: &std::sync::Arc<SessionState>,
     text: &str,
     committed: i64,
 ) -> Result<StopReason> {
@@ -320,7 +320,11 @@ pub fn run_manual_shell(
 
 /// A turn Rune opens itself: a background task ended while nothing was running.
 /// The notification is stored as a context row, never as the user's words.
-pub fn run_notification(rt: &Runtime, st: &SessionState, text: &str) -> Result<StopReason> {
+pub fn run_notification(
+    rt: &Runtime,
+    st: &std::sync::Arc<SessionState>,
+    text: &str,
+) -> Result<StopReason> {
     let _ = rt.limits.config.reload_if_changed();
     let turn = persist_notification(rt, st, text)?;
     start(rt, st, turn, text, true, false)
@@ -394,7 +398,7 @@ pub fn announce_committed(
 
 fn start(
     rt: &Runtime,
-    st: &SessionState,
+    st: &std::sync::Arc<SessionState>,
     mut turn: i64,
     text: &str,
     notification: bool,
@@ -616,7 +620,7 @@ fn finish_run(
 /// frontend sees is decided here exactly once.
 fn settle_turn(
     rt: &Runtime,
-    st: &SessionState,
+    st: &std::sync::Arc<SessionState>,
     turn: i64,
     awaiting_manual_reply: bool,
 ) -> (StopReason, i64) {
@@ -915,7 +919,7 @@ fn queued_batch(mut queued: Vec<super::Queued>) -> (Vec<super::Queued>, Vec<supe
     (queued, rest)
 }
 
-pub fn run_queued(rt: &Runtime, st: &SessionState) -> Result<StopReason> {
+pub fn run_queued(rt: &Runtime, st: &std::sync::Arc<SessionState>) -> Result<StopReason> {
     let _ = rt.limits.config.reload_if_changed();
     let (queued, rest) = queued_batch(take_speakable_steers(st));
     st.requeue_front(rest);
@@ -1072,7 +1076,7 @@ fn same_call(name: &str, args: &serde_json::Value) -> (String, String) {
 
 fn drive(
     rt: &Runtime,
-    st: &SessionState,
+    st: &std::sync::Arc<SessionState>,
     mut turn: i64,
     mut awaiting_manual_reply: bool,
 ) -> Result<(StopReason, i64)> {
@@ -1880,7 +1884,14 @@ fn drive(
         // the compaction is asked for again, so the next request boundary —
         // after the calls — runs it and asks whether to retry if it fails.
         if st.take_compaction() {
-            if let Err(e) = compact::maybe_compact(rt, st, &settings, &system, true) {
+            if !calls.is_empty() {
+                // Start or keep Phase 1 running concurrently while this round's
+                // tool calls classify and execute. `start_parallel_while_busy`
+                // leaves `admission.compact = true`, so the request boundary at
+                // the top of `drive()` still blocks the main model API call
+                // until compaction finishes and commits.
+                compact::start_parallel_while_busy(rt, st, &settings);
+            } else if let Err(e) = compact::maybe_compact(rt, st, &settings, &system, true) {
                 let raw = e.raw_log_payload();
                 super::log::record(
                     rt,
