@@ -1669,10 +1669,23 @@ fn evaluate_slash_slice(
     if verb_lower.is_empty() || verb_lower.contains('/') {
         return None;
     }
-    // Once a space follows the verb, only an exact command verb matches;
-    // partial prefixes like `/sk akw` or `/mo 1d3` must not keep the palette open.
-    let exact = COMMANDS.iter().find(|c| c.0 == verb_lower)?;
-    let matched: Vec<SlashEntry> = vec![exact];
+    let matched: Vec<SlashEntry> = if let Some(exact) = COMMANDS.iter().find(|c| c.0 == verb_lower)
+    {
+        vec![exact]
+    } else if verb_lower.len() >= 2 {
+        // A unique/short prefix may complete when followed by valid arguments
+        // (`/se thinking=true` -> `/set thinking=true`); the argument checks
+        // below reject every candidate whose subcommand/argument shape is wrong.
+        COMMANDS
+            .iter()
+            .filter(|c| c.0.starts_with(&verb_lower))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if matched.is_empty() {
+        return None;
+    }
 
     let after_trimmed = raw_after.trim();
     if matched.len() == 1 && matched[0].0 == "attach" && !slice.contains('\n') {
@@ -1964,13 +1977,44 @@ fn freeform_args_valid(verb: &str, after: &str) -> bool {
                 return false;
             }
             let key_lower = key.to_ascii_lowercase();
-            runeengine::settings::configuration::FIELDS.iter().any(|f| {
+            let session_keys = [
+                "model",
+                "thinking",
+                "effort",
+                "temperature",
+                "top_p",
+                "frequency_penalty",
+                "presence_penalty",
+                "max_output",
+                "stop",
+            ];
+            let base = key_lower
+                .strip_prefix("sampling.")
+                .or_else(|| key_lower.strip_prefix("generation."))
+                .unwrap_or(&key_lower);
+            if session_keys.iter().any(|k| {
                 if has_eq {
-                    key_lower == f.key || key_lower.starts_with(&format!("{}.", f.key))
+                    *k == base
                 } else {
-                    f.key.starts_with(&key_lower) || key_lower.starts_with(&format!("{}.", f.key))
+                    k.starts_with(base)
                 }
-            })
+            }) {
+                return true;
+            }
+            let stripped = key_lower.strip_prefix("config.").unwrap_or(&key_lower);
+            if has_eq {
+                stripped == "model"
+                    || stripped == "classifier.reload"
+                    || runeengine::settings::configuration::FIELDS
+                        .iter()
+                        .any(|f| f.key == stripped)
+            } else {
+                "classifier.reload".starts_with(&key_lower)
+                    || stripped == "model"
+                    || runeengine::settings::configuration::FIELDS
+                        .iter()
+                        .any(|f| f.key.starts_with(stripped))
+            }
         }
         "model" => {
             let mut words = after.split_whitespace();
@@ -9931,20 +9975,24 @@ mod tests {
         assert_eq!(app.input, "/skills show ");
         assert_eq!(app.status.as_deref(), Some("Usage: /skills show <id>"));
 
-        // Report 2: partial verbs with whitespace must NOT keep palette open.
+        // Report 2: invalid subcommand/argument shapes must NOT keep palette open.
         for bogus in [
-            "/sk akw",
-            "/sk list",
-            "/mo 1d3",
+            "/skills akw",
+            "/skills 1d3",
+            "/thinking akw",
+            "/mode akw",
+            "/theme 1d3",
             "/skills show a b",
             "/mcp connect a b",
             "/skills show 1 2 3",
             "/model config a b",
             "/model a b",
             "/set akw",
-            "/set foo=bar extra",
+            "/set foo=bar",
+            "/set a=b c d",
             "/detach +1",
             "/skill akw!",
+            "/provider two words",
         ] {
             assert!(
                 palette_items(bogus, bogus.len()).is_empty(),
@@ -9952,14 +10000,20 @@ mod tests {
             );
         }
 
-        // Valid shapes remain open.
+        // Valid shapes (including prefix completion with valid args) remain open.
         for valid in [
             "/skills show my-skill",
             "/skills install --scope user ./my-skill",
             "/mcp connect docs",
             "/mcp prompt docs greet {}",
             "/model config anthropic:claude-sonnet-4.5",
+            "/model claude-sonnet-4.5",
             "/set ui.sidebar=true",
+            "/set thinking=true",
+            "/set generation.temperature=0.5",
+            "/set sampling.temperature=0.5",
+            "/set classifier.reload=true",
+            "/se thinking=true",
             "/detach 1",
             "/detach all",
         ] {
@@ -9968,6 +10022,9 @@ mod tests {
                 "palette must remain open for valid command shape `{valid}`"
             );
         }
+        let prefixed = palette_items("/se thinking=true", "/se thinking=true".len());
+        assert_eq!(prefixed[0].verb, "set");
+        assert!(prefixed[0].strong);
 
         d.engine.shutdown();
     }
