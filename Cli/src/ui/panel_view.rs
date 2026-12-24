@@ -92,6 +92,16 @@ impl Document {
         }
     }
 
+    /// The rows a keyed part of the document occupies — for a reader that has
+    /// to know where what it is showing sits on screen, such as the Shells
+    /// wheel's 70% line.
+    pub fn span_rows(&self, key: &str) -> Option<Range<usize>> {
+        self.spans
+            .iter()
+            .find(|span| span.key == key)
+            .map(|span| span.rows.clone())
+    }
+
     fn anchor(&self, top: usize, width: usize) -> Option<Anchor> {
         self.spans
             .iter()
@@ -166,6 +176,12 @@ impl PanelView {
 
     pub fn at_latest(&self) -> bool {
         self.at_latest
+    }
+
+    /// The width the panel was last drawn at: a reader that must know where
+    /// what it shows sits on screen builds the same document again with it.
+    pub fn width(&self) -> usize {
+        self.width
     }
 
     pub fn scroll_by(&mut self, up: bool, rows: usize) {

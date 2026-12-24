@@ -101,6 +101,20 @@ impl HostKey {
             let _ = std::fs::remove_file(&self.path);
         }
     }
+
+    /// Put this key back where windows read it. The socket's file can be
+    /// swept out from under a host that is still serving — a `run/` cleared
+    /// by hand, or a clock step that made the sweep take a file of this boot
+    /// for an earlier boot's leftover — and the key file goes with it. The
+    /// host keeps its key and only the file is written again: every
+    /// connection already admitted still holds, and a window arriving anew
+    /// reads the same key.
+    pub fn restore(&self) -> Result<()> {
+        if read_key(&self.path).is_ok_and(|held| self.admits(&held)) {
+            return Ok(());
+        }
+        crate::settings::secrets::atomic_write(&self.path, self.hex.as_bytes())
+    }
 }
 
 /// What a connection's first line says.

@@ -252,6 +252,41 @@ mod navigation;
 #[cfg(test)]
 mod navigation_tests;
 
+/// What the wheel does in the Shells panel, for one session.
+///
+/// `Auto` is the default and reads the screen tick by tick: while the
+/// selected open entry's content still reaches below the 70% line of the
+/// screen the wheel scrolls the screen — a long output has to be readable —
+/// and once it does not, the wheel chooses entries. `Screen` and `Entry`
+/// pin either half of that, cycled by the panel's mode shortcut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShellScroll {
+    #[default]
+    Auto,
+    Screen,
+    Entry,
+}
+
+impl ShellScroll {
+    /// The next mode in the cycle: auto → screen → entry → auto.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Screen,
+            Self::Screen => Self::Entry,
+            Self::Entry => Self::Auto,
+        }
+    }
+
+    /// What the footer and the panel hint call it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "AUTO",
+            Self::Screen => "SCREEN",
+            Self::Entry => "ENTRY",
+        }
+    }
+}
+
 /// One message the engine has not yet said it took: sent from this window, or
 /// queued from another window of the session. Drawn where it was typed until
 /// the engine's `TurnStart` for it, which only recognises it; never sent again
@@ -623,6 +658,10 @@ pub struct App {
     pub shells_detail: Vec<Value>,
     /// Task IDs whose live output boxes are expanded inside `/shells` (multiple open).
     pub shell_open: std::collections::HashSet<String>,
+    /// The Shells panel's wheel mode per session: the mode is the session's
+    /// own, remembered for as long as the session is used and shown in the
+    /// footer only while that panel is open.
+    pub shell_scrolls: std::collections::HashMap<i64, ShellScroll>,
     /// Live and recent sub-agents in this session (`/sub-agent`).
     pub sub_agents: Vec<runeengine::proto::SubAgentSummary>,
     /// Sub-agent ID currently opened in `/sub-agent` detail view.
@@ -2346,6 +2385,7 @@ impl App {
             running_shells: 0,
             shells_detail: Vec::new(),
             shell_open: std::collections::HashSet::new(),
+            shell_scrolls: std::collections::HashMap::new(),
             sub_agents: Vec::new(),
             sub_agent_open: None,
             viewing_sub_agent: None,
@@ -3986,6 +4026,25 @@ impl App {
                 session,
             });
         }
+    }
+
+    /// The wheel mode in force for this session's Shells panel. The mode is
+    /// the session's own: remembered while the session is used, and never
+    /// carried into another one.
+    pub fn shell_scroll(&self) -> ShellScroll {
+        let session = self.session.unwrap_or(0);
+        self.shell_scrolls
+            .get(&session)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// The next mode in the cycle, for the panel's mode shortcut.
+    pub fn cycle_shell_scroll(&mut self) -> ShellScroll {
+        let session = self.session.unwrap_or(0);
+        let slot = self.shell_scrolls.entry(session).or_default();
+        *slot = slot.next();
+        *slot
     }
 
     pub fn refresh_shells(&mut self, d: &mut Driver) {
@@ -6257,6 +6316,32 @@ impl App {
             if matches!(what, Awaiting::Promoted) {
                 self.composition.promote_pending = false;
                 self.composition.promote_started = None;
+                // The promotion was refused, so the message never became the
+                // engine's. What was sent leaves `submitted` and goes back to
+                // the composer — before anything typed since, never instead of
+                // it, the words of a refused prompt the same way
+                // (`Awaiting::Prompt` below). The composer is emptied as the
+                // message goes out, so without this the words would be lost.
+                if let Some(sent) = self.composition.submitted.take() {
+                    if !sent.text.is_empty() {
+                        if self.input.trim().is_empty() {
+                            self.input = sent.text;
+                        } else {
+                            self.input = format!("{}\n{}", sent.text, self.input);
+                        }
+                        self.cursor = self.input.len();
+                    }
+                    for path in &sent.attachments {
+                        if self.attached.iter().any(|file| &file.path == path) {
+                            continue;
+                        }
+                        if let Ok(file) =
+                            runeengine::media::Attachment::at(std::path::Path::new(path))
+                        {
+                            self.attached.push(file);
+                        }
+                    }
+                }
             }
             if let Awaiting::Mode { previous, .. } = &what {
                 self.mode = previous.clone();

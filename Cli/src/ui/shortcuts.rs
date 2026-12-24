@@ -96,6 +96,13 @@ pub const ALL: &[ShortcutDef] = &[
         description: "Toggle faster mouse wheel scrolling",
         kind: Kind::Global("toggle_fast_scroll"),
     },
+    ShortcutDef {
+        id: "cycle_screen_mode",
+        title: "Cycle screen mode",
+        default_chord: "Shift+Tab",
+        description: "Cycle a panel's scroll mode: auto, screen, entry",
+        kind: Kind::Global("cycle_screen_mode"),
+    },
     // Settings -> Models shortcuts (scoped to Models page)
     ShortcutDef {
         id: "refresh_model_catalog",
@@ -491,6 +498,10 @@ fn surface_conflict(id: &str, key: &Key, chord: &str) -> Option<String> {
         Key::Ctrl(c) if c.eq_ignore_ascii_case(&'g') && id != "open_settings" => {
             Some("Ctrl+G is used to open or close Settings.".into())
         }
+        // Shift+Tab belongs to focus, form and Settings tab navigation
+        // everywhere — except as the Shells panel's mode cycle, which is where
+        // the owner wants it and only acts while that panel is open.
+        Key::ShiftTab if id == "cycle_screen_mode" => None,
         Key::ShiftTab => {
             Some("Shift+Tab is used for focus, form, and Settings tab navigation.".into())
         }

@@ -92,10 +92,59 @@ pub(crate) fn expire_adopted(patience: std::time::Duration) {
 }
 
 /// Where a retiring host's socket goes, out of its successor's way.
+/// What a window is told when nothing answers at `path`. The raw
+/// `No such file or directory (os error 2)` named neither the session nor
+/// what is missing (owner, 2026-12-24), and the host's own re-bind
+/// ([`SessionHost::maintain`]) means a host that is still serving puts the
+/// file back — so this is what is left when there is no host at all.
+fn unreachable(error: std::io::Error, path: &std::path::Path) -> String {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => format!(
+            "the session host is not reachable: {} is missing",
+            path.display()
+        ),
+        std::io::ErrorKind::ConnectionRefused => format!(
+            "the session host is not reachable: nothing listens at {}",
+            path.display()
+        ),
+        _ => format!(
+            "the session host is not reachable at {}: {error}",
+            path.display()
+        ),
+    }
+}
+
 fn retired(path: &std::path::Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".retired");
     PathBuf::from(name)
+}
+
+/// Put a listening socket back at `path` after its file vanished, with the
+/// key file beside it: the host keeps its key, so a connection already
+/// admitted still holds and a window arriving anew reads the same key. The
+/// host still holds the session's ownership lock, so nothing else may be
+/// binding there; anything already at the path that answers is not ours to
+/// take, and is left alone.
+fn rebind_socket(
+    path: &std::path::Path,
+    key: &runeengine::access::HostKey,
+) -> std::io::Result<(LocalListener, FileIdentity)> {
+    if FileIdentity::of_entry(path).is_ok() {
+        if runeengine::platform::is_socket(path) && LocalStream::connect(path).is_ok() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                "another listener answers at the session's socket path",
+            ));
+        }
+        // Our own bind's file, left with no listener behind it.
+        let _ = std::fs::remove_file(path);
+    }
+    key.restore()
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let listener = LocalListener::bind(path)?;
+    let identity = FileIdentity::of_entry(path)?;
+    Ok((listener, identity))
 }
 
 pub(crate) fn session_socket_path(session: i64) -> Result<PathBuf, String> {
@@ -118,7 +167,7 @@ fn introduced(
     let mut attempts = 3;
     loop {
         attempts -= 1;
-        let stream = LocalStream::connect(path).map_err(|e| e.to_string())?;
+        let stream = LocalStream::connect(path).map_err(|error| unreachable(error, path))?;
         let introduction =
             runeengine::access::introduce(&stream, path).map_err(|e| e.to_string())?;
         match introduction.answer {
@@ -308,11 +357,20 @@ pub(crate) struct SessionHost {
     /// Where this host listens: the session's socket path, until it retires
     /// and moves out of the way ([`SessionHost::retire`]).
     socket_path: Mutex<PathBuf>,
-    socket_identity: FileIdentity,
+    /// The file this host bound. Shared with the accept loop, which puts a
+    /// fresh socket back at the path after that file vanished and records the
+    /// new identity here — `retire` and `Drop` must recognise their own file.
+    socket_identity: Arc<Mutex<FileIdentity>>,
     ownership: Option<runeengine::lock::Lock>,
     /// The listening socket, for waking the accept loop on the way out — by
     /// the socket, never by its path, which may be gone (`LocalListener::wake`).
-    waker: LocalListener,
+    /// Swapped along with the listener when the accept loop re-binds: a waker
+    /// on the old socket wakes nothing.
+    waker: Arc<Mutex<LocalListener>>,
+    /// Set when the socket's file is gone from under this host; the accept
+    /// loop wakes, puts a fresh socket back at the path and carries on
+    /// ([`SessionHost::maintain`]).
+    rebind: Arc<AtomicBool>,
     accept_thread: Option<std::thread::JoinHandle<()>>,
     forward_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Admits new commands. Cleared by `retire`; commands arriving afterwards
@@ -369,7 +427,8 @@ impl SessionHost {
         self.active.store(false, Ordering::Release);
         let mut path = runeengine::panic::lock(&self.socket_path);
         let retired = retired(&path);
-        if FileIdentity::of_entry(&path).is_ok_and(|entry| entry == self.socket_identity)
+        if FileIdentity::of_entry(&path)
+            .is_ok_and(|entry| entry == *runeengine::panic::lock(&self.socket_identity))
             && std::fs::rename(&*path, &retired).is_ok()
         {
             *path = retired;
@@ -378,6 +437,23 @@ impl SessionHost {
         for child in runeengine::panic::lock(&self.children).iter() {
             child.retire();
         }
+    }
+
+    /// Nothing to do while the socket the windows reach is the one this host
+    /// bound. If its file is gone — a `run/` swept by hand, or a clock step
+    /// that made the sweep take a file of this boot for an earlier boot's —
+    /// say so once, and the accept loop puts a fresh socket back at the path
+    /// instead of the session staying unreachable behind a lock only this
+    /// host holds. Called on every pass of the host's loop: one `stat`.
+    pub(crate) fn maintain(&self) {
+        let path = runeengine::panic::lock(&self.socket_path).clone();
+        if FileIdentity::of_entry(&path)
+            .is_ok_and(|entry| entry == *runeengine::panic::lock(&self.socket_identity))
+        {
+            return;
+        }
+        self.rebind.store(true, Ordering::Release);
+        let _ = runeengine::panic::lock(&self.waker).wake();
     }
 
     /// Wait until every forwarder in the tree has delivered its
@@ -478,8 +554,11 @@ impl SessionHost {
         let key = Arc::new(runeengine::access::HostKey::issue(&path).map_err(|e| e.to_string())?);
         let listener = LocalListener::bind(&path).map_err(|e| e.to_string())?;
         // Kept to wake the accept loop by the socket itself (`Drop`).
-        let waker = listener.try_clone().map_err(|e| e.to_string())?;
-        let socket_identity = FileIdentity::of_entry(&path).map_err(|e| e.to_string())?;
+        let waker = Arc::new(Mutex::new(listener.try_clone().map_err(|e| e.to_string())?));
+        let socket_identity = Arc::new(Mutex::new(
+            FileIdentity::of_entry(&path).map_err(|e| e.to_string())?,
+        ));
+        let rebind = Arc::new(AtomicBool::new(false));
         let links: Arc<Mutex<Vec<Link>>> = Arc::new(Mutex::new(Vec::new()));
         let active = Arc::new(AtomicBool::new(true));
         let alive = Arc::new(AtomicBool::new(true));
@@ -616,14 +695,46 @@ impl SessionHost {
             let next_link = Arc::new(AtomicU64::new(1));
             let unadmitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let key = Arc::clone(&key);
+            let accept_path = path.clone();
+            let socket_identity = Arc::clone(&socket_identity);
+            let waker = Arc::clone(&waker);
+            let rebind = Arc::clone(&rebind);
             std::thread::Builder::new()
                 .name(format!("rune-host-accept-{session}"))
                 .spawn(move || {
-                    for stream in listener.incoming() {
+                    let mut listener = listener;
+                    loop {
+                        let client = match listener.accept() {
+                            Ok(client) => client,
+                            // Woken, and not for a shutdown: the socket's file
+                            // is gone from under this host (`SessionHost::
+                            // maintain`), so a fresh one goes back at the path
+                            // and the session keeps serving. Every accept after
+                            // a wake errors, which is why the listener itself
+                            // is replaced rather than retried.
+                            Err(_) => {
+                                if !active.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                if !rebind.swap(false, Ordering::AcqRel) {
+                                    continue;
+                                }
+                                let Ok((fresh, identity)) = rebind_socket(&accept_path, &key)
+                                else {
+                                    break;
+                                };
+                                *runeengine::panic::lock(&socket_identity) = identity;
+                                let Ok(woken) = fresh.try_clone() else {
+                                    break;
+                                };
+                                *runeengine::panic::lock(&waker) = woken;
+                                listener = fresh;
+                                continue;
+                            }
+                        };
                         if !active.load(Ordering::Acquire) {
                             break;
                         }
-                        let Ok(client) = stream else { continue };
                         let _ =
                             client.set_write_timeout(Some(std::time::Duration::from_millis(500)));
                         // A window that joins asks for the session's view and
@@ -655,6 +766,7 @@ impl SessionHost {
                 socket_identity,
                 ownership: Some(ownership),
                 waker,
+                rebind,
                 accept_thread: Some(accept_thread),
                 forward_thread: Mutex::new(Some(forward_thread)),
                 active,
@@ -922,11 +1034,13 @@ impl Drop for SessionHost {
         runeengine::panic::lock(&self.children).clear();
         // Wake blocking accept, then join before releasing exclusive ownership.
         let path = runeengine::panic::lock(&self.socket_path).clone();
-        let _ = self.waker.wake();
+        let _ = runeengine::panic::lock(&self.waker).wake();
         if let Some(thread) = self.accept_thread.take() {
             let _ = thread.join();
         }
-        if FileIdentity::of_entry(&path).is_ok_and(|entry| entry == self.socket_identity) {
+        if FileIdentity::of_entry(&path)
+            .is_ok_and(|entry| entry == *runeengine::panic::lock(&self.socket_identity))
+        {
             let _ = std::fs::remove_file(&path);
         }
         // Still under the ownership lock: no successor has issued its key.
@@ -1017,6 +1131,62 @@ mod tests {
         }
         assert!(msg_rx.recv_timeout(Duration::from_millis(100)).is_err());
         assert!(!host.has_clients());
+    }
+
+    /// A host whose socket file is swept away under it puts a fresh one back
+    /// at the path instead of serving a session no window can reach. The
+    /// sweep took a live host's socket whenever the clock put its mtime
+    /// before `boot` (session 953, 2026-12-24), and `Host.lock` then kept
+    /// every successor out while every window got `ENOENT`.
+    #[test]
+    fn a_host_whose_socket_file_vanished_puts_a_fresh_one_back() {
+        let session = 987_690;
+        let path = session_socket_path(session).unwrap();
+        let key_path = runeengine::access::key_path(&path);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&key_path);
+        let (msg_tx, _msg_rx) = channel();
+        let (_event_tx, event_rx) = channel();
+        let (host, _ui_rx) = SessionHost::start(session, msg_tx, event_rx).unwrap();
+        assert!(LocalStream::connect(&path).is_ok(), "the host listens");
+
+        // Both files go out from under the running host, as they did in the
+        // incident.
+        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_file(&key_path);
+
+        // What the host's loop does on every pass.
+        host.maintain();
+
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !path.exists() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(path.exists(), "the host did not put its socket back");
+        assert!(key_path.exists(), "the host did not put its key back");
+        assert!(
+            LocalStream::connect(&path).is_ok(),
+            "a window cannot reach the host again"
+        );
+
+        drop(host);
+        assert!(!path.exists(), "the fresh socket was left behind");
+        let _ = std::fs::remove_file(&key_path);
+    }
+
+    /// A window that cannot reach its host is told what is missing, not the
+    /// raw `No such file or directory (os error 2)` (owner, 2026-12-24).
+    #[test]
+    fn a_window_that_cannot_reach_its_host_is_told_what_is_missing() {
+        let session = 987_691;
+        let path = session_socket_path(session).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let Err(error) = SessionClient::connect(session) else {
+            panic!("a window connected to a session that has no host");
+        };
+        assert!(error.contains("not reachable"), "{error}");
+        assert!(error.contains("missing"), "{error}");
+        assert!(!error.contains("os error"), "{error}");
     }
 
     /// Audit R1: a command that reaches a retiring host is refused with a retry

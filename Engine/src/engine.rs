@@ -3667,6 +3667,95 @@ mod tests {
         p
     }
 
+    /// A prompt a promotion commits is consumed from the session's composer,
+    /// and the project's draft does not hand the same words back. Whatever
+    /// survives either store is painted back in front of Enter, and the next
+    /// Enter sends the message a second time (the owner's duplicate turn,
+    /// 2026-12-24).
+    #[test]
+    fn a_promoted_prompt_is_consumed_and_not_handed_back() {
+        let provider = openai_provider("p1", vec![model_with_efforts("model-x")]);
+        let mut t = TestEngine::new("prompt-consume", vec![provider]);
+        let project = t.project("app");
+
+        let file = std::env::temp_dir().join(format!("rune-consume-{}.jpg", std::process::id()));
+        std::fs::write(&file, [0xFFu8, 0xD8, 0xFF, 0xD9]).unwrap();
+        let attachment = crate::media::Attachment::at(&file).expect("attachment reads");
+
+        let (opened, _) = t.send(|id| Command::DraftOpen {
+            id,
+            project: project.clone(),
+            token: None,
+        });
+        let mut draft: crate::store::drafts::Draft =
+            serde_json::from_value(opened["draft"].clone()).unwrap();
+        draft.composer.settings.provider = "p1".into();
+        draft.composer.settings.model = "model-x".into();
+        draft.composer.text = "promote this prompt".into();
+        draft.composer.attachments = vec![attachment.path.clone()];
+
+        let (saved, _) = t.send(|id| Command::DraftSave {
+            id,
+            draft: Box::new(draft.clone()),
+            base: draft.composer.revision,
+            composer: Box::new(draft.composer.clone()),
+        });
+        let draft: crate::store::drafts::Draft =
+            serde_json::from_value(saved["draft"].clone()).unwrap();
+
+        let (promo, _) = t.send(|id| Command::DraftPromote {
+            id,
+            draft: Box::new(draft.clone()),
+        });
+        let session = promo["session"]
+            .as_i64()
+            .expect("promotion names its session");
+        let token = promo["promotion"]
+            .as_str()
+            .expect("promotion carries its token")
+            .to_string();
+        t.send(|id| Command::PromptCommitted { id, session, token });
+
+        // The turn stores the message and consumes the composer on its own
+        // thread; wait for it instead of assuming the order.
+        let mut stored = String::from("never read");
+        for _ in 0..300 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let (value, _) = t.send(|id| Command::ComposerGet { id, session });
+            stored = value["composer"]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            if stored.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            stored.is_empty(),
+            "the session composer kept the sent prompt: {stored:?}"
+        );
+
+        let (after, _) = t.send(|id| Command::DraftOpen {
+            id,
+            project: project.clone(),
+            token: None,
+        });
+        let after: crate::store::drafts::Draft =
+            serde_json::from_value(after["draft"].clone()).unwrap();
+        assert!(
+            after.composer.text.trim().is_empty(),
+            "the project draft handed the sent prompt back: {:?}",
+            after.composer.text
+        );
+        assert!(
+            after.composer.attachments.is_empty(),
+            "the project draft handed the sent attachment back: {:?}",
+            after.composer.attachments
+        );
+
+        let _ = std::fs::remove_file(&file);
+    }
+
     #[test]
     fn session_branch_rename_emits_event_and_session_list_orders_active_first() {
         let mut t = TestEngine::new("branch-rename", Vec::new());

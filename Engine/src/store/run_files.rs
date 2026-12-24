@@ -119,6 +119,30 @@ pub fn sweep(root: &Path, exists: &HashSet<i64>, boot: Option<std::time::SystemT
         let Some(boot) = boot else {
             continue;
         };
+        // A host of this boot may still own these files. `boot` is
+        // `/proc/stat btime` — wall clock minus uptime — so when NTP resyncs
+        // after a crash-reboot and steps the clock forward, `boot` steps with
+        // it and a file created moments after boot reads as older than the
+        // boot it belongs to (the session-953 incident, 2026-12-24: a live
+        // host lost its socket, its key and its empty log this way, and every
+        // new window got `ENOENT` while `Host.lock` still named it the owner).
+        // An older mtime never proves the owner is gone; both locks free does
+        // — the rule `remove_scratch_if_closed` already works by. Both are
+        // taken here and held across the deletions, so a host starting
+        // meanwhile cannot find its socket unlinked under it.
+        let taken = |path: &Path| -> Option<Option<crate::lock::Lock>> {
+            if !path.exists() {
+                return Some(None);
+            }
+            match crate::lock::exclusive(path, crate::lock::Wait::No) {
+                Ok(guard) => Some(Some(guard)),
+                Err(_) => None,
+            }
+        };
+        let (Some(_lease), Some(_host)) = (taken(&lease(root, id)), taken(&host_lock(root, id)))
+        else {
+            continue;
+        };
         let older = |path: &Path| {
             std::fs::symlink_metadata(path)
                 .and_then(|meta| meta.modified())
@@ -249,6 +273,51 @@ mod tests {
         drop(held);
         sweep(&root, &HashSet::new(), None);
         assert!(!socket(&root, 3).exists() && !lease(&root, 3).exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A host holding the session's locks keeps its files even when the clock
+    /// puts them before `boot`: NTP resync after a crash-reboot steps `btime`
+    /// forward, and a socket created moments after boot then reads as older
+    /// than the boot it belongs to (session 953, 2026-12-24). Only once both
+    /// locks are free may the sweep take them.
+    #[test]
+    fn the_sweep_never_takes_what_a_live_host_holds() {
+        let root = home("live-host");
+        for path in [
+            lease(&root, 7),
+            host_lock(&root, 7),
+            socket(&root, 7),
+            key(&root, 7),
+            host_log(&root, 7),
+        ] {
+            touch(&path);
+        }
+        let held_lease = crate::lock::exclusive(&lease(&root, 7), crate::lock::Wait::No).unwrap();
+        let held_host =
+            crate::lock::exclusive(&host_lock(&root, 7), crate::lock::Wait::No).unwrap();
+        // The clock says these files come from an earlier boot.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+
+        sweep(&root, &HashSet::from([7]), Some(later));
+        assert!(
+            socket(&root, 7).exists(),
+            "the sweep took a live host's socket"
+        );
+        assert!(key(&root, 7).exists(), "the sweep took a live host's key");
+        assert!(
+            host_log(&root, 7).exists(),
+            "the sweep took a live host's log"
+        );
+        assert!(
+            lease(&root, 7).exists() && host_lock(&root, 7).exists(),
+            "the sweep took a live host's locks"
+        );
+
+        // The host is gone: what it left behind goes at once, not next boot.
+        drop((held_lease, held_host));
+        sweep(&root, &HashSet::from([7]), Some(later));
+        assert!(!socket(&root, 7).exists() && !key(&root, 7).exists());
         let _ = std::fs::remove_dir_all(root);
     }
 }

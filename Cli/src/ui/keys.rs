@@ -2382,6 +2382,13 @@ impl App {
 
         // Global shortcuts are available from any screen, including modals and prompts.
         match global {
+            // The Shells panel's mode cycle. It acts only while that panel is
+            // open, so Shift+Tab stays focus, form and Settings navigation
+            // everywhere else; the footer shows the mode in force.
+            Some("cycle_screen_mode") if self.panel == Panel::Shells => {
+                self.cycle_shell_scroll();
+                return;
+            }
             Some("cycle_thinking") => {
                 if self.viewing_sub_agent.is_some() {
                     self.sub_agent_readonly_note("thinking");
@@ -3933,6 +3940,13 @@ impl App {
                     // User already sent a second message before the first
                     // promotion ACK returned: queue it cleanly so it ships
                     // as a steer immediately once the new session attaches.
+                    if text.is_empty() && self.attached.is_empty() {
+                        // The first message already left the composer; there
+                        // is nothing here to send. Queueing it anyway would
+                        // ship an empty prompt the moment the session
+                        // attaches.
+                        return;
+                    }
                     let composer = self.composer_snapshot();
                     let media = std::mem::take(&mut self.attached);
                     if !text.is_empty()
@@ -3965,6 +3979,22 @@ impl App {
                 draft.composer = self.composer_snapshot();
                 draft.composer.text = text;
                 self.composition.submitted = Some(draft.composer.clone());
+                // The message leaves the composer now, exactly as it does when
+                // the session already exists: what was sent lives in
+                // `submitted`, so a second Enter finds nothing to send and the
+                // same message cannot go out twice (the owner's duplicate
+                // turn, 2026-12-24 — a second Enter inside the promotion
+                // window queued the very same words and attachments again).
+                // The words come back only if the promotion is refused.
+                self.history_index = None;
+                self.history_draft.clear();
+                self.input.clear();
+                self.input_editor.reset();
+                self.cursor = 0;
+                self.scroll = 0;
+                self.scroll_anchor = None;
+                self.glide = None;
+                std::mem::take(&mut self.attached);
                 self.composition.promote_pending = true;
                 self.composition.promote_started = Some(std::time::Instant::now());
                 self.request(d, Awaiting::Promoted, |id| {
@@ -8468,6 +8498,242 @@ mod tests {
         assert_eq!(app.input, "first message\ntyped since");
     }
 
+    /// The promotion's ack hands the session over: what was already sent
+    /// leaves the composer, its text and its attachments alike. Anything left
+    /// behind stands in front of Enter and is sent a second time (the owner's
+    /// duplicate turn, 2026-12-24).
+    /// Shift+Tab is the Shells panel's mode cycle — auto → screen → entry →
+    /// auto — and acts only while that panel is open, so it stays focus, form
+    /// and Settings navigation everywhere else (owner, 2026-12-24).
+    #[test]
+    fn shift_tab_cycles_the_shells_scroll_mode_only_in_that_panel() {
+        let mut d = test_driver("shells-mode-cycle");
+        let mut app = App::for_test();
+        app.panel = Panel::Shells;
+
+        app.on_key(Key::ShiftTab, &mut d);
+        assert_eq!(app.shell_scroll(), super::super::ShellScroll::Screen);
+        app.on_key(Key::ShiftTab, &mut d);
+        assert_eq!(app.shell_scroll(), super::super::ShellScroll::Entry);
+        app.on_key(Key::ShiftTab, &mut d);
+        assert_eq!(app.shell_scroll(), super::super::ShellScroll::Auto);
+
+        app.panel = Panel::None;
+        app.on_key(Key::ShiftTab, &mut d);
+        assert_eq!(
+            app.shell_scroll(),
+            super::super::ShellScroll::Auto,
+            "Shift+Tab must not cycle outside the Shells panel"
+        );
+    }
+
+    #[test]
+    fn the_promotion_ack_clears_what_was_sent() {
+        let mut d = test_driver("promotion-ack-clears");
+        let mut app = App::for_test();
+        app.session = None;
+
+        let dir = std::env::temp_dir().join(format!("rune-promote-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("attach.jpg");
+        std::fs::write(&file, [0xFFu8, 0xD8, 0xFF, 0xD9]).unwrap();
+        app.attach(std::slice::from_ref(&file), &mut d);
+
+        app.input = "promote this prompt".into();
+        app.cursor = app.input.len();
+        app.composition.submitted = Some(runeengine::store::composer::Composer {
+            text: app.input.clone(),
+            attachments: vec![
+                runeengine::media::Attachment::at(&file)
+                    .expect("attachment reads")
+                    .path,
+            ],
+            ..Default::default()
+        });
+        app.awaiting.insert(17, Awaiting::Promoted);
+        app.on_event(runeengine::proto::Event::Ack {
+            id: 17,
+            ok: true,
+            error: None,
+            data: Some(serde_json::json!({"session": 953, "promotion": "token"})),
+        });
+
+        assert_eq!(app.session, Some(953));
+        assert!(
+            app.input.is_empty(),
+            "the sent text stayed in the composer: {:?}",
+            app.input
+        );
+        assert!(
+            app.attached.is_empty(),
+            "the sent attachment stayed in the composer"
+        );
+
+        d.engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The first message of a new session leaves the composer in place until
+    /// the promotion is acknowledged. A second Enter inside that window — the
+    /// owner pressing Enter again because nothing appeared to happen — must not
+    /// queue the very same words and attachments again: the queue ships them as
+    /// another prompt, and the session runs the same message twice (owner's
+    /// duplicate turn, 2026-12-24).
+    #[test]
+    fn a_second_enter_before_the_promotion_ack_does_not_queue_the_same_message() {
+        let mut d = test_driver("double-enter-promotion");
+        let mut app = App::for_test_with(serde_json::json!({
+            "settings": { "provider": "mimo", "model": "mimo-v2.5-pro" }
+        }));
+        app.session = None;
+
+        let dir = std::env::temp_dir().join(format!("rune-double-enter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        app.project = dir.display().to_string();
+
+        let open = d
+            .call(|id| Command::DraftOpen {
+                id,
+                project: app.project.clone(),
+                token: None,
+            })
+            .expect("a draft opens");
+        let mut draft: runeengine::store::drafts::Draft =
+            serde_json::from_value(open["draft"].clone()).unwrap();
+        // Adopting a draft brings its settings with it; give it the model this
+        // window is configured to send with.
+        draft.composer.settings.provider = "mimo".into();
+        draft.composer.settings.model = "mimo-v2.5-pro".into();
+        app.take_draft(draft, None);
+        assert!(app.composition.draft.is_some());
+
+        let file = dir.join("attach.jpg");
+        std::fs::write(&file, [0xFFu8, 0xD8, 0xFF, 0xD9]).unwrap();
+        app.attach(std::slice::from_ref(&file), &mut d);
+        app.input = "same prompt".into();
+        app.cursor = app.input.len();
+
+        // First Enter: the prompt is on its way, the promotion is pending, and
+        // the message has left the composer — what was sent lives in
+        // `submitted`, so nothing is here for a second Enter to send.
+        let flushed = app.sync_composer(&mut d, true);
+        assert!(
+            flushed,
+            "the flush before submitting failed; status={:?}",
+            app.status
+        );
+        assert!(
+            app.composition.draft.is_some(),
+            "the draft is gone after the flush"
+        );
+        assert_eq!(app.input, "same prompt", "the flush changed the input");
+        app.status = None;
+        press(&mut app, &mut d, &[Key::Enter]);
+        assert!(
+            app.composition.promote_pending,
+            "the promotion is pending; status={:?}",
+            app.status
+        );
+        assert_eq!(
+            app.input, "",
+            "the sent text is still in the composer, ready to be sent again"
+        );
+        assert!(
+            app.attached.is_empty(),
+            "the sent attachment is still in the composer"
+        );
+        assert!(
+            app.composition
+                .submitted
+                .as_ref()
+                .is_some_and(|sent| sent.text == "same prompt"),
+            "the sent message was not kept for a refusal to return"
+        );
+        assert!(app.composition.submits.is_empty(), "nothing queued yet");
+
+        // Second Enter before that ack arrives.
+        press(&mut app, &mut d, &[Key::Enter]);
+        let queued: Vec<String> = app
+            .composition
+            .submits
+            .iter()
+            .map(|submit| submit.text.clone())
+            .collect();
+        assert!(
+            queued.is_empty(),
+            "the same message was queued again and would be sent twice: {queued:?}"
+        );
+
+        d.engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A refused promotion gives the words back: the composer is emptied as
+    /// the message goes out, so the refusal must return them — before
+    /// anything typed since, never instead of it, and the attachment with
+    /// them.
+    #[test]
+    fn a_refused_promotion_returns_its_words_to_the_composer() {
+        let mut d = test_driver("refused-promotion");
+        let mut app = App::for_test_with(serde_json::json!({
+            "settings": { "provider": "mimo", "model": "mimo-v2.5-pro" }
+        }));
+        app.session = None;
+
+        let dir = std::env::temp_dir().join(format!("rune-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("attach.jpg");
+        std::fs::write(&file, [0xFFu8, 0xD8, 0xFF, 0xD9]).unwrap();
+
+        // The message went out and left the composer behind it.
+        app.composition.submitted = Some(runeengine::store::composer::Composer {
+            text: "sent words".into(),
+            attachments: vec![
+                runeengine::media::Attachment::at(&file)
+                    .expect("attachment reads")
+                    .path,
+            ],
+            ..Default::default()
+        });
+        app.composition.promote_pending = true;
+        app.composition.promote_started = Some(std::time::Instant::now());
+        app.awaiting.insert(7, Awaiting::Promoted);
+        // Typed while the promotion was on its way.
+        app.input = "typed since".into();
+        app.cursor = app.input.len();
+
+        app.on_event(runeengine::Event::Ack {
+            id: 7,
+            ok: false,
+            error: Some("invalid: Select a configured model before sending.".into()),
+            data: None,
+        });
+
+        assert!(
+            !app.composition.promote_pending,
+            "the promotion is still pending"
+        );
+        assert!(
+            app.composition.submitted.is_none(),
+            "the refused words were kept out of reach"
+        );
+        assert_eq!(
+            app.input, "sent words\ntyped since",
+            "the refused words did not come back ahead of what was typed since"
+        );
+        assert_eq!(
+            app.attached.len(),
+            1,
+            "the refused attachment did not come back"
+        );
+
+        d.engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn submit_blocked_by_active_dialogs() {
         let mut d = test_driver("submit-dialog-blocked");
@@ -9291,6 +9557,11 @@ mod tests {
             2,
             "second shell opens without closing first"
         );
+        // The wheel walks the list in entry mode — auto would be reading the
+        // two details that are open instead (owner, 2026-12-24).
+        app.cycle_shell_scroll();
+        app.cycle_shell_scroll();
+        assert_eq!(app.shell_scroll(), super::super::ShellScroll::Entry);
         let wheel = Key::Mouse(Mouse {
             kind: Click::WheelUp,
             row: 5,

@@ -30,7 +30,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           - { label: Linux X11 + Wayland Sway, runner: ubuntu-24.04, kind: linux }
@@ -170,11 +170,10 @@ jobs:
 
       - name: Test workspace
         run: |
-          cargo test --workspace --locked --no-fail-fast
+          cargo test --workspace --locked
           rm -rf target/test-tmp && mkdir -p target/test-tmp
 
       - name: PTY fixtures (the windows in a real terminal)
-        if: always()
         timeout-minutes: 40
         run: |
           cargo build --locked -p runecli
@@ -192,7 +191,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           - { arch: x86_64, runner: ubuntu-24.04, libc: gnu }
@@ -294,14 +293,13 @@ jobs:
         # Shorter than the job's limit: a hung test fails this step and its
         # log is kept (libtest names a test running for over 60 seconds).
         timeout-minutes: 40
-        run: cargo test --workspace --locked --no-fail-fast
+        run: cargo test --workspace --locked
 
       - name: PTY fixtures (the windows in a real ConPTY)
         # ConPTY is what Windows Terminal hosts a program in; the fixtures
         # open one through the console API (RuneTerminal.py) and psutil finds
         # the hosts they start. A test tool only, in a throwaway environment:
         # nothing of Rune's.
-        if: always()
         timeout-minutes: 40
         run: |
           python -m venv "$RUNNER_TEMP/pty"
@@ -326,7 +324,6 @@ jobs:
           retention-days: 7
 
       - name: Build release (x64)
-        if: always()
         run: |
           cargo build --release --locked -p runecli
           sha=$(git rev-parse --short=7 HEAD)
@@ -338,7 +335,6 @@ jobs:
           esac
 
       - name: Build release (arm64)
-        if: always()
         run: |
           cargo build --release --locked -p runecli --target aarch64-pc-windows-msvc
           sha=$(git rev-parse --short=7 HEAD)
@@ -352,7 +348,6 @@ jobs:
         run: rm -rf target/test-tmp || true
 
       - name: Save build cache
-        if: always()
         # actions/cache v6.1.0
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
@@ -364,7 +359,6 @@ jobs:
           key: windows-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
 
       - name: Keep the binaries
-        if: always()
         # actions/upload-artifact v7.0.2
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -501,12 +495,11 @@ jobs:
         # Shorter than the job's limit: a hung test fails this step and its
         # log is kept (libtest names a test running for over 60 seconds).
         timeout-minutes: 30
-        run: cargo test --workspace --locked --no-fail-fast
+        run: cargo test --workspace --locked
 
       - name: PTY fixtures (the windows in a real terminal)
         # psutil finds the hosts the fixtures start (macOS has no /proc):
         # a test tool, in a throwaway environment.
-        if: always()
         timeout-minutes: 40
         run: |
           python3 -m venv "$RUNNER_TEMP/pty"
@@ -531,7 +524,6 @@ jobs:
           retention-days: 7
 
       - name: Build release (arm64, x64)
-        if: always()
         run: |
           cargo build --release --locked -p runecli
           cargo build --release --locked -p runecli --target x86_64-apple-darwin
@@ -539,7 +531,6 @@ jobs:
       - name: Run the release builds
         # The Apple silicon build natively, the Intel one under Rosetta: a
         # build that does not start (its signature, a library) fails here.
-        if: always()
         run: |
           /usr/bin/pgrep -q oahd || sudo softwareupdate --install-rosetta --agree-to-license
           sha=$(git rev-parse --short=7 HEAD)
@@ -557,7 +548,6 @@ jobs:
         run: rm -rf target/test-tmp || true
 
       - name: Save build cache
-        if: always()
         # actions/cache v6.1.0
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
@@ -569,7 +559,6 @@ jobs:
           key: macos-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
 
       - name: Keep the binaries
-        if: always()
         # actions/upload-artifact v7.0.2
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

@@ -156,7 +156,14 @@ fn hint(app: &App) -> String {
                 .into()
         }
         Panel::Shells => {
-            "↑↓/wheel choose · Enter live output · PgUp/PgDn scroll output · ctrl+↓ jump to latest · Esc close".into()
+            let chord = super::shortcuts::active_chord(
+                "cycle_screen_mode",
+                &super::runtime_configuration().snapshot(),
+            );
+            format!(
+                "↑↓/wheel choose · {chord} mode ({}) · Enter output · PgUp/PgDn read · ctrl+↓ latest · Esc close",
+                app.shell_scroll().label()
+            )
         }
         // A panel with nothing to choose takes no keys, so the composer is still
         // live underneath it — which is what a person does next after reading
@@ -1663,21 +1670,13 @@ pub fn click_shell(app: &mut App, index: usize, d: &mut Driver) {
     app.panel_view.reveal();
 }
 
+/// The share of the screen the 70% line sits at. Computed as a share, never
+/// as a row count: a reader counts percent, not rows (owner, 2026-12-24).
+const SHELL_SCROLL_LINE: f64 = 0.7;
+
 pub fn wheel(app: &mut App, up: bool, multiplier: usize, d: &mut Driver) {
     if app.panel == Panel::Shells {
-        let rows = shell_entries(app).len();
-        if rows > 0 {
-            let at = app.panel_row.min(rows - 1);
-            let to = if up {
-                at.saturating_sub(multiplier)
-            } else {
-                (at + multiplier).min(rows - 1)
-            };
-            if to != app.panel_row {
-                app.panel_row = to;
-                app.panel_view.reveal();
-            }
-        }
+        shells_wheel(app, up, multiplier);
         return;
     }
     if app.panel == Panel::Logs
@@ -1692,6 +1691,87 @@ pub fn wheel(app: &mut App, up: bool, multiplier: usize, d: &mut Driver) {
         let rows = (super::runtime_configuration().number("ui.scroll_lines") as usize).max(1);
         app.panel_view
             .scroll_by(up, rows.saturating_mul(multiplier));
+    }
+}
+
+/// The Shells wheel under the mode in force ([`super::ShellScroll`]).
+///
+/// `Auto` reads the screen: while the selected open entry's content still
+/// reaches below the 70% line the wheel scrolls the screen — a long output
+/// has to be readable at all — and the tick that brings it above the line
+/// moves the selection too, so there is no dead tick between reading it and
+/// moving on. An open entry that is not on screen leaves nothing to read, so
+/// the wheel chooses instead. `Screen` and `Entry` pin each half; ↑↓ always
+/// chooses, whatever the mode.
+fn shells_wheel(app: &mut App, up: bool, multiplier: usize) {
+    use super::ShellScroll;
+    let entries = shell_entries(app);
+    if entries.is_empty() {
+        return;
+    }
+    let at = app.panel_row.min(entries.len() - 1);
+    let width = app.panel_view.width();
+    let viewport = app.panel_view.drawn_viewport.max(1);
+    let doc = document(app, width);
+    let len = doc.sink.lines.len();
+    let top = len
+        .saturating_sub(viewport)
+        .saturating_sub(app.panel_view.scroll);
+    // A share of the screen, not a count of rows.
+    let line = (viewport as f64 * SHELL_SCROLL_LINE) as usize;
+    let mode = app.shell_scroll();
+
+    let reaches_below = |top: usize| -> bool {
+        let id = &entries[at].task_id;
+        if !app.shell_open.contains(id.as_str()) {
+            return false;
+        }
+        let Some(span) = doc.span_rows(&format!("shell:{id}")) else {
+            return false;
+        };
+        let on_screen = span.start < top + viewport && span.end > top;
+        on_screen && span.end.saturating_sub(top) > line
+    };
+
+    let screen = match mode {
+        ShellScroll::Screen => true,
+        ShellScroll::Entry => false,
+        ShellScroll::Auto => reaches_below(top),
+    };
+
+    if screen {
+        let step = super::runtime_configuration()
+            .number("ui.scroll_lines")
+            .max(1) as usize
+            * multiplier;
+        app.panel_view.scroll_by(up, step);
+        if mode == ShellScroll::Auto {
+            let moved = len
+                .saturating_sub(viewport)
+                .saturating_sub(app.panel_view.scroll);
+            if !reaches_below(moved) {
+                choose_shell(app, up, multiplier, entries.len());
+            }
+        }
+        return;
+    }
+    choose_shell(app, up, multiplier, entries.len());
+}
+
+/// Move the Shells selection, keeping the chevron where the reader can see it.
+fn choose_shell(app: &mut App, up: bool, multiplier: usize, rows: usize) {
+    if rows == 0 {
+        return;
+    }
+    let at = app.panel_row.min(rows - 1);
+    let to = if up {
+        at.saturating_sub(multiplier)
+    } else {
+        (at + multiplier).min(rows - 1)
+    };
+    if to != app.panel_row {
+        app.panel_row = to;
+        app.panel_view.reveal();
     }
 }
 
@@ -2518,11 +2598,15 @@ mod tests {
         let initial_top = app.panel_view.top(Panel::Shells, &doc, 80, 18);
         assert_eq!(initial_top, 0);
 
-        // Wheel/↑↓ belong to the shell list (chevron centred like Settings ›
-        // Models), not to scrolling the open output document.
+        // Auto reads the screen first: the open output reaches below the 70%
+        // line, so the wheel scrolls it — reading it is the point — while ↑↓
+        // still belong to the shell list.
         wheel(&mut app, false, 3, &mut d);
         let after_wheel = app.panel_view.top(Panel::Shells, &doc, 80, 18);
-        assert_eq!(after_wheel, 0, "wheel must not scroll the document");
+        assert!(
+            after_wheel > 0,
+            "auto must scroll the screen while the open output reaches below the line: {after_wheel}"
+        );
 
         assert!(key(&mut app, &Key::Down, &mut d));
         let after_down = app.panel_view.top(Panel::Shells, &doc, 80, 18);
@@ -2567,6 +2651,11 @@ mod tests {
             })
             .collect();
         app.shell_open.insert("bg_0".into());
+        // The chevron's own contract lives in entry mode: pin it there, and the
+        // wheel chooses while the detail stays open.
+        app.cycle_shell_scroll();
+        app.cycle_shell_scroll();
+        assert_eq!(app.shell_scroll(), super::super::ShellScroll::Entry);
         let doc = document(&app, 80);
         let top0 = app.panel_view.top(Panel::Shells, &doc, 80, 14);
         let focus_row =
@@ -2586,6 +2675,122 @@ mod tests {
         assert!(
             app.shell_open.contains("bg_0"),
             "open detail survives moving selection"
+        );
+    }
+
+    /// Auto reads the screen: while the selected open entry's content reaches
+    /// below the 70% line the wheel scrolls the screen — the output has to be
+    /// readable at all — and the tick that brings it above the line moves the
+    /// selection too, so there is no dead tick between reading it and moving
+    /// on (owner, 2026-12-24).
+    #[test]
+    fn shells_auto_scrolls_the_screen_until_the_open_content_is_above_the_line() {
+        let mut d = super::super::test_driver("shells-auto-scroll");
+        let mut app = configured();
+        app.panel = Panel::Shells;
+        app.shells_detail = (0..3)
+            .map(|i| {
+                json!({
+                    "task_id": format!("bg_{i}"),
+                    "pid": 2000 + i,
+                    "command": "echo long",
+                    "out_file": format!("/tmp/auto_{i}.txt"),
+                    "started_at": 1000 + i,
+                    "finished_at": null,
+                    "status": "running",
+                    "exit_code": null,
+                    "tail": (0..40).map(|n| format!("auto{i} line {n}")).collect::<Vec<_>>().join("\n"),
+                    "shell": "Bash",
+                    "prompt": "$"
+                })
+            })
+            .collect();
+        app.shell_open.insert("bg_0".into());
+        app.panel_row = 0;
+        let viewport = 14;
+        let doc = document(&app, 80);
+        let top0 = app.panel_view.top(Panel::Shells, &doc, 80, viewport);
+
+        // The content reaches below the line: the wheel scrolls the screen and
+        // leaves the selection where it is.
+        wheel(&mut app, false, 3, &mut d);
+        let doc = document(&app, 80);
+        let scrolled = app.panel_view.top(Panel::Shells, &doc, 80, viewport);
+        assert!(
+            scrolled > top0,
+            "auto must scroll the screen while the open content reaches below the line: {scrolled}"
+        );
+        assert_eq!(
+            app.panel_row, 0,
+            "the selection must not move while the content reaches below the line"
+        );
+
+        // Keep reading: once the content has passed above the line, the wheel
+        // chooses instead — and the tick that got it there already did.
+        let mut ticks = 0;
+        while app.panel_row == 0 && ticks < 60 {
+            wheel(&mut app, false, 3, &mut d);
+            ticks += 1;
+        }
+        assert!(
+            app.panel_row > 0,
+            "auto never handed over to choosing once the content was above the line"
+        );
+    }
+
+    /// Screen and entry pin each half of auto: screen scrolls and never
+    /// chooses, entry chooses and never scrolls — whatever is open, wherever
+    /// it sits (owner, 2026-12-24).
+    #[test]
+    fn shells_screen_and_entry_modes_pin_each_half() {
+        let mut d = super::super::test_driver("shells-pinned-modes");
+        let mut app = configured();
+        app.panel = Panel::Shells;
+        app.shells_detail = (0..4)
+            .map(|i| {
+                json!({
+                    "task_id": format!("bg_{i}"),
+                    "pid": 3000 + i,
+                    "command": "echo hi",
+                    "out_file": format!("/tmp/pin_{i}.txt"),
+                    "started_at": 1000 + i,
+                    "finished_at": null,
+                    "status": "running",
+                    "exit_code": null,
+                    "tail": (0..40).map(|n| format!("pin{i} line {n}")).collect::<Vec<_>>().join("\n"),
+                    "shell": "Bash",
+                    "prompt": "$"
+                })
+            })
+            .collect();
+        app.shell_open.insert("bg_0".into());
+        app.panel_row = 0;
+        let viewport = 14;
+        let doc = document(&app, 80);
+        let top0 = app.panel_view.top(Panel::Shells, &doc, 80, viewport);
+
+        // Screen: scrolls, never chooses.
+        app.cycle_shell_scroll();
+        assert_eq!(app.shell_scroll(), super::super::ShellScroll::Screen);
+        wheel(&mut app, false, 3, &mut d);
+        let doc = document(&app, 80);
+        let scrolled = app.panel_view.top(Panel::Shells, &doc, 80, viewport);
+        assert!(
+            scrolled > top0,
+            "screen mode must scroll the screen: {scrolled}"
+        );
+        assert_eq!(app.panel_row, 0, "screen mode must not move the selection");
+
+        // Entry: chooses, never scrolls — even with the content still below
+        // the line, which is exactly what auto would be reading.
+        app.cycle_shell_scroll();
+        assert_eq!(app.shell_scroll(), super::super::ShellScroll::Entry);
+        let before = app.panel_view.scroll;
+        wheel(&mut app, false, 3, &mut d);
+        assert_eq!(app.panel_row, 3, "entry mode must move the selection");
+        assert_eq!(
+            app.panel_view.scroll, before,
+            "entry mode must not scroll the screen"
         );
     }
 

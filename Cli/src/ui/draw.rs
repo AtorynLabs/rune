@@ -6296,15 +6296,29 @@ fn state_line(app: &App, cols: usize) -> String {
     }
     version_candidates.push(full_local);
     version_candidates.push(compact_local);
-    let fast_slot = format!("{ACCENT}[Fast scroll]{RESET}");
-    let mut candidates: Vec<String> = Vec::with_capacity(version_candidates.len() + 1);
-    if app.fast_scroll {
-        for cand in version_candidates {
-            candidates.push(format!("{fast_slot} {cand}"));
+    // The Shells panel's scroll mode is that panel's own and is shown only
+    // while it is open; with fast scroll on, one slot carries both, each
+    // named for what it belongs to.
+    let slot = if app.panel == Panel::Shells {
+        let shells = format!("Shells {}", app.shell_scroll().label());
+        if app.fast_scroll {
+            format!("{ACCENT}[Fast scroll + {shells}]{RESET}")
+        } else {
+            format!("{ACCENT}[{shells}]{RESET}")
         }
-        candidates.push(fast_slot);
+    } else if app.fast_scroll {
+        format!("{ACCENT}[Fast scroll]{RESET}")
     } else {
+        String::new()
+    };
+    let mut candidates: Vec<String> = Vec::with_capacity(version_candidates.len() + 1);
+    if slot.is_empty() {
         candidates = version_candidates;
+    } else {
+        for cand in version_candidates {
+            candidates.push(format!("{slot} {cand}"));
+        }
+        candidates.push(slot);
     }
     let chosen = candidates
         .into_iter()
@@ -17105,6 +17119,27 @@ mod tests {
         app.session = Some(2);
         let stamp_s2 = sidebar_stamp(&app, 40, 22);
         assert_ne!(stamp_s1, stamp_s2);
+    }
+
+    /// The Shells panel's scroll mode is named in the footer while that panel
+    /// is open, and shares the slot with fast scroll when both are on; outside
+    /// the panel neither is shown (owner, 2026-12-24).
+    #[test]
+    fn state_line_names_the_shells_scroll_mode_while_that_panel_is_open() {
+        let mut app = test_app();
+        app.panel = Panel::Shells;
+        let plain = ansi::plain(&state_line(&app, 140));
+        assert!(plain.contains("[Shells AUTO]"), "{plain}");
+
+        app.fast_scroll = true;
+        let plain = ansi::plain(&state_line(&app, 140));
+        assert!(plain.contains("[Fast scroll + Shells AUTO]"), "{plain}");
+
+        // Only while that panel is open.
+        app.panel = Panel::None;
+        let plain = ansi::plain(&state_line(&app, 140));
+        assert!(!plain.contains("Shells"), "{plain}");
+        assert!(plain.contains("[Fast scroll]"), "{plain}");
     }
 
     #[test]

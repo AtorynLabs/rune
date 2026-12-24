@@ -290,6 +290,10 @@ pub fn detached(
     let mut handed_tasks = Vec::new();
     let mut departed = Departed::default();
     while let Some(ref host) = driver.host {
+        // The socket the windows reach must still be this host's file: one
+        // `stat` a pass, and a fresh socket goes back at the path if the old
+        // one was swept away under a host that is still serving.
+        host.maintain();
         // A turn in flight is waited out, and so is a provider or catalogue
         // worker — joined only after the windows were told to reconnect, it
         // could outlast their patience. A background task is not waited out:
