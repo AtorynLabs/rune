@@ -1185,7 +1185,13 @@ mod tests {
             panic!("a window connected to a session that has no host");
         };
         assert!(error.contains("not reachable"), "{error}");
-        assert!(error.contains("missing"), "{error}");
+        // Unix says the socket file is missing; Windows reports a pipe with
+        // nothing listening. Both name the path, neither leaks `os error`.
+        assert!(
+            error.contains("missing") || error.contains("nothing listens"),
+            "{error}"
+        );
+        assert!(error.contains(&path.display().to_string()), "{error}");
         assert!(!error.contains("os error"), "{error}");
     }
 
