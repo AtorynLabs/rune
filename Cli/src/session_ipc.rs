@@ -518,16 +518,31 @@ impl SessionHost {
         // or a new one: the session is never without an owner in between.
         let ownership = match adopted(session) {
             Some(handed) => handed,
-            None => match runeengine::lock::exclusive(
-                &path.with_extension("Host.lock"),
-                runeengine::lock::Wait::No,
-            ) {
-                Ok(lock) => lock,
-                Err(runeengine::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    return Err(NotStarted::Owned)
+            None => {
+                // A momentary holder of the session's ownership lock — the
+                // `run/` sweep, a scratch folder being cleared — is gone in
+                // moments. Only a holder that keeps it is another host. Giving
+                // up on the first refusal read a sweep as a host: the new
+                // host stepped aside, the window waited for a host that was
+                // never coming, and the session stayed unreachable until the
+                // 30 second timeout (Windows CI, session 1, 2026-12-24).
+                let lock_path = path.with_extension("Host.lock");
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                loop {
+                    match runeengine::lock::exclusive(&lock_path, runeengine::lock::Wait::No) {
+                        Ok(lock) => break lock,
+                        Err(runeengine::Error::Io(e))
+                            if e.kind() == std::io::ErrorKind::WouldBlock =>
+                        {
+                            if std::time::Instant::now() >= deadline {
+                                return Err(NotStarted::Owned);
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(e) => return Err(NotStarted::Failed(e.to_string())),
+                    }
                 }
-                Err(e) => return Err(NotStarted::Failed(e.to_string())),
-            },
+            }
         };
         if let Ok(found) = FileIdentity::of_entry(&path) {
             if !runeengine::platform::is_socket(&path) || LocalStream::connect(&path).is_ok() {
@@ -1540,6 +1555,38 @@ mod tests {
     /// exec, the next host takes it over while any other host is refused. A
     /// number that is not the lock is neither taken nor closed, and a lock no
     /// host takes is let go.
+    /// A host that starts while something else holds the session's ownership
+    /// lock for a moment — the `run/` sweep, a scratch folder being cleared —
+    /// waits that holder out instead of stepping aside as if another host
+    /// owned the session. Windows CI, 2026-12-24: the sweep took the lock
+    /// just as the host asked for it, the host exited "already has a host",
+    /// and the window waited 30 seconds for a host that was never coming.
+    #[test]
+    fn a_host_waits_out_a_transient_holder_of_its_ownership_lock() {
+        let session = 987_692;
+        let path = session_socket_path(session).unwrap();
+        let lock = path.with_extension("Host.lock");
+        let _ = std::fs::remove_file(&path);
+        let held = runeengine::lock::exclusive(&lock, runeengine::lock::Wait::No).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(held);
+        });
+        let (msg_tx, _msg_rx) = channel();
+        let (_event_tx, event_rx) = channel();
+        let started = SessionHost::start(session, msg_tx, event_rx);
+        release.join().unwrap();
+        let host = match started {
+            Ok((host, _ui_rx)) => host,
+            Err(error) => panic!("a transient holder was taken for another host: {error}"),
+        };
+        assert!(
+            LocalStream::connect(&path).is_ok(),
+            "the host that waited out the holder must be listening"
+        );
+        drop(host);
+    }
+
     #[test]
     fn a_sessions_ownership_is_handed_on_and_never_lapses() {
         use runeengine::lock::{exclusive, Wait};

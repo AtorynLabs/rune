@@ -130,6 +130,25 @@ pub fn sweep(root: &Path, exists: &HashSet<i64>, boot: Option<std::time::SystemT
         // — the rule `remove_scratch_if_closed` already works by. Both are
         // taken here and held across the deletions, so a host starting
         // meanwhile cannot find its socket unlinked under it.
+        let older = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .and_then(|meta| meta.modified())
+                .is_ok_and(|at| at < boot)
+        };
+        let log = host_log(root, id);
+        let log_old_empty =
+            || older(&log) && std::fs::metadata(&log).is_ok_and(|meta| meta.len() == 0);
+        let stale = |path: &Path| older(path);
+        // Nothing to clear: do not touch the locks at all. A lock taken for
+        // nothing is a lock a starting host can meet and mistake for another
+        // host's (Windows CI, 2026-12-24).
+        if ![socket(root, id), key(root, id), carried(root, id)]
+            .iter()
+            .any(|path| stale(path))
+            && !log_old_empty()
+        {
+            continue;
+        }
         let taken = |path: &Path| -> Option<Option<crate::lock::Lock>> {
             if !path.exists() {
                 return Some(None);
@@ -143,18 +162,14 @@ pub fn sweep(root: &Path, exists: &HashSet<i64>, boot: Option<std::time::SystemT
         else {
             continue;
         };
-        let older = |path: &Path| {
-            std::fs::symlink_metadata(path)
-                .and_then(|meta| meta.modified())
-                .is_ok_and(|at| at < boot)
-        };
+        // Again, under the locks: a host that started between the look and
+        // the lock has its own files now, and they are not older than it.
         for path in [socket(root, id), key(root, id), carried(root, id)] {
-            if older(&path) {
+            if stale(&path) {
                 let _ = std::fs::remove_file(path);
             }
         }
-        let log = host_log(root, id);
-        if older(&log) && std::fs::metadata(&log).is_ok_and(|meta| meta.len() == 0) {
+        if log_old_empty() {
             let _ = std::fs::remove_file(log);
         }
     }
