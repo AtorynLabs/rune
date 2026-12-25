@@ -48,14 +48,23 @@ workflows:
         script: |
           set -e
           export PATH="$HOME/.cargo/bin:$PATH"
-          # The MCP fixture runs under Rune's sandbox, which grants reads of
-          # /usr, /Library, /opt — not of a pyenv/home Python. A venv made
-          # from the default python3 on this image points its base
-          # interpreter under $HOME, and the server died before answering
-          # (Codemagic, 2026-12-25: "connection closed: discover response").
-          # The system python3 lives under /usr and /Library.
-          py=/usr/bin/python3
-          [ -x "$py" ] || py=/opt/homebrew/bin/python3
+          echo "default python3: $(command -v python3) ($(python3 --version 2>&1))"
+          # Rune's MCP sandbox grants reads of /usr, /Library, /opt — not of
+          # $HOME, where Codemagic's default python3 (pyenv) and the venv
+          # live: the fixture's interpreter must be a Python under an allowed
+          # root, and 3.11+ for tomllib (RuneModelConnectionsPTY). Homebrew's
+          # python at /opt/homebrew is both. A venv made from /usr/bin/python3
+          # reports its own path as _base_executable (CLT stub), which the
+          # sandbox refuses too.
+          py=""
+          for cand in /opt/homebrew/bin/python3 /opt/homebrew/bin/python3.13 /opt/homebrew/bin/python3.12 /opt/homebrew/bin/python3.11 /opt/homebrew/opt/python@3.12/bin/python3.12 /opt/homebrew/opt/python@3.13/bin/python3.13 /usr/local/bin/python3 /Library/Frameworks/Python.framework/Versions/Current/bin/python3 /Library/Frameworks/Python.framework/Versions/3.*/bin/python3; do
+            if [ -x "$cand" ] && "$cand" -c 'import tomllib' >/dev/null 2>&1; then py="$cand"; break; fi
+          done
+          if [ -z "$py" ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install python@3.12
+            py=/opt/homebrew/bin/python3.12
+          fi
+          echo "PTY python: $py ($("$py" --version 2>&1))"
           "$py" -m venv "$HOME/pty"
           "$HOME/pty/bin/python" -c 'import sys; print("base:", getattr(sys, "_base_executable", None) or sys.executable)'
           "$HOME/pty/bin/python" -m pip install --quiet psutil==7.0.0
