@@ -112,7 +112,8 @@ with tempfile.TemporaryDirectory(prefix="ProductHelp-", dir=BASE) as temp:
     assert any(s["name"] == "mine" for s in listed["skills"])
     assert (upgraded / "rune.toml").read_text() == choices
     assert "Keep this." in (personal / "SKILL.md").read_text()
-    assert json.loads((upgraded / "version.json").read_text())["version"] == current_format
+    marker = json.loads((upgraded / "version.json").read_text())
+    assert marker.get("format", marker["version"]) == current_format
     assert not (upgraded / "master.key").exists()
     print("PASS format19 upgrade preserves user choices and personal skills")
 

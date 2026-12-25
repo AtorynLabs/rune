@@ -840,15 +840,44 @@ fn an_old_home_is_upgraded_by_the_first_command_that_touches_it() {
     assert!(!home.join("sessions").exists());
     let config = std::fs::read_to_string(home.join("rune.toml")).unwrap();
     assert!(config.contains("[inspect_file]"), "{config}");
+    let marker: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join("version.json")).unwrap()).unwrap();
     assert_eq!(
-        std::fs::read_to_string(home.join("version.json")).unwrap(),
-        format!(r#"{{"version":{}}}"#, runeengine::upgrade::VERSION)
+        marker["version"].as_u64(),
+        Some(runeengine::upgrade::MIN_READER_VERSION as u64)
+    );
+    assert_eq!(
+        marker
+            .get("format")
+            .and_then(|v| v.as_u64())
+            .unwrap_or_else(|| marker["version"].as_u64().unwrap()),
+        runeengine::upgrade::VERSION as u64
+    );
+    assert_eq!(
+        marker
+            .get("min_reader")
+            .and_then(|v| v.as_u64())
+            .unwrap_or_else(|| marker["version"].as_u64().unwrap()),
+        runeengine::upgrade::MIN_READER_VERSION as u64
     );
 
+    // Non-breaking future format (min_reader <= this build's VERSION) opens cleanly.
+    std::fs::write(
+        home.join("version.json"),
+        format!(
+            r#"{{"version":{},"format":99,"min_reader":{}}}"#,
+            runeengine::upgrade::MIN_READER_VERSION,
+            runeengine::upgrade::MIN_READER_VERSION
+        ),
+    )
+    .unwrap();
+    assert!(rune(&["-upgrade-check"]).status.success());
+
+    // Breaking future format (min_reader > this build's VERSION, or legacy version:99) is refused.
     std::fs::write(home.join("version.json"), r#"{"version":99}"#).unwrap();
     let refused = rune(&["-storage"]);
     assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("newer Rune"));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("reader format 99"));
     assert!(!rune(&["-upgrade-check"]).status.success());
 }
 

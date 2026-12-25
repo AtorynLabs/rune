@@ -499,6 +499,51 @@ fn a_newer_home_is_refused_and_left_alone() {
     assert_eq!(tree(&store), before);
 }
 
+#[test]
+fn non_breaking_marker_stays_readable_by_older_readers_and_heals_legacy_marker() {
+    let store = temp("compat-marker");
+    // Fresh home writes version=MIN_READER_VERSION (31) so shipped 0.13.1 accepts it,
+    // while format=VERSION (32) prevents re-running step 32 on current builds.
+    prepare(&store, &store, &[], &mut |_| {}).unwrap();
+    let raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(store.join(MARKER)).unwrap()).unwrap();
+    assert_eq!(raw["version"], MIN_READER_VERSION);
+    assert_eq!(raw["format"], VERSION);
+    assert_eq!(raw["min_reader"], MIN_READER_VERSION);
+    assert_eq!(state(&store, &store).unwrap(), State::Current);
+    assert!(!pending(&store).unwrap());
+
+    // A future non-breaking format with min_reader <= VERSION is Current (no error).
+    std::fs::write(
+        store.join(MARKER),
+        format!(
+            r#"{{"version":{MIN_READER_VERSION},"format":99,"min_reader":{MIN_READER_VERSION}}}"#
+        ),
+    )
+    .unwrap();
+    assert_eq!(state(&store, &store).unwrap(), State::Current);
+    check(&store, &store).unwrap();
+
+    // A future breaking format with min_reader > VERSION is refused.
+    std::fs::write(
+        store.join(MARKER),
+        format!(r#"{{"version":{MIN_READER_VERSION},"format":99,"min_reader":99}}"#),
+    )
+    .unwrap();
+    assert_eq!(state(&store, &store).unwrap(), State::Newer(99));
+    assert!(check(&store, &store).is_err());
+
+    // Legacy single-field {"version": 32} heals to dual-field marker on next start.
+    std::fs::write(store.join(MARKER), format!(r#"{{"version":{VERSION}}}"#)).unwrap();
+    assert_eq!(state(&store, &store).unwrap(), State::Current);
+    prepare(&store, &store, &[], &mut |_| {}).unwrap();
+    let healed: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(store.join(MARKER)).unwrap()).unwrap();
+    assert_eq!(healed["version"], MIN_READER_VERSION);
+    assert_eq!(healed["format"], VERSION);
+    assert_eq!(healed["min_reader"], MIN_READER_VERSION);
+}
+
 /// The readiness check a running build asks of an installed one changes
 /// nothing, and refuses what the upgrade could not finish.
 #[test]

@@ -33,9 +33,9 @@ fn homes(db: Option<&Path>) -> Result<(PathBuf, PathBuf), String> {
 pub(crate) fn adopt(db: Option<&Path>) -> Result<(), String> {
     let (store, settings) = homes(db)?;
     if let State::Newer(version) = upgrade::state(&store, &settings).map_err(|e| e.to_string())? {
-        // A newer build's home is refused as it is; going back would not help.
+        // A newer build's breaking home is refused as it is; going back would not help.
         return Err(format!(
-            "this Rune home was written by a newer Rune (format {version}); this build reads format {}",
+            "this Rune home requires reader format {version}; this build reads up to format {}",
             upgrade::VERSION
         ));
     }
@@ -157,8 +157,9 @@ pub(crate) fn check(db: Option<&Path>) -> Result<(), String> {
     println!("ready");
     println!("{ADOPTS_OWNERS}");
     println!("version {}", runeengine::DISPLAY_VERSION);
-    // The format it brings a home to — read by the release's dry run.
+    // The format it brings a home to, and the minimum reader that can open it.
     println!("format {}", upgrade::VERSION);
+    println!("min-reader {}", upgrade::MIN_READER_VERSION);
     Ok(())
 }
 

@@ -75,26 +75,82 @@ mod v7;
 mod v8;
 mod v9;
 
-/// The home format this build reads.
+/// The highest home migration format this build writes and knows how to run.
 pub const VERSION: u32 = 32;
+
+/// The lowest reader format that can still read a home written by this build
+/// without losing data or failing on unknown fields.
+///
+/// Format 32 only removes retired `capabilities.projects.*.disabled_skills`
+/// from `rune.toml`; SQLite `SCHEMA_VERSION` (22) and every JSONL record shape
+/// stay identical to format 31 (`0.12.9`–`0.13.1`). Keeping `MIN_READER_VERSION`
+/// at `31` lets users freely roll back to older `31`-era binaries (even ones
+/// already shipped that only inspect `version.json`'s `"version"` integer).
+/// Only bump `MIN_READER_VERSION` for genuine breaking storage changes.
+pub const MIN_READER_VERSION: u32 = 31;
 
 const MARKER: &str = "version.json";
 const LOCK: &str = "run/Upgrade.lock";
 const ACTIVE: &str = "run/Upgrade.active";
 
-#[derive(Debug, Serialize, Deserialize)]
+/// On-disk `version.json` marker designed for both already-shipped older
+/// binaries and forward-compatible newer ones (Delta Lake / Expand-Contract):
+///
+/// - `version`: set to `min_reader` so older binaries that only read `version`
+///   accept non-breaking homes cleanly and still hard-refuse breaking ones.
+/// - `format`: the highest migration step actually applied to this home.
+///   Absent in legacy markers, in which case it equals `version`.
+/// - `min_reader`: explicit minimum reader format required to open this home.
+///   Absent in legacy markers, in which case it equals `format`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct Marker {
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    format: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    min_reader: Option<u32>,
+}
+
+impl Marker {
+    fn for_step(step: u32) -> Self {
+        let min_reader = min_reader_for(step);
+        Self {
+            version: min_reader,
+            format: (step != min_reader).then_some(step),
+            min_reader: (step != min_reader).then_some(min_reader),
+        }
+    }
+
+    fn applied_format(self) -> u32 {
+        self.format.unwrap_or(self.version)
+    }
+
+    fn required_reader(self) -> u32 {
+        self.min_reader.unwrap_or_else(|| self.applied_format())
+    }
+}
+
+/// Minimum compatible reader format after applying migrations through `step`.
+///
+/// Keep non-breaking migrations pinned to the previous reader floor so users
+/// can downgrade freely without triggering `"newer Rune"` rejections.
+fn min_reader_for(step: u32) -> u32 {
+    if step == VERSION {
+        MIN_READER_VERSION
+    } else {
+        step
+    }
 }
 
 /// Where a home stands against this build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
-    /// Written in this build's format (or nothing written yet).
+    /// Readable by this build (current format, or newer non-breaking format
+    /// whose `min_reader` <= [`VERSION`]).
     Current,
     /// Written by an older build: an upgrade from this version is due.
     Older(u32),
-    /// Written by a newer build than this one.
+    /// Requires a newer reader than this build (`min_reader > VERSION`).
     Newer(u32),
 }
 
@@ -119,17 +175,24 @@ pub enum Progress {
 /// told apart by its shape), or by the engine alone — which never writes
 /// anything a later format would not find — or not at all.
 pub fn state(store: &Path, settings: &Path) -> Result<State> {
-    let version = match marked(store)? {
-        Some(version) => version,
-        None if v2::written_by_version_1(store) || v2::configured_by_version_1(settings) => 1,
+    let marker = match read_marker(store)? {
+        Some(marker) => marker,
+        None if v2::written_by_version_1(store) || v2::configured_by_version_1(settings) => {
+            return Ok(State::Older(1));
+        }
         // Written by the engine alone, which writes nothing a later format
         // would not find, or not written at all.
-        None => VERSION,
+        None => return Ok(State::Current),
     };
-    Ok(match version.cmp(&VERSION) {
-        std::cmp::Ordering::Less => State::Older(version),
-        std::cmp::Ordering::Equal => State::Current,
-        std::cmp::Ordering::Greater => State::Newer(version),
+    let required = marker.required_reader();
+    if required > VERSION {
+        return Ok(State::Newer(required));
+    }
+    let applied = marker.applied_format();
+    Ok(if applied < VERSION {
+        State::Older(applied)
+    } else {
+        State::Current
     })
 }
 
@@ -139,22 +202,24 @@ pub fn pending(store: &Path) -> Result<bool> {
     if store.join(ACTIVE).exists() {
         return Ok(true);
     }
-    Ok(match marked(store)? {
-        Some(version) => version < VERSION,
+    Ok(match read_marker(store)? {
+        Some(marker) => marker.required_reader() <= VERSION && marker.applied_format() < VERSION,
         None => v2::written_by_version_1(store),
     })
 }
 
-fn marked(store: &Path) -> Result<Option<u32>> {
+fn read_marker(store: &Path) -> Result<Option<Marker>> {
     match std::fs::read(store.join(MARKER)) {
-        Ok(bytes) => Ok(Some(
-            serde_json::from_slice::<Marker>(&bytes)
-                .map_err(|e| Error::invalid(format!("{}: {e}", store.join(MARKER).display())))?
-                .version,
-        )),
+        Ok(bytes) => Ok(Some(serde_json::from_slice::<Marker>(&bytes).map_err(
+            |e| Error::invalid(format!("{}: {e}", store.join(MARKER).display())),
+        )?)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+fn marked(store: &Path) -> Result<Option<u32>> {
+    Ok(read_marker(store)?.map(Marker::applied_format))
 }
 
 /// Bring the home up to this build, waiting for every process of a previous
@@ -411,7 +476,8 @@ fn validate(text: &str) -> Result<()> {
 
 fn newer(version: u32) -> Error {
     Error::invalid(format!(
-        "this Rune home was written by a newer Rune (format {version}); this build reads format {VERSION}"
+        "this Rune home requires reader format {version}; this build reads up to format {}",
+        VERSION
     ))
 }
 
@@ -621,9 +687,20 @@ impl Refusal {
     }
 }
 
-/// An untouched home is this build's from the start.
+/// An untouched home is this build's from the start. Also normalizes a legacy
+/// single-field `{"version": VERSION}` marker (written by an earlier build of
+/// the same format before `min_reader` existed) so already-released older
+/// readers can open this non-breaking home cleanly.
 fn mark_fresh(store: &Path) -> Result<()> {
-    if store.join(MARKER).exists() {
+    if let Some(existing) = read_marker(store)? {
+        let want = Marker::for_step(VERSION);
+        if existing.applied_format() == VERSION
+            && existing.format.is_none()
+            && existing.min_reader.is_none()
+            && existing != want
+        {
+            write_marker(store, VERSION)?;
+        }
         return Ok(());
     }
     std::fs::create_dir_all(store)?;
@@ -633,7 +710,7 @@ fn mark_fresh(store: &Path) -> Result<()> {
 fn write_marker(store: &Path, version: u32) -> Result<()> {
     crate::settings::secrets::atomic_write(
         &store.join(MARKER),
-        &serde_json::to_vec(&Marker { version })?,
+        &serde_json::to_vec(&Marker::for_step(version))?,
     )
 }
 
