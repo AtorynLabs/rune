@@ -78,9 +78,15 @@ mod tests {
         dir.join("held.lock")
     }
 
-    /// A child that has not reached its `exec` yet: forked, then (when
-    /// `closing`) doing what every child of Rune's does first, then waiting.
-    fn child_still_starting(closing: bool) -> libc::pid_t {
+    /// A child that has not reached its `exec` yet: forked, then doing what
+    /// every child of Rune's does first, then waiting.
+    ///
+    /// Even the control child closes the noted locks: a child that skipped
+    /// it also kept copies of every other test's noted lock open at the fork
+    /// and held them while it slept, failing those tests in parallel
+    /// (Codemagic, 2026-12-25: `a child of Rune's held a lock its parent let
+    /// go`). Its own lock is never noted, so its copy still holds.
+    fn child_still_starting() -> libc::pid_t {
         let (read, write) = {
             let mut fds = [0; 2];
             assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
@@ -89,9 +95,7 @@ mod tests {
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0);
         if pid == 0 {
-            if closing {
-                close_in_child();
-            }
+            close_in_child();
             unsafe {
                 libc::write(write, b"x".as_ptr().cast(), 1);
                 libc::sleep(5);
@@ -121,7 +125,7 @@ mod tests {
         let path = lock_file("control");
         let held = File::create(&path).unwrap();
         held.lock().unwrap();
-        let child = child_still_starting(false);
+        let child = child_still_starting();
         drop(held);
         let busy = File::open(&path).unwrap().try_lock().is_err();
         end(child);
@@ -135,7 +139,7 @@ mod tests {
         let held = File::create(&path).unwrap();
         held.lock().unwrap();
         let note = keep_from_children(&held);
-        let child = child_still_starting(true);
+        let child = child_still_starting();
         drop(note);
         drop(held);
         let free = File::open(&path).unwrap().try_lock().is_ok();
