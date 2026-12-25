@@ -12,6 +12,10 @@ on:
         description: "Run only the Windows sandbox probe"
         type: boolean
         default: false
+      macos_github:
+        description: "Also run the macOS jobs on GitHub (WarpBuild runner; needs a GitHub Organization)"
+        type: boolean
+        default: false
 
 # Least privilege: read-only by default; the tag-only GitHub Release job gets
 # contents: write + actions: read. No deployment, live credentials, or
@@ -35,7 +39,10 @@ jobs:
         include:
           - { label: Linux X11 + Wayland Sway, runner: ubuntu-24.04, kind: linux }
           - { label: Windows WinForms + UIA + CDP, runner: windows-2025, kind: windows }
-          - { label: macOS CoreGraphics FFI + CDP, runner: warp-macos-26-arm64-6x, kind: macos }
+          # The macOS GUI + CDP E2E needs a macOS runner; the WarpBuild
+          # runner only works for GitHub Organizations, so on this personal
+          # repository the macOS gate runs on Codemagic (codemagic.yaml)
+          # and this job stays Linux + Windows.
     defaults:
       run:
         shell: bash
@@ -115,12 +122,6 @@ jobs:
 
       - name: Run real GUI & Browser E2E on Windows (WinForms + UIA + PrintWindow + Chrome/Edge CDP)
         if: matrix.kind == 'windows'
-        run: |
-          cargo test -p runeengine --test computer_use_gui_e2e --locked -- --ignored --nocapture
-          cargo test -p runeengine --test computer_use_exhaustive_e2e --locked -- --ignored --nocapture
-
-      - name: Run real GUI & Browser E2E on macOS (CoreGraphics FFI + TCC Truth + Chrome CDP)
-        if: matrix.kind == 'macos'
         run: |
           cargo test -p runeengine --test computer_use_gui_e2e --locked -- --ignored --nocapture
           cargo test -p runeengine --test computer_use_exhaustive_e2e --locked -- --ignored --nocapture
@@ -441,11 +442,14 @@ jobs:
 
   # The same gate on a real macOS: macOS 26 on Apple silicon; the Intel
   # build made beside it. It joins the release matrix: version tags,
-  # `rune/*` archives and manual full runs (macOS minutes cost ten times
-  # Linux's, so ordinary pushes do not run it).
+  # `rune/*` archives and manual full runs that ask for it with the
+  # `macos_github` input (macOS minutes cost ten times Linux's, so ordinary
+  # pushes do not run it). The runner is WarpBuild's, which only accepts
+  # GitHub Organizations; on this personal repository the macOS gate runs
+  # on Codemagic instead (codemagic.yaml, workflow macos-gate).
   macos:
     name: macOS (arm64 gate, x64 build)
-    if: ${{ (github.event_name == 'workflow_dispatch' && !inputs.probe) || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/rune/') }}
+    if: ${{ (github.event_name == 'workflow_dispatch' && !inputs.probe && inputs.macos_github == true) || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/rune/') }}
     runs-on: warp-macos-26-arm64-6x
     # Billed ten times over: a hung test must not run long (its step stops
     # at 30 minutes; the rest is building).
