@@ -310,12 +310,41 @@ fn format_status_markdown(data: &Value) -> String {
             }
         }
         if let Some(sum) = a["summary"].as_str().filter(|s| !s.trim().is_empty()) {
-            lines.push(format!("- Summary: {}", sum.trim()));
+            let trimmed = sum.trim();
+            let shown = if trimmed.len() > 8_000 {
+                let end = trimmed.floor_char_boundary(8_000);
+                format!(
+                    "{}\n  … (truncated from {} bytes; full report is in the worker log/session)",
+                    &trimmed[..end],
+                    trimmed.len()
+                )
+            } else {
+                trimmed.to_string()
+            };
+            lines.push(format!("- Summary: {shown}"));
         }
         if let Some(logs) = a["recent_logs"].as_array().filter(|l| !l.is_empty()) {
-            let log_items: Vec<&str> = logs.iter().filter_map(Value::as_str).collect();
+            let log_items: Vec<String> = logs
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| {
+                    if s.len() > 400 {
+                        let end = s.floor_char_boundary(400);
+                        format!("{}…", &s[..end])
+                    } else {
+                        s.to_string()
+                    }
+                })
+                .collect();
             if !log_items.is_empty() {
-                lines.push(format!("- Recent logs: {}", log_items.join(" | ")));
+                let joined = log_items.join(" | ");
+                let capped = if joined.len() > 6_000 {
+                    let end = joined.floor_char_boundary(6_000);
+                    format!("{}… [truncated]", &joined[..end])
+                } else {
+                    joined
+                };
+                lines.push(format!("- Recent logs: {capped}"));
             }
         }
         blocks.push(lines.join("\n"));

@@ -2385,7 +2385,7 @@ impl App {
             // The Shells panel's mode cycle. It acts only while that panel is
             // open, so Shift+Tab stays focus, form and Settings navigation
             // everywhere else; the footer shows the mode in force.
-            Some("cycle_screen_mode") if self.panel == Panel::Shells => {
+            Some("cycle_screen_mode") if self.panel == Panel::Shells && !self.searching() => {
                 self.cycle_shell_scroll();
                 return;
             }
@@ -3877,9 +3877,8 @@ impl App {
         // runs before the panel is dismissed, so an input this view refuses
         // leaves the reader exactly where they were.
         if let Some(action) = self.sub_agent_readonly_refusal(&text) {
-            self.input.clear();
-            self.input_editor.reset();
-            self.cursor = 0;
+            // Keep the shared orchestrator draft untouched so returning to the
+            // orchestrator preserves everything the user composed.
             self.sub_agent_readonly_note(&action);
             return;
         }
@@ -9918,12 +9917,12 @@ mod tests {
             app.status
         );
 
-        // Blocked free-text chat shows read-only notice
+        // Blocked free-text chat shows read-only notice and preserves shared draft
         app.clear_status();
         app.input = "hello worker".into();
         app.cursor = app.input.len();
         app.submit(&mut d);
-        assert!(app.input.is_empty());
+        assert_eq!(app.input, "hello worker");
         assert!(app.status.as_deref().unwrap_or("").contains("chat input"));
 
         // Blocked shortcut (cycle_mode / cycle_thinking) shows read-only notice
@@ -9995,7 +9994,10 @@ mod tests {
         app.cursor = app.input.len();
         app.submit(&mut d);
         assert_eq!(app.panel, Panel::Logs, "refused chat closed the panel");
-        assert!(app.input.is_empty());
+        assert_eq!(
+            app.input, "hello worker",
+            "refused chat must preserve the shared composer draft"
+        );
         assert!(app.status.as_deref().unwrap_or("").contains("chat input"));
 
         // So is a command outside the whitelist, naming itself in the notice.
@@ -10092,7 +10094,7 @@ mod tests {
     }
 
     #[test]
-    fn sub_agent_view_preserves_orchestrator_draft_attachments_and_blocks_overwrite() {
+    fn sub_agent_view_shares_orchestrator_draft_and_keeps_refused_submit_text() {
         let mut d = super::super::test_driver("sub-agent-draft-keep");
         let mut app = App::for_test();
         app.session = Some(7);
@@ -10108,33 +10110,36 @@ mod tests {
         });
 
         app.open_sub_agent_view("sa_1".into(), &mut d);
-        assert!(
-            app.input.is_empty(),
-            "sub-agent view opens with empty input"
+        assert_eq!(
+            app.input, "keep this orchestrator draft",
+            "sub-agent view shares the live orchestrator draft"
         );
-        assert!(
-            app.attached.is_empty(),
-            "orchestrator attachments stay hidden in sub-agent view"
+        assert_eq!(app.cursor, 9);
+        assert_eq!(
+            app.attached.len(),
+            1,
+            "orchestrator attachments stay visible in the shared composer"
         );
-        // Switching to another sub-agent must not overwrite the stashed draft.
+        // Switching to another sub-agent keeps the shared draft intact.
         app.open_sub_agent_view("sa_2".into(), &mut d);
-        // Typing a refused message or command inside sub-agent view must never
-        // sync empty text onto the orchestrator host draft.
-        app.input = "hello worker".into();
+        assert_eq!(app.input, "keep this orchestrator draft");
+        // Typing while inside sub-agent view stays linked to the shared draft,
+        // and submitting chat is refused without clearing the user's words.
+        app.input.push_str(" + note");
         app.cursor = app.input.len();
         app.submit(&mut d);
-        assert!(app.input.is_empty());
-        assert!(app.sync_composer(&mut d, false));
+        assert_eq!(app.input, "keep this orchestrator draft + note");
+        app.composition.urgent = true;
+        app.sync_composer(&mut d, false);
         assert!(
             app.awaiting
                 .values()
-                .all(|what| !matches!(what, Awaiting::ComposerEdit)),
-            "sub-agent view must never send ComposerEdit overwriting orchestrator draft"
+                .any(|what| matches!(what, Awaiting::ComposerEdit)),
+            "edits in the shared composer sync to the orchestrator draft"
         );
 
         app.exit_sub_agent_view(true, &mut d);
-        assert_eq!(app.input, "keep this orchestrator draft");
-        assert_eq!(app.cursor, 9);
+        assert_eq!(app.input, "keep this orchestrator draft + note");
         assert_eq!(app.history_draft, "older history draft");
         assert_eq!(app.attached.len(), 1);
         assert_eq!(app.attached[0].name, "spec.md");

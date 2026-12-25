@@ -2606,14 +2606,20 @@ fn change_sub_agent_membership(app: &mut App, d: &mut Driver, provider: &str, id
 }
 
 /// Apply the staged pool in one write, re-checking every active worker first.
+/// Leaves `SubAgentModels` only when the change is accepted and valid; when
+/// refused (e.g. active worker using the model), stays on the page.
 fn apply_sub_agent_draft(app: &mut App, d: &mut Driver) {
     let Some(draft) = app.preferences.sub_agent_draft.clone() else {
+        app.preferences.back();
+        settle(app);
         notice(app, "No pending sub-agent model changes.", Tone::Good);
         return;
     };
     let saved = sub_agent_pool(app);
     if draft == saved {
         app.preferences.sub_agent_draft = None;
+        app.preferences.back();
+        settle(app);
         notice(app, "No pending sub-agent model changes.", Tone::Good);
         return;
     }
@@ -2644,6 +2650,7 @@ fn apply_sub_agent_draft(app: &mut App, d: &mut Driver) {
     let count = draft.len();
     app.preferences.sub_agent_draft = None;
     save_sub_agent_pool(app, &draft, d);
+    app.preferences.back();
     settle(app);
     notice(
         app,
@@ -2679,7 +2686,7 @@ fn sub_agent_model_rows(app: &App) -> Vec<Row> {
                     &format!("{}. {mark} {p}:{id}", idx + 1),
                     state.into(),
                 )
-                .help("Space/Enter stages enable/disable · Del/Backspace removes (staged while enabled)"),
+                .help("Space/Enter stages enable/disable · Del removes (staged while enabled)"),
             );
         }
     }
@@ -6334,11 +6341,14 @@ fn key_inner(app: &mut App, key: &Key, keyboard: bool, d: &mut Driver) -> bool {
                     }
                 }
             }
-            Key::Delete | Key::Backspace if focus == ModelFocus::List => {
+            Key::Backspace if focus == ModelFocus::List => {
+                // Only Delete removes an entry from ADDED MODELS, never Backspace.
+                return true;
+            }
+            Key::Delete if focus == ModelFocus::List => {
                 if let Some(row) = rs.get(app.preferences.location.row) {
                     let target = match &row.kind {
-                        Kind::SubAgentToggle { provider, id }
-                        | Kind::SubAgentAdd { provider, id } => {
+                        Kind::SubAgentToggle { provider, id } => {
                             Some((provider.clone(), id.clone()))
                         }
                         _ => None,
@@ -7395,16 +7405,17 @@ pub fn open(app: &mut App, row: &Row, d: &mut Driver) {
         }
         Kind::SubAgentApply => apply_sub_agent_draft(app, d),
         Kind::SubAgentCancel => {
-            if app.preferences.sub_agent_draft.is_none() {
-                notice(app, "No pending sub-agent model changes.", Tone::Good);
-            } else {
-                app.preferences.sub_agent_draft = None;
-                settle(app);
+            let discarded = app.preferences.sub_agent_draft.take().is_some();
+            app.preferences.back();
+            settle(app);
+            if discarded {
                 notice(
                     app,
                     "Discarded pending sub-agent model changes.",
                     Tone::Good,
                 );
+            } else {
+                notice(app, "No pending sub-agent model changes.", Tone::Good);
             }
         }
     }
@@ -13869,7 +13880,8 @@ mod tests {
             "staged on the page"
         );
 
-        // Apply (always on the page) commits the staged pool in one write.
+        // Apply (always on the page) commits the staged pool in one write and
+        // returns to Generation once valid.
         let apply_idx = rows(&app)
             .iter()
             .position(|r| r.kind == Kind::SubAgentApply)
@@ -13881,8 +13893,15 @@ mod tests {
             json!([{"provider": "9router", "id": "bzl/gpt-5.4", "enabled": true}])
         );
         assert!(app.preferences.sub_agent_draft.is_none());
+        assert_eq!(
+            app.preferences.location.page,
+            Page::Generation,
+            "valid Apply must return to Generation"
+        );
 
-        // Cancel with nothing staged says so instead of claiming a discard.
+        // Re-enter SubAgentModels; Cancel with nothing staged says so and returns to Generation.
+        app.preferences.navigate(Page::SubAgentModels);
+        app.preferences.location.focus = ModelFocus::List;
         let cancel_idx = rows(&app)
             .iter()
             .position(|r| r.kind == Kind::SubAgentCancel)
@@ -13894,16 +13913,26 @@ mod tests {
             .notice
             .as_ref()
             .is_some_and(|n| n.text.contains("No pending sub-agent model changes")));
+        assert_eq!(
+            app.preferences.location.page,
+            Page::Generation,
+            "Cancel must return to Generation"
+        );
 
-        // Stage a disable, then Cancel discards it.
+        // Re-enter, stage a disable, then Cancel discards it and returns to Generation.
+        app.preferences.navigate(Page::SubAgentModels);
+        app.preferences.location.focus = ModelFocus::List;
         let toggle_idx = rows(&app)
             .iter()
             .position(|r| matches!(r.kind, Kind::SubAgentToggle { .. }))
             .unwrap();
         app.preferences.location.row = toggle_idx;
-        app.preferences.location.focus = ModelFocus::List;
         key(&mut app, &Key::Enter, &mut d);
         assert!(app.preferences.sub_agent_draft.is_some());
+        let cancel_idx = rows(&app)
+            .iter()
+            .position(|r| r.kind == Kind::SubAgentCancel)
+            .unwrap();
         app.preferences.location.row = cancel_idx;
         key(&mut app, &Key::Enter, &mut d);
         assert!(app.preferences.sub_agent_draft.is_none());
@@ -13912,6 +13941,13 @@ mod tests {
             json!([{"provider": "9router", "id": "bzl/gpt-5.4", "enabled": true}]),
             "Cancel discards the staged change"
         );
+        assert_eq!(
+            app.preferences.location.page,
+            Page::Generation,
+            "Cancel after staging must return to Generation"
+        );
+        app.preferences.navigate(Page::SubAgentModels);
+        app.preferences.location.focus = ModelFocus::List;
 
         // Active sub-agent guard: while a worker runs on bzl/gpt-5.4, neither
         // disabling nor removing is allowed — and it is a warning, not a red
@@ -14006,7 +14042,12 @@ mod tests {
             app.preferences.sub_agent_draft.is_some(),
             "the refused stage survives for later"
         );
-        // The worker finishes; Apply now commits the staged disable.
+        assert_eq!(
+            app.preferences.location.page,
+            Page::SubAgentModels,
+            "refused Apply must stay on SubAgentModels"
+        );
+        // The worker finishes; Apply now commits the staged disable and returns to Generation.
         app.sub_agents[0].status = "done".into();
         app.preferences.location.row = apply_idx;
         key(&mut app, &Key::Enter, &mut d);
@@ -14014,23 +14055,48 @@ mod tests {
             app.settings["configuration"]["sub_agent"]["models"],
             json!([{"provider": "9router", "id": "bzl/gpt-5.4", "enabled": false}])
         );
+        assert_eq!(
+            app.preferences.location.page,
+            Page::Generation,
+            "valid Apply after worker finishes must return to Generation"
+        );
+        app.preferences.navigate(Page::SubAgentModels);
+        app.preferences.location.focus = ModelFocus::List;
         app.preferences.pending = None;
 
-        // Del on a disabled entry removes immediately; on an enabled one it
-        // stages a removal for Apply.
+        // Backspace must NOT delete anything in ADDED MODELS or ALL MODELS;
+        // Delete on ALL MODELS must also do nothing — only Delete on ADDED MODELS removes.
+        let toggle_idx = rows(&app)
+            .iter()
+            .position(|r| matches!(r.kind, Kind::SubAgentToggle { .. }))
+            .unwrap();
+        app.preferences.location.row = toggle_idx;
+        app.preferences.location.focus = ModelFocus::List;
+        key(&mut app, &Key::Backspace, &mut d);
+        assert_eq!(
+            app.settings["configuration"]["sub_agent"]["models"],
+            json!([{"provider": "9router", "id": "bzl/gpt-5.4", "enabled": false}]),
+            "Backspace must never remove a sub-agent model"
+        );
         let all_idx = rows(&app)
             .iter()
             .position(|r| matches!(r.kind, Kind::SubAgentAdd { ref id, .. } if id == "bzl/gpt-5.4"))
             .unwrap();
         app.preferences.location.row = all_idx;
-        app.preferences.location.focus = ModelFocus::List;
+        key(&mut app, &Key::Delete, &mut d);
+        assert_eq!(
+            app.settings["configuration"]["sub_agent"]["models"],
+            json!([{"provider": "9router", "id": "bzl/gpt-5.4", "enabled": false}]),
+            "Delete on ALL MODELS must not remove entries from the pool"
+        );
+        app.preferences.location.row = toggle_idx;
         key(&mut app, &Key::Delete, &mut d);
         assert_eq!(
             app.settings["configuration"]["sub_agent"]["models"],
             json!([]),
-            "removing a disabled entry is immediate"
+            "removing a disabled entry from ADDED MODELS with Delete is immediate"
         );
-        // Add again, enable it, then Del stages the removal.
+        // Add again, enable it, then Del on ADDED MODELS stages the removal.
         let all_idx = rows(&app)
             .iter()
             .position(|r| matches!(r.kind, Kind::SubAgentAdd { ref id, .. } if id == "bzl/gpt-5.4"))
@@ -14054,6 +14120,9 @@ mod tests {
             app.settings["configuration"]["sub_agent"]["models"],
             json!([{"provider": "9router", "id": "bzl/gpt-5.4", "enabled": true}])
         );
+        assert_eq!(app.preferences.location.page, Page::Generation);
+        app.preferences.navigate(Page::SubAgentModels);
+        app.preferences.location.focus = ModelFocus::List;
         app.preferences.pending = None;
         let toggle_idx = rows(&app)
             .iter()
@@ -14077,6 +14146,7 @@ mod tests {
             app.settings["configuration"]["sub_agent"]["models"],
             json!([])
         );
+        assert_eq!(app.preferences.location.page, Page::Generation);
 
         d.engine.shutdown();
     }

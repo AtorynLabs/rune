@@ -248,10 +248,14 @@ pub fn start_parallel_while_busy(
         rows.iter().collect(),
         already.as_ref().map(|c| c.through_id),
     );
-    let Some(cut) = cut_point(&owned, rt.limits.keep_recent_turns())
-        .or_else(|| cut_point(&owned, 1))
-        .or_else(|| cut_point(&owned, 0))
-    else {
+    let measured_turns = turn_delta_tokens(&rt.db, st.id, settings);
+    let tail_budget = tail_token_budget(rt, settings);
+    let Some(cut) = select_cut(
+        &owned,
+        rt.limits.keep_recent_turns(),
+        &measured_turns,
+        tail_budget,
+    ) else {
         st.ask_compaction();
         return false;
     };
@@ -408,32 +412,40 @@ fn prepare_summary(
     );
     // Only the provider's reported input can trigger automatic compaction.
     // Unknown usage stays unknown; source bytes and native thinking envelopes
-    // never become token counts. Ignore measurements before the last summary.
-    let measured =
-        {
-            use rusqlite::OptionalExtension;
-            let db = panic::lock(&rt.db);
-            let compacted_at = db
-                .jsonl
-                .read_compactions(st.id)?
-                .first()
-                .map_or(0, |record| record.created_at);
-            db.conn().query_row(
-            "SELECT tok_in FROM token_usage WHERE session_id=?1 AND provider=?2 AND model=?3 \
-             AND role='agent' AND (details IS NULL OR json_extract(details,'$.input_known')=1) \
-             AND timestamp > ?4 ORDER BY id DESC LIMIT 1",
-            rusqlite::params![st.id, settings.provider, settings.model, compacted_at],
-            |row| row.get::<_, u64>(0),
-        ).optional()?
-        };
+    // never become token counts. Ignore measurements before the last summary
+    // (taking the newest `created_at` so rewinds/branch cuts cannot pick an older one).
+    let measured = {
+        use rusqlite::OptionalExtension;
+        let db = panic::lock(&rt.db);
+        let compacted_at = db
+            .jsonl
+            .read_compactions(st.id)?
+            .into_iter()
+            .map(|record| record.created_at)
+            .max()
+            .unwrap_or(0);
+        db.conn()
+            .query_row(
+                "SELECT tok_in FROM token_usage WHERE session_id=?1 AND provider=?2 AND model=?3 \
+                 AND role='agent' AND (details IS NULL OR json_extract(details,'$.input_known')=1) \
+                 AND timestamp > ?4 ORDER BY id DESC LIMIT 1",
+                rusqlite::params![st.id, settings.provider, settings.model, compacted_at],
+                |row| row.get::<_, u64>(0),
+            )
+            .optional()?
+    };
     if !force && measured.is_none_or(|input| input < compact_threshold(rt, settings) as u64) {
         return Ok(None);
     }
 
-    let Some(cut) = cut_point(&owned, rt.limits.keep_recent_turns())
-        .or_else(|| cut_point(&owned, 1))
-        .or_else(|| cut_point(&owned, 0))
-    else {
+    let measured_turns = turn_delta_tokens(&rt.db, st.id, settings);
+    let tail_budget = tail_token_budget(rt, settings);
+    let Some(cut) = select_cut(
+        &owned,
+        rt.limits.keep_recent_turns(),
+        &measured_turns,
+        tail_budget,
+    ) else {
         // Nothing safe to replace. The caller preserves any actual provider
         // rejection instead of inventing a token count or resending unchanged.
         return Ok(None);
@@ -688,6 +700,108 @@ pub fn ask_retry(rt: &Runtime, st: &SessionState, error: &crate::error::Error) -
 struct Cut {
     through_id: i64,
     through_turn: i64,
+}
+
+/// Target cap on the verbatim post-compaction tail, grounded in measured
+/// provider input tokens (`token_usage` per turn) — never byte/char estimates.
+/// Uses 10% of the usable context budget, clamped to `[20_000, 100_000]`
+/// tokens (matching Codex CLI's ~20k tail floor and keeping 1M-window sessions
+/// well under ~100k after compaction instead of 350k–690k).
+fn tail_token_budget(rt: &Runtime, settings: &ModelSettings) -> u64 {
+    let usable = compact_threshold(rt, settings) as u64;
+    (usable / 10).clamp(20_000, 100_000)
+}
+
+/// Measured provider input-token growth per turn (`MAX(tok_in) - prev_MAX(tok_in)`
+/// or `MAX - MIN` within the turn if it started earlier) for the active route.
+/// Only rows with `input_known = 1` are counted; unknown usage stays absent.
+fn turn_delta_tokens(
+    db: &std::sync::Mutex<crate::store::Db>,
+    session_id: i64,
+    settings: &ModelSettings,
+) -> std::collections::BTreeMap<i64, u64> {
+    let mut out = std::collections::BTreeMap::new();
+    let Ok(guard) = db.lock() else {
+        return out;
+    };
+    let Ok(mut stmt) = guard.conn().prepare(
+        "SELECT turn, tok_in FROM token_usage \
+         WHERE session_id=?1 AND provider=?2 AND model=?3 AND role='agent' \
+           AND (details IS NULL OR json_extract(details,'$.input_known')=1) \
+           AND tok_in > 0 \
+         ORDER BY id ASC",
+    ) else {
+        return out;
+    };
+    let Ok(rows) = stmt.query_map(
+        rusqlite::params![session_id, settings.provider, settings.model],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, u64>(1)?)),
+    ) else {
+        return out;
+    };
+    let mut prev_tok: Option<u64> = None;
+    for item in rows.flatten() {
+        let (turn, tok_in) = item;
+        // Reset baseline when tok_in drops (e.g. right after a prior compaction)
+        // so the delta tracks real growth inside this turn rather than negative drop.
+        let delta = match prev_tok {
+            Some(prev) if tok_in >= prev => tok_in - prev,
+            _ => 0,
+        };
+        *out.entry(turn).or_insert(0) += delta;
+        prev_tok = Some(tok_in);
+    }
+    out
+}
+
+/// Choose the deepest safe cut that keeps up to `max_keep` recent turns while
+/// staying within `tail_budget` measured provider tokens.
+///
+/// Steps down `max_keep -> max_keep - 1 -> ... -> 1 -> 0` when the measured
+/// tokens of the retained turns exceed `tail_budget`, and falls back to `1` then
+/// `0` (intra-turn complete tool group) when there aren't enough turns for
+/// `max_keep` — matching how Codex CLI / Claude Code bound the verbatim tail
+/// instead of blindly keeping 5 giant tool/reasoning turns (400k–690k tokens).
+fn select_cut<R: Borrow<Row>>(
+    rows: &[R],
+    max_keep: usize,
+    turn_tokens: &std::collections::BTreeMap<i64, u64>,
+    tail_budget: u64,
+) -> Option<Cut> {
+    let mut turns: Vec<i64> = rows.iter().map(|r| r.borrow().turn).collect();
+    turns.sort_unstable();
+    turns.dedup();
+    let max_k = max_keep.max(1);
+    let mut chosen = None;
+    for k in (1..=max_k).rev() {
+        let Some(cut) = cut_point(rows, k) else {
+            continue;
+        };
+        let kept_sum: u64 = turns
+            .iter()
+            .filter(|&&t| t > cut.through_turn)
+            .filter_map(|t| turn_tokens.get(t))
+            .copied()
+            .sum();
+        chosen = Some(cut);
+        if kept_sum <= tail_budget {
+            return chosen;
+        }
+    }
+    // Even the single newest turn exceeded `tail_budget` (or no full turn fits):
+    // try an intra-turn cut at the newest complete assistant/tool group while
+    // keeping all active user instructions verbatim.
+    if let Some(ref c) = chosen {
+        let last_turn = turns.last().copied().unwrap_or(c.through_turn);
+        let last_tokens = turn_tokens.get(&last_turn).copied().unwrap_or(0);
+        if last_tokens > tail_budget {
+            if let Some(intra) = cut_point(rows, 0) {
+                return Some(intra);
+            }
+        }
+        return chosen;
+    }
+    cut_point(rows, 0)
 }
 
 /// The last message of the newest turn that may be summarised away.
@@ -1908,6 +2022,57 @@ mod tests {
             commit_prepared(&f2.rt, &f2.st, &f2.settings, &rewound_rows, stale)
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn select_cut_shrinks_recent_turns_when_measured_tokens_exceed_tail_budget() {
+        // 6 turns; turn 5 alone is 180k, turn 6 is 150k, turns 1..4 are 20k each.
+        let mut rows = Vec::new();
+        let mut id = 1i64;
+        for t in 1..=6 {
+            rows.push(row(id, t, Role::User, &format!("u{t}")));
+            id += 1;
+            let mut call = row(id, t, Role::Assistant, "");
+            call.tool_calls = Some(serde_json::json!([{"id": format!("c{t}_1")}]));
+            rows.push(call);
+            id += 1;
+            let mut res = row(id, t, Role::Tool, "out1");
+            res.tool_call_id = Some(format!("c{t}_1"));
+            rows.push(res);
+            id += 1;
+            if t == 6 {
+                let mut call2 = row(id, t, Role::Assistant, "");
+                call2.tool_calls = Some(serde_json::json!([{"id": "c6_2"}]));
+                rows.push(call2);
+                id += 1;
+                let mut res2 = row(id, t, Role::Tool, "out2");
+                res2.tool_call_id = Some("c6_2".into());
+                rows.push(res2);
+                id += 1;
+            }
+        }
+        let mut measured = std::collections::BTreeMap::new();
+        for t in 1..=4 {
+            measured.insert(t, 20_000u64);
+        }
+        measured.insert(5, 180_000u64);
+        measured.insert(6, 50_000u64);
+        // With budget 100k, keeping 5 turns is 290k (over); keeping only turn 6
+        // is 50k (fits), so cut lands at end of turn 5 rather than turn 1!
+        let cut = select_cut(&rows, 5, &measured, 100_000).unwrap();
+        assert_eq!(cut.through_turn, 5);
+
+        // If turn 6 itself exceeds budget (150k > 100k), cut intra-turn before
+        // turn 6's newest complete assistant/tool group (leaving user + c6_2).
+        measured.insert(6, 150_000u64);
+        let intra = select_cut(&rows, 5, &measured, 100_000).unwrap();
+        assert_eq!(intra.through_turn, 6);
+        let kept = apply(rows, Some(intra.through_id));
+        let kept_roles: Vec<_> = kept.iter().map(|r| (r.turn, r.role.clone())).collect();
+        assert_eq!(
+            kept_roles,
+            vec![(6, Role::User), (6, Role::Assistant), (6, Role::Tool)]
         );
     }
 

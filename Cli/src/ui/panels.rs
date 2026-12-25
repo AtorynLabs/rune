@@ -1696,13 +1696,16 @@ pub fn wheel(app: &mut App, up: bool, multiplier: usize, d: &mut Driver) {
 
 /// The Shells wheel under the mode in force ([`super::ShellScroll`]).
 ///
-/// `Auto` reads the screen: while the selected open entry's content still
-/// reaches below the 70% line the wheel scrolls the screen — a long output
-/// has to be readable at all — and the tick that brings it above the line
-/// moves the selection too, so there is no dead tick between reading it and
-/// moving on. An open entry that is not on screen leaves nothing to read, so
-/// the wheel chooses instead. `Screen` and `Entry` pin each half; ↑↓ always
-/// chooses, whatever the mode.
+/// `Auto` reads the screen:
+/// - Scrolling down: scrolls the screen while any visible open entry still
+///   reaches past 70% of the full screen height (pure float percent), or while
+///   the selected open entry is off-screen; the tick that clears the line also
+///   moves the chevron without jumping the screen mid-view.
+/// - Scrolling up: scrolls the screen while any open entry is clipped above
+///   the top edge (or the selected open entry is off-screen), so reading back
+///   up never skips straight to another row.
+///
+/// `Screen` and `Entry` pin each half; ↑↓ always choose, whatever the mode.
 fn shells_wheel(app: &mut App, up: bool, multiplier: usize) {
     use super::ShellScroll;
     let entries = shell_entries(app);
@@ -1712,31 +1715,53 @@ fn shells_wheel(app: &mut App, up: bool, multiplier: usize) {
     let at = app.panel_row.min(entries.len() - 1);
     let width = app.panel_view.width();
     let viewport = app.panel_view.drawn_viewport.max(1);
+    let screen_rows = if app.terminal_rows > 0 {
+        app.terminal_rows
+    } else {
+        viewport
+    };
     let doc = document(app, width);
     let len = doc.sink.lines.len();
     let top = len
         .saturating_sub(viewport)
         .saturating_sub(app.panel_view.scroll);
-    // A share of the screen, not a count of rows.
-    let line = (viewport as f64 * SHELL_SCROLL_LINE) as usize;
+    // Pure float percentage of full screen height (no integer floor rounding).
+    let line = screen_rows as f64 * SHELL_SCROLL_LINE;
     let mode = app.shell_scroll();
 
-    let reaches_below = |top: usize| -> bool {
-        let id = &entries[at].task_id;
-        if !app.shell_open.contains(id.as_str()) {
-            return false;
+    let should_scroll_screen = |top: usize| -> bool {
+        let mut selected_offscreen = false;
+        let mut any_open_past_line = false;
+        let mut any_open_above_top = false;
+        for (i, entry) in entries.iter().enumerate() {
+            if !app.shell_open.contains(entry.task_id.as_str()) {
+                continue;
+            }
+            let Some(span) = doc.span_rows(&format!("shell:{}", entry.task_id)) else {
+                continue;
+            };
+            let on_screen = span.start < top + viewport && span.end > top;
+            if i == at && !on_screen {
+                selected_offscreen = true;
+            }
+            if on_screen && (span.end.saturating_sub(top) as f64) > line {
+                any_open_past_line = true;
+            }
+            if span.start < top && span.end > top {
+                any_open_above_top = true;
+            }
         }
-        let Some(span) = doc.span_rows(&format!("shell:{id}")) else {
-            return false;
-        };
-        let on_screen = span.start < top + viewport && span.end > top;
-        on_screen && span.end.saturating_sub(top) > line
+        if up {
+            selected_offscreen || any_open_above_top
+        } else {
+            selected_offscreen || any_open_past_line
+        }
     };
 
     let screen = match mode {
         ShellScroll::Screen => true,
         ShellScroll::Entry => false,
-        ShellScroll::Auto => reaches_below(top),
+        ShellScroll::Auto => should_scroll_screen(top),
     };
 
     if screen {
@@ -1749,13 +1774,46 @@ fn shells_wheel(app: &mut App, up: bool, multiplier: usize) {
             let moved = len
                 .saturating_sub(viewport)
                 .saturating_sub(app.panel_view.scroll);
-            if !reaches_below(moved) {
-                choose_shell(app, up, multiplier, entries.len());
+            if !should_scroll_screen(moved) {
+                choose_shell_smooth(app, up, multiplier, entries.len(), &doc, moved, viewport);
             }
         }
         return;
     }
     choose_shell(app, up, multiplier, entries.len());
+}
+
+/// Move the Shells selection during Auto handover without abruptly centring
+/// the viewport when the newly selected row is already visible on screen.
+fn choose_shell_smooth(
+    app: &mut App,
+    up: bool,
+    multiplier: usize,
+    rows: usize,
+    doc: &super::panel_view::Document,
+    top: usize,
+    viewport: usize,
+) {
+    if rows == 0 {
+        return;
+    }
+    let at = app.panel_row.min(rows - 1);
+    let to = if up {
+        at.saturating_sub(multiplier)
+    } else {
+        (at + multiplier).min(rows - 1)
+    };
+    if to != app.panel_row {
+        app.panel_row = to;
+        let entries = shell_entries(app);
+        let visible = entries
+            .get(to)
+            .and_then(|e| doc.span_rows(&format!("shell:{}", e.task_id)))
+            .is_some_and(|span| span.start >= top && span.start < top + viewport);
+        if !visible {
+            app.panel_view.reveal();
+        }
+    }
 }
 
 /// Move the Shells selection, keeping the chevron where the reader can see it.
@@ -2736,6 +2794,61 @@ mod tests {
             app.panel_row > 0,
             "auto never handed over to choosing once the content was above the line"
         );
+    }
+
+    #[test]
+    fn shells_auto_scrolls_when_multiple_open_entries_fill_70_percent_and_scrolling_up_reads_clipped_top(
+    ) {
+        let mut d = super::super::test_driver("shells-multi-open-auto");
+        let mut app = configured();
+        app.panel = Panel::Shells;
+        app.terminal_rows = 24;
+        app.shells_detail = (0..3)
+            .map(|i| {
+                json!({
+                    "task_id": format!("bg_{i}"),
+                    "pid": 4000 + i,
+                    "command": format!("cmd {i}"),
+                    "out_file": format!("/tmp/multi_{i}.txt"),
+                    "started_at": 1000 + i,
+                    "finished_at": null,
+                    "status": "running",
+                    "exit_code": null,
+                    "tail": (0..8).map(|n| format!("m{i} line {n}")).collect::<Vec<_>>().join("\n"),
+                    "shell": "Bash",
+                    "prompt": "$"
+                })
+            })
+            .collect();
+        // Open TWO entries (each ~12 rows -> ~24+ rows > 70% of 24 = 16.8),
+        // starting at row 0 (top of document) with closed entry bg_2 below.
+        app.shell_open.insert("bg_0".into());
+        app.shell_open.insert("bg_1".into());
+        app.panel_row = 0;
+        let viewport = 18;
+        let doc = document(&app, 80);
+        let bg0_span = doc.span_rows("shell:bg_0").unwrap();
+        let top0 = app.panel_view.top(Panel::Shells, &doc, 80, viewport);
+        wheel(&mut app, false, 6, &mut d);
+        let doc = document(&app, 80);
+        let scrolled = app.panel_view.top(Panel::Shells, &doc, 80, viewport);
+        assert!(
+            scrolled > top0 && scrolled > bg0_span.start,
+            "auto must scroll past bg_0.start ({}) when multiple open entries fill past 70%: {top0} -> {scrolled}",
+            bg0_span.start
+        );
+        // Scrolling back up while an open entry is clipped above the top edge
+        // must scroll up instead of moving the chevron.
+        let row_before_up = app.panel_row;
+        wheel(&mut app, true, 1, &mut d);
+        let doc = document(&app, 80);
+        let back_up = app.panel_view.top(Panel::Shells, &doc, 80, viewport);
+        assert!(
+            back_up < scrolled,
+            "auto must scroll up while open content is clipped above top (bg0={:?}): {scrolled} -> {back_up}",
+            bg0_span
+        );
+        assert_eq!(app.panel_row, row_before_up);
     }
 
     /// Screen and entry pin each half of auto: screen scrolls and never

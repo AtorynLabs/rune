@@ -34,7 +34,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - { label: Linux X11 + Wayland Sway, runner: ubuntu-24.04, kind: linux }
@@ -171,10 +171,11 @@ jobs:
 
       - name: Test workspace
         run: |
-          cargo test --workspace --locked
+          cargo test --workspace --locked --no-fail-fast
           rm -rf target/test-tmp && mkdir -p target/test-tmp
 
       - name: PTY fixtures (the windows in a real terminal)
+        if: always()
         timeout-minutes: 40
         run: |
           cargo build --locked -p runecli
@@ -192,7 +193,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - { arch: x86_64, runner: ubuntu-24.04, libc: gnu }
@@ -294,13 +295,14 @@ jobs:
         # Shorter than the job's limit: a hung test fails this step and its
         # log is kept (libtest names a test running for over 60 seconds).
         timeout-minutes: 40
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: PTY fixtures (the windows in a real ConPTY)
         # ConPTY is what Windows Terminal hosts a program in; the fixtures
         # open one through the console API (RuneTerminal.py) and psutil finds
         # the hosts they start. A test tool only, in a throwaway environment:
         # nothing of Rune's.
+        if: always()
         timeout-minutes: 40
         run: |
           python -m venv "$RUNNER_TEMP/pty"
@@ -325,6 +327,7 @@ jobs:
           retention-days: 7
 
       - name: Build release (x64)
+        if: always()
         run: |
           cargo build --release --locked -p runecli
           sha=$(git rev-parse --short=7 HEAD)
@@ -336,6 +339,7 @@ jobs:
           esac
 
       - name: Build release (arm64)
+        if: always()
         run: |
           cargo build --release --locked -p runecli --target aarch64-pc-windows-msvc
           sha=$(git rev-parse --short=7 HEAD)
@@ -349,6 +353,7 @@ jobs:
         run: rm -rf target/test-tmp || true
 
       - name: Save build cache
+        if: always()
         # actions/cache v6.1.0
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
@@ -360,6 +365,7 @@ jobs:
           key: windows-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
 
       - name: Keep the binaries
+        if: always()
         # actions/upload-artifact v7.0.2
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -449,7 +455,7 @@ jobs:
   # on Codemagic instead (codemagic.yaml, workflow macos-gate).
   macos:
     name: macOS (arm64 gate, x64 build)
-    if: ${{ (github.event_name == 'workflow_dispatch' && !inputs.probe && inputs.macos_github == true) || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/rune/') }}
+    if: ${{ (github.event_name == 'workflow_dispatch' && !inputs.probe && inputs.macos_github == true) }}
     runs-on: warp-macos-26-arm64-6x
     # Billed ten times over: a hung test must not run long (its step stops
     # at 30 minutes; the rest is building).
@@ -578,7 +584,7 @@ jobs:
   # archive for the tag. Only this tag-only job may write repository contents.
   github-release:
     name: GitHub Release (${{ github.ref_name }})
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && needs.quality.result == 'success' && needs.computer-use-e2e.result == 'success' && needs.linux-release.result == 'success' && needs.windows.result == 'success' && (needs.macos.result == 'success' || needs.macos.result == 'skipped') }}
     needs: [quality, computer-use-e2e, linux-release, windows, macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -617,15 +623,16 @@ jobs:
             dist/rune-linux-gnu-x86_64/rune \
             dist/rune-linux-musl-x86_64/rune \
             dist/rune-linux-gnu-aarch64/rune \
-            dist/rune-linux-musl-aarch64/rune \
-            dist/rune-macos/release/rune \
-            dist/rune-macos/x86_64-apple-darwin/release/rune
+            dist/rune-linux-musl-aarch64/rune
           tar -czf "release/rune-${version}-linux-x86_64-gnu.tar.gz" -C dist/rune-linux-gnu-x86_64 rune
           tar -czf "release/rune-${version}-linux-x86_64-musl.tar.gz" -C dist/rune-linux-musl-x86_64 rune
           tar -czf "release/rune-${version}-linux-aarch64-gnu.tar.gz" -C dist/rune-linux-gnu-aarch64 rune
           tar -czf "release/rune-${version}-linux-aarch64-musl.tar.gz" -C dist/rune-linux-musl-aarch64 rune
-          tar -czf "release/rune-${version}-macos-aarch64.tar.gz" -C dist/rune-macos/release rune
-          tar -czf "release/rune-${version}-macos-x86_64.tar.gz" -C dist/rune-macos/x86_64-apple-darwin/release rune
+          if [ -f dist/rune-macos/release/rune ] && [ -f dist/rune-macos/x86_64-apple-darwin/release/rune ]; then
+            chmod 0755 dist/rune-macos/release/rune dist/rune-macos/x86_64-apple-darwin/release/rune
+            tar -czf "release/rune-${version}-macos-aarch64.tar.gz" -C dist/rune-macos/release rune
+            tar -czf "release/rune-${version}-macos-x86_64.tar.gz" -C dist/rune-macos/x86_64-apple-darwin/release rune
+          fi
           python3 -I - <<'PY'
           import os, zipfile
           version = os.environ["GITHUB_REF_NAME"][1:]

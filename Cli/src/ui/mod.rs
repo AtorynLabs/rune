@@ -375,19 +375,6 @@ pub struct Glide {
     pub owed: isize,
 }
 
-/// Orchestrator composer state stashed while inspecting a read-only sub-agent view.
-#[derive(Clone)]
-pub(super) struct SavedComposer {
-    pub input: String,
-    pub cursor: usize,
-    pub attached: Vec<runeengine::media::Attachment>,
-    pub history_draft: String,
-    pub history_index: Option<usize>,
-    pub history_saved: Option<runeengine::store::composer::Composer>,
-    pub palette_dismissed: Option<(String, usize)>,
-    pub dirty_since: Option<Instant>,
-}
-
 pub struct App {
     /// The release the session's host runs, as it reported it — what the
     /// window follows when the host is later (`is_cli_outdated`). Never what
@@ -456,6 +443,9 @@ pub struct App {
     /// beneath it without dragging the viewport down.
     pub drawn_rows: usize,
     pub drawn_viewport: usize,
+    /// Full terminal row count of the last composed frame (used for percentage
+    /// thresholds such as the `/shells` 70% smart-scroll line).
+    pub terminal_rows: usize,
     /// A non-empty line from the visible viewport and its offset from the top.
     /// This survives activity rows changing above it, where row-count
     /// arithmetic alone would still move the reader.
@@ -674,8 +664,6 @@ pub struct App {
     pub parent_needs_input: Option<String>,
     /// When returning from sub-agent view via Esc, reopen `/sub-agent` after parent view loads.
     pub reopen_sub_agents_after_view: bool,
-    /// Orchestrator draft stashed while viewing a read-only sub-agent session.
-    pub(super) saved_orchestrator_composer: Option<SavedComposer>,
     /// Set by `Event::SessionBranchChanged` so the subsequent `SessionView`
     /// restores the target branch's composer even though `active_branch` was
     /// already updated before the view arrived.
@@ -2298,6 +2286,7 @@ impl App {
             scroll: 0,
             drawn_rows: 0,
             drawn_viewport: 0,
+            terminal_rows: 0,
             scroll_anchor: None,
             panel_view: PanelView::default(),
             glide: None,
@@ -2392,7 +2381,6 @@ impl App {
             viewing_sub_agent_meta: None,
             parent_needs_input: None,
             reopen_sub_agents_after_view: false,
-            saved_orchestrator_composer: None,
             restore_composer_on_view: false,
             shells_refresh_due: false,
             drafts_refresh_due: false,
@@ -3253,7 +3241,6 @@ impl App {
         self.shell_open.clear();
         self.sub_agents = serde_json::from_value(view["sub_agents"].clone()).unwrap_or_default();
         self.sub_agent_open = None;
-        let was_sub_agent = self.viewing_sub_agent.is_some();
         if let Some(sa_val) = view.get("sub_agent").filter(|v| !v.is_null()) {
             if let Ok(meta) =
                 serde_json::from_value::<runeengine::proto::SubAgentSummary>(sa_val.clone())
@@ -3265,11 +3252,6 @@ impl App {
             self.viewing_sub_agent = None;
             self.viewing_sub_agent_meta = None;
             self.parent_needs_input = None;
-            if was_sub_agent && !branch_switched && !self.restore_composer_on_view {
-                self.restore_orchestrator_composer();
-            } else if branch_switched || self.restore_composer_on_view {
-                self.saved_orchestrator_composer = None;
-            }
             if self.reopen_sub_agents_after_view {
                 self.reopen_sub_agents_after_view = false;
                 self.show_panel(Panel::SubAgents);
@@ -3290,8 +3272,10 @@ impl App {
         self.blocks.clear();
         self.stored_turn = 0;
         self.prompt_history.clear();
-        self.input_editor.reset();
-        self.history_index = None;
+        if branch_switched || self.restore_composer_on_view {
+            self.input_editor.reset();
+            self.history_index = None;
+        }
         self.queued_prompt = None;
         self.queued_notifications.clear();
         self.notified.clear();
@@ -4159,51 +4143,10 @@ impl App {
         Some("chat input".to_string())
     }
 
-    fn stash_orchestrator_composer(&mut self) {
-        if self.saved_orchestrator_composer.is_some() {
-            return;
-        }
-        self.saved_orchestrator_composer = Some(SavedComposer {
-            input: std::mem::take(&mut self.input),
-            cursor: std::mem::take(&mut self.cursor),
-            attached: std::mem::take(&mut self.attached),
-            history_draft: std::mem::take(&mut self.history_draft),
-            history_index: self.history_index.take(),
-            history_saved: self.composition.history_saved.take(),
-            palette_dismissed: self.palette_dismissed.take(),
-            dirty_since: self.composition.dirty_since.take(),
-        });
-    }
-
-    pub(super) fn restore_orchestrator_composer(&mut self) {
-        let Some(saved) = self.saved_orchestrator_composer.take() else {
-            return;
-        };
-        self.input = saved.input;
-        self.cursor = saved.cursor.min(self.input.len());
-        while !self.input.is_char_boundary(self.cursor) {
-            self.cursor = self.cursor.saturating_sub(1);
-        }
-        self.attached = saved.attached;
-        self.history_draft = saved.history_draft;
-        self.history_index = saved.history_index;
-        self.composition.history_saved = saved.history_saved;
-        self.palette_dismissed = saved.palette_dismissed;
-        self.composition.dirty_since = saved.dirty_since;
-        self.input_editor.reset();
-        self.input_editor.observe(&self.input, self.cursor);
-        if let Ok(mut guard) = self.palette_cache.lock() {
-            *guard = None;
-        }
-    }
-
     pub fn open_sub_agent_view(&mut self, sa_id: String, d: &mut Driver) {
         let Some(session) = self.session else {
             return;
         };
-        if self.viewing_sub_agent.is_none() {
-            self.stash_orchestrator_composer();
-        }
         let meta = self.sub_agents.iter().find(|a| a.id == sa_id).cloned();
         let label = meta
             .as_ref()
@@ -4215,13 +4158,9 @@ impl App {
         self.reopen_sub_agents_after_view = false;
         self.sub_agent_open = None;
         self.show_panel(Panel::None);
-        self.input.clear();
-        self.attached.clear();
-        self.history_draft.clear();
-        self.history_index = None;
-        self.palette_dismissed = None;
-        self.input_editor.reset();
-        self.cursor = 0;
+        // The composer is shared live with the orchestrator session: entering
+        // a sub-agent view keeps whatever draft, attachments, cursor, and
+        // history state the user is composing instead of stashing and clearing.
         if let Ok(mut guard) = self.palette_cache.lock() {
             *guard = None;
         }
@@ -4242,7 +4181,6 @@ impl App {
             self.viewing_sub_agent = None;
             self.viewing_sub_agent_meta = None;
             self.parent_needs_input = None;
-            self.restore_orchestrator_composer();
             return;
         };
         self.viewing_sub_agent = None;
@@ -4250,15 +4188,8 @@ impl App {
         self.parent_needs_input = None;
         self.reopen_sub_agents_after_view = open_list;
         self.show_panel(Panel::None);
-        if self.saved_orchestrator_composer.is_some() {
-            self.restore_orchestrator_composer();
-        } else {
-            self.input.clear();
-            self.input_editor.reset();
-            self.cursor = 0;
-            if let Ok(mut guard) = self.palette_cache.lock() {
-                *guard = None;
-            }
+        if let Ok(mut guard) = self.palette_cache.lock() {
+            *guard = None;
         }
         self.awaiting_view = true;
         self.begin_transition(
@@ -4329,7 +4260,6 @@ impl App {
         self.viewing_sub_agent_meta = None;
         self.parent_needs_input = None;
         self.reopen_sub_agents_after_view = false;
-        self.saved_orchestrator_composer = None;
         self.restore_composer_on_view = false;
         self.logs.clear();
         self.log_open.clear();
@@ -6244,7 +6174,6 @@ impl App {
                     self.queued_prompt = None;
                     self.queued_notifications.clear();
                     self.composition = composer::State::default();
-                    self.saved_orchestrator_composer = None;
                     self.restore_composer_on_view = true;
                     self.input_editor.reset();
                     self.input.clear();

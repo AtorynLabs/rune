@@ -748,6 +748,7 @@ fn compose(app: &mut App, rows: u16, cols: u16) -> Vec<String> {
         footer_cursor,
     ) = footer(app, rows, cols);
     let content_rows = rows.saturating_sub(footer.len()).max(1);
+    app.terminal_rows = rows;
     app.permission.card = if app.pending.is_some() {
         Some(((content_rows + 1) as u16, (rows.saturating_sub(1)) as u16))
     } else {
