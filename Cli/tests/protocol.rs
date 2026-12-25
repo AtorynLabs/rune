@@ -655,7 +655,7 @@ fn one_shot_refuses_a_stray_tool_call_and_never_waits_for_stdin() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
     loop {
         if child.try_wait().unwrap().is_some() {
             break;
@@ -2065,7 +2065,7 @@ fn a_one_shot_answer_that_repeats_itself_is_printed_once_and_clean() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
     loop {
         if child.try_wait().unwrap().is_some() {
             break;

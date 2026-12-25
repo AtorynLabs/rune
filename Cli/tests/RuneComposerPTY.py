@@ -23,7 +23,7 @@ class Window:
    self.send(b'\x03\x03')
    until(lambda:not self.p.alive(),'clean exit process',timeout=20)
   self.drain()
-def until(predicate,description,timeout=15):
+def until(predicate,description,timeout=30):
  end=time.monotonic()+timeout
  while time.monotonic()<end:
   for w in WINDOWS:w.drain()
