@@ -1571,12 +1571,37 @@ fn a_background_task_runs_on_through_a_live_upgrade() {
     )
     .unwrap();
 
+    // Every line the host writes is read on a thread of its own: the socket
+    // must be drained while the transcript is polled, or the host's writes
+    // fill it and its write timeout drops this window (macOS, Codemagic: a
+    // slow VM and a small socket buffer). Events read early wait in `pending`
+    // for the loop below.
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel::<Value>();
+    let events = std::thread::spawn(move || loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let e: Value =
+                    serde_json::from_str(&line).unwrap_or_else(|e| panic!("{line:?}: {e}"));
+                if ev_tx.send(e).is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    });
+    let mut pending: Vec<Value> = Vec::new();
+
     // The task that ends after the upgrade is reported by the new build: its
     // wake starts a turn of its own, which the transcript holds whether it ran
     // before this window was back (a slow upgrade) or after.
     let later_id = later["task_id"].as_str().unwrap().to_string();
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
+        while let Ok(e) = ev_rx.try_recv() {
+            pending.push(e);
+        }
         let rows = transcript(&home, session);
         // The wake, not the status row that also names a running task.
         let woke = rows.iter().find(|row| {
@@ -1615,11 +1640,16 @@ fn a_background_task_runs_on_through_a_live_upgrade() {
     let mut wake_done = false;
     let mut seen = Vec::new();
     loop {
-        let mut line = String::new();
-        if let Err(error) = reader.read_line(&mut line) {
-            panic!("{error}: stopped {stopped:?}, woke {woke:?}, after it {answered:?}, every event {seen:?}");
-        }
-        let e: Value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("{line:?}: {e}"));
+        let e = if !pending.is_empty() {
+            pending.remove(0)
+        } else {
+            match ev_rx.recv_timeout(Duration::from_secs(20)) {
+                Ok(e) => e,
+                Err(error) => panic!(
+                    "{error}: stopped {stopped:?}, woke {woke:?}, after it {answered:?}, every event {seen:?}"
+                ),
+            }
+        };
         seen.push(e.clone());
         // The wake's answer is in the transcript before its turn lets the
         // session go (`done` comes after): a direct call sent in between is
@@ -1690,6 +1720,7 @@ fn a_background_task_runs_on_through_a_live_upgrade() {
     assert_eq!(after.len(), 2, "both tasks are still known: {after:?}");
 
     client.shutdown().unwrap();
+    let _ = events.join();
     child.kill().unwrap();
     child.wait().unwrap();
     let _ = std::fs::remove_dir_all(home);
