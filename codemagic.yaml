@@ -1,0 +1,78 @@
+# Codemagic CI for Rune's macOS arm64 gate.
+#
+# Manual only (Start new build in the Codemagic UI): the free plan gives 250
+# Mac-mini M2 minutes a month, so this workflow is for releases, not every
+# push. Linux, Windows and the quality gate stay on GitHub-hosted runners in
+# .github/workflows/rune-ci.yml.
+#
+# The steps mirror the `macos` job there: clippy, workspace tests, the PTY
+# fixtures in a real terminal, and the release builds for arm64 (native) and
+# x86_64 (cross, run under Rosetta).
+workflows:
+  macos-gate:
+    name: macOS arm64 gate (M2)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      cache:
+        cache_paths:
+          - ~/.cargo/registry/index
+          - ~/.cargo/registry/cache
+          - ~/.cargo/git/db
+    scripts:
+      - name: Prepare isolated test directories
+        script: |
+          set -e
+          mkdir -p target/test-tmp "$HOME/rune-ci-home"
+          echo "RUNE_HOME=$HOME/rune-ci-home" >> "$CM_ENV"
+      - name: Install Rust tooling
+        script: |
+          set -e
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "PATH=$HOME/.cargo/bin:$PATH" >> "$CM_ENV"
+          toolchain="$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -1)"
+          rustup toolchain install "$toolchain" --profile minimal --component rustfmt --component clippy --target x86_64-apple-darwin
+      - name: Check lints
+        script: |
+          set -e
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test workspace
+        script: |
+          set -e
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --workspace --locked
+      - name: PTY fixtures (the windows in a real terminal)
+        script: |
+          set -e
+          export PATH="$HOME/.cargo/bin:$PATH"
+          python3 -m venv "$HOME/pty"
+          "$HOME/pty/bin/python" -m pip install --quiet psutil==7.0.0
+          cargo build --locked -p runecli
+          "$HOME/pty/bin/python" -I Cli/tests/RunPTY.py target/debug/rune
+      - name: Build release (arm64, x64)
+        script: |
+          set -e
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --release --locked -p runecli
+          cargo build --release --locked -p runecli --target x86_64-apple-darwin
+      - name: Run the release builds
+        script: |
+          set -e
+          export PATH="$HOME/.cargo/bin:$PATH"
+          /usr/bin/pgrep -q oahd || sudo softwareupdate --install-rosetta --agree-to-license
+          sha=$(git rev-parse --short=7 HEAD)
+          for args in "target/release/rune" "arch -x86_64 target/x86_64-apple-darwin/release/rune"; do
+            got=$($args --version | head -n 1)
+            echo "$got"
+            case "$got" in
+              *"$sha"*) ;;
+              *) echo "version line lacks commit $sha: $got" >&2; exit 1 ;;
+            esac
+          done
+    artifacts:
+      - target/release/rune
+      - target/x86_64-apple-darwin/release/rune
