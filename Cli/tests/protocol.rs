@@ -1545,7 +1545,11 @@ fn a_background_task_runs_on_through_a_live_upgrade() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    std::fs::write(&release, "").unwrap();
+    // The new build is listening only once the exec has happened. On macOS
+    // `program_of` reads the path, which the rename above already points at
+    // the new file, so it can agree before the exec: waiting on the socket
+    // is what tells the two builds apart there. The task is released only
+    // now, so the build that reports its end is the new one.
     let (mut client, mut reader) = loop {
         if let Ok(window) = window(&socket) {
             break window;
@@ -1556,6 +1560,7 @@ fn a_background_task_runs_on_through_a_live_upgrade() {
         );
         std::thread::sleep(Duration::from_millis(20));
     };
+    std::fs::write(&release, "").unwrap();
     client
         .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
