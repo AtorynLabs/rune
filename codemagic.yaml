@@ -48,7 +48,16 @@ workflows:
         script: |
           set -e
           export PATH="$HOME/.cargo/bin:$PATH"
-          python3 -m venv "$HOME/pty"
+          # The MCP fixture runs under Rune's sandbox, which grants reads of
+          # /usr, /Library, /opt — not of a pyenv/home Python. A venv made
+          # from the default python3 on this image points its base
+          # interpreter under $HOME, and the server died before answering
+          # (Codemagic, 2026-12-25: "connection closed: discover response").
+          # The system python3 lives under /usr and /Library.
+          py=/usr/bin/python3
+          [ -x "$py" ] || py=/opt/homebrew/bin/python3
+          "$py" -m venv "$HOME/pty"
+          "$HOME/pty/bin/python" -c 'import sys; print("base:", getattr(sys, "_base_executable", None) or sys.executable)'
           "$HOME/pty/bin/python" -m pip install --quiet psutil==7.0.0
           cargo build --locked -p runecli
           "$HOME/pty/bin/python" -I Cli/tests/RunPTY.py target/debug/rune
