@@ -13,12 +13,11 @@ workflows:
     name: macOS arm64 gate (M2)
     instance_type: mac_mini_m2
     max_build_duration: 120
-    environment:
-      cache:
-        cache_paths:
-          - ~/.cargo/registry/index
-          - ~/.cargo/registry/cache
-          - ~/.cargo/git/db
+    cache:
+      cache_paths:
+        - ~/.cargo/registry/index
+        - ~/.cargo/registry/cache
+        - ~/.cargo/git/db
     scripts:
       - name: Prepare isolated test directories
         script: |
