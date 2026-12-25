@@ -2927,7 +2927,9 @@ mod tests {
         let dir = scratch("wake-ledger");
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("bg_ledger.txt");
-        std::fs::write(&log, "one\n").unwrap();
+        // Words no path can hold by accident: the wake names the log's path,
+        // and a checkout folder such as `clone` already contains "one".
+        std::fs::write(&log, "alpha\n").unwrap();
         let manager = Arc::new(BackgroundTaskManager::new());
         manager.register(BackgroundTaskInfo {
             task_id: "bg_ledger".into(),
@@ -2954,10 +2956,10 @@ mod tests {
         };
         manager.set_waiting("bg_ledger", wait);
         let first = queue.read_all().join("\n");
-        assert!(first.contains("one"), "the wait's wake says it: {first}");
+        assert!(first.contains("alpha"), "the wait's wake says it: {first}");
 
         // It asks again after one more line, then ends by itself.
-        std::fs::write(&log, "one\ntwo\n").unwrap();
+        std::fs::write(&log, "alpha\nbeta\n").unwrap();
         manager.update_status(
             "bg_ledger",
             BackgroundTaskStatus::Completed {
@@ -2967,9 +2969,9 @@ mod tests {
         );
         manager.notify_completed("bg_ledger");
         let second = queue.unread().join("\n");
-        assert!(second.contains("two"), "the end's wake says it: {second}");
+        assert!(second.contains("beta"), "the end's wake says it: {second}");
         assert!(
-            !second.contains("one"),
+            !second.contains("alpha"),
             "the first wake already said that line: {second}"
         );
     }

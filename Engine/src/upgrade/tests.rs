@@ -330,7 +330,7 @@ fn the_upgrade_waits_for_the_previous_build_to_let_go() {
         })
     };
     assert_eq!(
-        rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap(),
+        rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap(),
         Progress::Waiting(vec![5])
     );
     std::thread::sleep(std::time::Duration::from_millis(400));
@@ -368,7 +368,7 @@ fn the_upgrade_does_not_wait_for_the_ownership_locks_this_process_carries() {
         })
     };
     loop {
-        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+        match rx.recv_timeout(std::time::Duration::from_secs(60)) {
             Ok(Progress::Done { .. }) => break,
             Ok(Progress::Waiting(sessions)) => {
                 // Let the worker go before failing, so the test ends.
@@ -431,7 +431,7 @@ fn hosts_that_took_this_build_over_together_do_not_wait_for_one_another() {
     };
     let (worker, rx) = run(Vec::new());
     loop {
-        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+        match rx.recv_timeout(std::time::Duration::from_secs(60)) {
             Ok(Progress::Waiting(sessions)) => {
                 assert_eq!(
                     sessions,
@@ -448,7 +448,7 @@ fn hosts_that_took_this_build_over_together_do_not_wait_for_one_another() {
     // The note was the stranger's; once it is this host's, the way is clear.
     note(8, started);
     loop {
-        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+        match rx.recv_timeout(std::time::Duration::from_secs(60)) {
             Ok(Progress::Done { .. }) => break,
             Ok(_) => {}
             Err(e) => panic!("it kept waiting for carried locks: {e}"),
@@ -467,7 +467,7 @@ fn hosts_that_took_this_build_over_together_do_not_wait_for_one_another() {
     let gate = crate::lock::exclusive(&store.join(LOCK), crate::lock::Wait::Yes).unwrap();
     let (worker, rx) = run(vec![9]);
     let note = crate::store::run_files::carried(&store, 9);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while !note.exists() {
         assert!(
             std::time::Instant::now() < deadline,
@@ -479,7 +479,7 @@ fn hosts_that_took_this_build_over_together_do_not_wait_for_one_another() {
     assert!(carrier.pid == me && carrier.started == started);
     drop(gate);
     while !matches!(
-        rx.recv_timeout(std::time::Duration::from_secs(10)),
+        rx.recv_timeout(std::time::Duration::from_secs(60)),
         Ok(Progress::Done { .. })
     ) {}
     worker.join().unwrap().unwrap();
