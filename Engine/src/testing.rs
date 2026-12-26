@@ -39,12 +39,16 @@ pub fn leaving_its_group(command: &str) -> Option<String> {
     }
 }
 
-/// An absolute Python for the MCP fixture (`McpFixture.py`): `/usr/bin/python3`
-/// where it is, else the first `python3` (Windows: `python.exe`) on `PATH` —
-/// never Windows's Store alias in `WindowsApps`, a stub that opens the Store.
+/// An absolute Python for the MCP fixture (`McpFixture.py`): on macOS, prefer
+/// a direct `python3` from `PATH` (outside `/usr/bin`) because `/usr/bin/python3`
+/// is an `xcrun` shim that can spend over 10 seconds probing Xcode under Seatbelt
+/// and trip MCP `server/discover`'s fallback timer. On Linux, `/usr/bin/python3`
+/// is preferred when present; on Windows, never pick the Store alias in
+/// `WindowsApps`.
 pub fn python() -> std::path::PathBuf {
-    let windows = crate::platform::OS == crate::platform::Os::Windows;
-    if !windows {
+    let os = crate::platform::OS;
+    let windows = os == crate::platform::Os::Windows;
+    if os == crate::platform::Os::Linux {
         let usual = std::path::PathBuf::from("/usr/bin/python3");
         if usual.is_file() {
             return usual;
@@ -55,12 +59,25 @@ pub fn python() -> std::path::PathBuf {
     } else {
         &["python3"]
     };
-    std::env::var_os("PATH")
+    let on_path = std::env::var_os("PATH")
         .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
         .unwrap_or_default()
         .into_iter()
-        .filter(|dir| dir.is_absolute() && !dir.to_string_lossy().contains("WindowsApps"))
+        .filter(|dir| {
+            dir.is_absolute()
+                && !dir.to_string_lossy().contains("WindowsApps")
+                && !(os == crate::platform::Os::MacOs && dir == std::path::Path::new("/usr/bin"))
+        })
         .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
-        .find(|candidate| candidate.is_file())
-        .expect("a Python on this machine for the MCP fixture")
+        .find(|candidate| candidate.is_file());
+    if let Some(found) = on_path {
+        return found;
+    }
+    if os == crate::platform::Os::MacOs {
+        let usual = std::path::PathBuf::from("/usr/bin/python3");
+        if usual.is_file() {
+            return usual;
+        }
+    }
+    panic!("a Python on this machine for the MCP fixture")
 }
