@@ -13,9 +13,17 @@ on:
         type: boolean
         default: false
       macos_github:
-        description: "Also run the macOS jobs on GitHub (WarpBuild runner; needs a GitHub Organization)"
+        description: "Run the macOS build and GUI/CDP E2E jobs on GitHub-hosted macOS runners"
         type: boolean
         default: false
+      macos_only:
+        description: "With macos_github, skip Linux and Windows jobs to probe and verify macOS alone"
+        type: boolean
+        default: false
+      macos_runner:
+        description: "GitHub-hosted macOS runner label (e.g. macos-26, macos-15, macos-15-intel)"
+        type: string
+        default: "macos-15"
 
 # Least privilege: read-only by default; the tag-only GitHub Release job gets
 # contents: write + actions: read. No deployment, live credentials, or
@@ -24,13 +32,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: rune-ci-${{ github.workflow }}-${{ github.ref }}
+  group: rune-ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.macos_only && 'macos' || 'main' }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   computer-use-e2e:
     name: Real GUI & Browser computer_use E2E (${{ matrix.label }})
-    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.probe }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.probe && !inputs.macos_only) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     strategy:
@@ -128,7 +136,7 @@ jobs:
 
   quality:
     name: Rust quality gate (Linux)
-    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.probe }}
+    if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.probe && !inputs.macos_only) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 70
     defaults:
@@ -189,7 +197,7 @@ jobs:
   linux-release:
     name: Linux release (${{ matrix.libc }}, ${{ matrix.arch }})
     # The release matrix: version tags, `rune/*` archives and manual full runs.
-    if: ${{ (github.event_name == 'workflow_dispatch' && !inputs.probe) || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/rune/') }}
+    if: ${{ (github.event_name == 'workflow_dispatch' && !inputs.probe && !inputs.macos_only) || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/rune/') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
@@ -237,7 +245,7 @@ jobs:
   windows:
     name: Windows (x64 gate, arm64 build)
     # The release matrix: version tags, `rune/*` archives and manual full runs.
-    if: ${{ (github.event_name == 'workflow_dispatch' && !inputs.probe) || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/rune/') }}
+    if: ${{ (github.event_name == 'workflow_dispatch' && !inputs.probe && !inputs.macos_only) || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/rune/') }}
     runs-on: windows-2025
     # A hung test costs the whole limit, twice over in billed minutes.
     timeout-minutes: 120
@@ -446,19 +454,16 @@ jobs:
         timeout-minutes: 30
         run: cargo test -p runeengine --lib --locked platform::windows::probe -- --ignored --nocapture
 
-  # The same gate on a real macOS: macOS 26 on Apple silicon; the Intel
-  # build made beside it. It joins the release matrix: version tags,
-  # `rune/*` archives and manual full runs that ask for it with the
-  # `macos_github` input (macOS minutes cost ten times Linux's, so ordinary
-  # pushes do not run it). The runner is WarpBuild's, which only accepts
-  # GitHub Organizations; on this personal repository the macOS gate runs
-  # on Codemagic instead (codemagic.yaml, workflow macos-gate).
+  # The same gate on a real macOS: both Apple silicon and Intel release
+  # binaries are built and verified. Runs on demand via `macos_github=true`
+  # (default runner `macos-15`, overridable via `macos_runner` such as
+  # `macos-26` or `macos-15-intel`). Public repos run standard GitHub-hosted
+  # macOS runners for free, subject to pool capacity.
   macos:
-    name: macOS (arm64 gate, x64 build)
-    if: ${{ (github.event_name == 'workflow_dispatch' && !inputs.probe && inputs.macos_github == true) }}
-    runs-on: warp-macos-26-arm64-6x
-    # Billed ten times over: a hung test must not run long (its step stops
-    # at 30 minutes; the rest is building).
+    name: macOS (gate, arm64 + x64 build)
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.probe && inputs.macos_github == true }}
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
+    # A hung test must not hold a scarce macOS runner for long.
     timeout-minutes: 110
     defaults:
       run:
@@ -478,7 +483,13 @@ jobs:
       - name: Install Rust tooling
         run: |
           toolchain="$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
-          rustup toolchain install "$toolchain" --profile minimal --component rustfmt --component clippy --target x86_64-apple-darwin
+          host_arch="$(uname -m)"
+          if [ "$host_arch" = "arm64" ]; then
+            cross_target="x86_64-apple-darwin"
+          else
+            cross_target="aarch64-apple-darwin"
+          fi
+          rustup toolchain install "$toolchain" --profile minimal --component rustfmt --component clippy --target "$cross_target"
 
       - name: Restore build cache
         # actions/cache v6.1.0 (restore only: saved below even when a test fails)
@@ -489,8 +500,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: macos-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
-          restore-keys: macos-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+          key: macos-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
+          restore-keys: macos-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
 
       - name: Prepare isolated test directories
         # A Rune home of the run's own; `runner` is no context of a job's env.
@@ -505,7 +516,7 @@ jobs:
         # Shorter than the job's limit: a hung test fails this step and its
         # log is kept (libtest names a test running for over 60 seconds).
         timeout-minutes: 30
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: PTY fixtures (the windows in a real terminal)
         # psutil finds the hosts the fixtures start (macOS has no /proc):
@@ -535,16 +546,34 @@ jobs:
 
       - name: Build release (arm64, x64)
         run: |
-          cargo build --release --locked -p runecli
-          cargo build --release --locked -p runecli --target x86_64-apple-darwin
+          mkdir -p target/macos-dist/release target/macos-dist/x86_64-apple-darwin/release
+          host_arch="$(uname -m)"
+          if [ "$host_arch" = "arm64" ]; then
+            cargo build --release --locked -p runecli
+            cargo build --release --locked -p runecli --target x86_64-apple-darwin
+            cp target/release/rune target/macos-dist/release/rune
+            cp target/x86_64-apple-darwin/release/rune target/macos-dist/x86_64-apple-darwin/release/rune
+          else
+            cargo build --release --locked -p runecli --target aarch64-apple-darwin
+            cargo build --release --locked -p runecli
+            cp target/aarch64-apple-darwin/release/rune target/macos-dist/release/rune
+            cp target/release/rune target/macos-dist/x86_64-apple-darwin/release/rune
+          fi
 
       - name: Run the release builds
-        # The Apple silicon build natively, the Intel one under Rosetta: a
-        # build that does not start (its signature, a library) fails here.
+        # On Apple silicon run arm64 natively and x86_64 under Rosetta; on
+        # Intel run x86_64 natively (arm64 cannot execute on x86_64 hosts).
         run: |
-          /usr/bin/pgrep -q oahd || sudo softwareupdate --install-rosetta --agree-to-license
+          host_arch="$(uname -m)"
           sha=$(git rev-parse --short=7 HEAD)
-          for args in "target/release/rune" "arch -x86_64 target/x86_64-apple-darwin/release/rune"; do
+          if [ "$host_arch" = "arm64" ]; then
+            /usr/bin/pgrep -q oahd || sudo softwareupdate --install-rosetta --agree-to-license
+            checks=("target/macos-dist/release/rune" "arch -x86_64 target/macos-dist/x86_64-apple-darwin/release/rune")
+          else
+            file target/macos-dist/release/rune
+            checks=("target/macos-dist/x86_64-apple-darwin/release/rune")
+          fi
+          for args in "${checks[@]}"; do
             got=$($args --version | head -n 1)
             echo "$got"
             case "$got" in
@@ -558,6 +587,7 @@ jobs:
         run: rm -rf target/test-tmp || true
 
       - name: Save build cache
+        if: always()
         # actions/cache v6.1.0
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
@@ -566,7 +596,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: macos-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
+          key: macos-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.sha }}
 
       - name: Keep the binaries
         # actions/upload-artifact v7.0.2
@@ -574,10 +604,43 @@ jobs:
         with:
           name: rune-macos
           path: |
-            target/release/rune
-            target/x86_64-apple-darwin/release/rune
+            target/macos-dist/release/rune
+            target/macos-dist/x86_64-apple-darwin/release/rune
           if-no-files-found: warn
           retention-days: 14
+
+  macos-e2e:
+    name: Real GUI & Browser computer_use E2E (macOS CoreGraphics FFI + CDP)
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.probe && inputs.macos_github == true }}
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+      RUST_BACKTRACE: '1'
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+
+      - name: Install Rust tooling
+        run: |
+          toolchain="$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
+          rustup toolchain install "$toolchain" --profile minimal
+
+      - name: Prepare isolated test directories
+        run: |
+          mkdir -p target/test-tmp "$RUNNER_TEMP/rune-cu-home"
+          echo "RUNE_HOME=$RUNNER_TEMP/rune-cu-home" >> "$GITHUB_ENV"
+
+      - name: Run real GUI & Browser E2E on macOS (CoreGraphics FFI + TCC Truth + Chrome CDP)
+        run: |
+          cargo test -p runeengine --test computer_use_gui_e2e --locked -- --ignored --nocapture
+          cargo test -p runeengine --test computer_use_exhaustive_e2e --locked -- --ignored --nocapture
 
   # One immutable GitHub Release per version tag: all platform binaries built
   # by the same green tag run, plus checksums. GitHub also records the source

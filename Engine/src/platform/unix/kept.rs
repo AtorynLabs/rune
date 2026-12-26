@@ -118,10 +118,17 @@ mod tests {
         }
     }
 
+    /// Serializes tests that fork a pre-exec child sleeping 5 seconds so
+    /// `control` cannot fork between `noted`'s `drop(note)` and `drop(held)`,
+    /// leaving `noted`'s still-locked descriptor outside `NOTED` in a child
+    /// that holds it for all 5 seconds.
+    static PRE_EXEC_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// The control: a child that kept its copy holds the lock after this
     /// process let go of it — the session read as open elsewhere.
     #[test]
     fn a_child_that_keeps_its_copy_holds_a_lock_its_parent_let_go() {
+        let _guard = PRE_EXEC_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let path = lock_file("control");
         let held = File::create(&path).unwrap();
         held.lock().unwrap();
@@ -135,6 +142,7 @@ mod tests {
     /// A noted lock is closed in the child at once: let go here, it is free.
     #[test]
     fn a_noted_lock_is_free_once_its_holder_lets_go_whatever_a_child_is_doing() {
+        let _guard = PRE_EXEC_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let path = lock_file("noted");
         let held = File::create(&path).unwrap();
         held.lock().unwrap();
@@ -142,9 +150,27 @@ mod tests {
         let child = child_still_starting();
         drop(note);
         drop(held);
-        let free = File::open(&path).unwrap().try_lock().is_ok();
+        // A parallel test spawning a normal child between `drop(note)` and
+        // `drop(held)` can hold the fd briefly until its `exec` closes it;
+        // polling well below `child`'s 5 s sleep still catches a lock kept by
+        // `child` itself.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let free = loop {
+            if File::open(&path).unwrap().try_lock().is_ok() {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let child_still_running =
+            unsafe { libc::waitpid(child, std::ptr::null_mut(), libc::WNOHANG) } == 0;
         end(child);
-        assert!(free, "a child of Rune's held a lock its parent let go");
+        assert!(
+            free && child_still_running,
+            "a child of Rune's held a lock its parent let go (free={free}, child_still_running={child_still_running})"
+        );
     }
 
     /// A note taken back leaves its number to whatever opens it next: a
